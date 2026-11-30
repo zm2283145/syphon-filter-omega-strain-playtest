@@ -630,8 +630,10 @@ void GuiRuntime::oc_dnas_retry(Widget* w) {
     if (!selected && !host_.lobby_universe_default()) no_default = true;
     host_.lobby_universes_end();
     // PORT-ONLY (132on2): GuiHost::lobby_region_choice false skips ONLIPREF (ported in 132on2c) on the way in for a
-    // single-universe server, where there is nothing to choose
-    if ((g.app_265 || no_default) && host_.lobby_region_choice()) {
+    // single-universe server, where there is nothing to choose, but only when the agent already has a universe.
+    // 134p5n3: an agent whose +9a0 is -1 (app +265) gets the original's ONLIPREF ("Please select a region") and its
+    // Apply 002a9a20 even with one universe, as on the PS2: the skip left +95c (CMDCENTR's "Region:") empty.
+    if (g.app_265 || (no_default && host_.lobby_region_choice())) {
         o.state = 6;
         g.app_268 = 0;
         net_navigate(w, 5);
@@ -740,7 +742,10 @@ void GuiRuntime::oc_wake(Widget* w) {  // 0029ed40
     oc_show(w, 4);
     if (g.lan_mode) {  // PORT-ONLY (132ln2)
         oc_lan_wake(w);
+    } else if (host_.port_online_profiles() && !host_.net_session()) {
+        oc_profile_list(w);  // PORT-ONLY: choose destination before opening the TCP lobby
     } else {
+        o.profile_chooser = false;
         o.state = w->id10 == 1 ? 6 : 0;  // 1: stored by the navigator's op 0
         if (o.state == 0) {
             const std::string m = lobby_string(0);
@@ -778,6 +783,7 @@ void GuiRuntime::oc_sleep(Widget* w) {  // 0029ecd0
 std::uint8_t GuiRuntime::oc_input(Widget* w, const PadEvent& ev) {  // 0029e8c0
     auto& o = *w->oc;
     if (pressed(ev, pad_triangle)) {
+        if (o.profile_chooser) { oc_back(w, false); return 1; }
         if (o.state == 5 || o.state == 1) {
             oc_back(w, false);
         } else {
@@ -787,8 +793,23 @@ std::uint8_t GuiRuntime::oc_input(Widget* w, const PadEvent& ev) {  // 0029e8c0
         return 1;
     }
     if (pressed(ev, pad_circle)) {
+        if (o.profile_chooser) {
+            const auto rows = host_.port_online_profile_rows();
+            const auto row = o.config_list ? static_cast<std::int32_t>(o.config_list->list->row) : 0;
+            oc_profile_keyboard(w, row >= 0 && static_cast<std::size_t>(row) < rows.size() ? row :
+                                  static_cast<std::int32_t>(rows.size()), false);
+            return 1;
+        }
         // PORT-ONLY (132ln2): LAN mode has no PS2 network configuration GUI to launch (LAN_PLAY.md section 4 row 2b)
         if (g.lan_mode) return 1;
+        if (o.state == 5 && host_.port_online_profiles()) {
+            // Switching endpoints ends the DME session and its downloaded
+            // policy/announcements before the next server is chosen.
+            net_leave(1);
+            o.connected = 0;
+            oc_profile_list(w);
+            return 1;
+        }
         if (o.state == 5) {
             o.state = 3;
             const std::string t = lobby_string(7);
@@ -823,6 +844,11 @@ std::uint8_t GuiRuntime::oc_input(Widget* w, const PadEvent& ev) {  // 0029e8c0
 void GuiRuntime::oc_update(Widget* w, float dt) {  // 0029e1a0
     auto& o = *w->oc;
     base_update(w, dt);  // 0033d310: 0041e3b0, vt +60 0033cca0
+    if (o.profile_chooser && o.profile_address_pending) {
+        o.profile_address_pending = false;
+        oc_profile_keyboard(w, o.profile_edit, true);
+        return;
+    }
     net_poll(w, o.start_button);
     if (g.b_2fe8) unhosted(0x33d0c0, "net screen update (byte 00532fe8)");
     if (g.debug_triangle) return;  // byte 0051eeb0
@@ -858,6 +884,41 @@ std::uint8_t GuiRuntime::oc_event(Widget* w, Widget* sender, std::uint32_t type,
                                   std::int32_t t0) {  // 0029e440
     auto& o = *w->oc;
     const std::uint32_t t = type & 0xffff;
+    if (o.profile_chooser && t == 0x13) {
+        const auto rows = host_.port_online_profile_rows();
+        if (t0 >= 0 && static_cast<std::size_t>(t0) == rows.size()) {
+            oc_profile_keyboard(w, t0, false);
+            return 1;
+        }
+        if (t0 < 0 || static_cast<std::size_t>(t0) >= rows.size()) return 1;
+        if (!host_.port_online_profile_select(t0)) {
+            popup_open(2, std::string("SERVER PROFILE"), std::string("Could not select this server."), w, 0);
+            return 1;
+        }
+        o.config = 0;
+        o.profile_chooser = false;
+        o.state = 0;
+        o.save.popup = popup_open(0, std::string(), lobby_string(0), nullptr, 0);
+        o.t8c = 15.0f;
+        oc_show(w, 4);
+        const std::int32_t p = host_.current_profile();
+        g.app_265 = host_.profile_word(p, 0x9a0) == -1 ? 1 : 0;
+        return 1;
+    }
+    if (o.profile_chooser && (t == 0x1a || t == 0x1b) && (a3 == 0x71 || a3 == 0x72)) {
+        if (t == 0x1b || !sender || !sender->kb || !sender->kb->result) return 1;
+        if (a3 == 0x71) {
+            o.profile_name = *sender->kb->result;
+            // kb_close sends this event after popping its widget. Let that
+            // event finish before opening the second keyboard next frame.
+            o.profile_address_pending = true;
+        } else if (!host_.port_online_profile_save(o.profile_edit, o.profile_name, *sender->kb->result)) {
+            popup_open(2, std::string("SERVER PROFILE"), std::string("Enter a name and host[:port]."), w, 0);
+        } else {
+            oc_profile_list(w);
+        }
+        return 1;
+    }
     if (t == 0x2002) {
         // the DNAS overlay's result: with a session, *a3 = 1 (a3 non-null) for the results -701 / -703 (00452fe0)
         if (host_.net_session()) {
@@ -932,6 +993,45 @@ std::uint8_t GuiRuntime::oc_event(Widget* w, Widget* sender, std::uint32_t type,
 }
 
 // ---------------------------------------------------------------- PORT-ONLY: the LAN mode (checkpoint 132ln2)
+
+// PORT-ONLY: use ONLINECN's existing config list and GuiKeyboard. No PS2
+// network configuration GUI is launched, and no TCP connection is made until
+// a named server is chosen with Cross.
+void GuiRuntime::oc_profile_list(Widget* w) {
+    auto& o = *w->oc;
+    o.profile_chooser = true;
+    o.state = 9;
+    const auto rows = host_.port_online_profile_rows();
+    if (Widget* title = of_class(find(w, "config_title"), WidgetClass::text))
+        set_text(title, "SELECT ONLINE SERVER", false);
+    if (Widget* edit = of_class(find(w, "label_launch_netgui_"), WidgetClass::text))
+        set_text(edit, "EDIT SERVER", false);
+    if (Widget* dnas = find(w, "dnas_logo")) dnas->flags &= ~flag_visible;
+    if (o.config_list) {
+        list_clear(o.config_list);
+        for (std::size_t i = 0; i < rows.size(); ++i)
+            list_add(o.config_list, (rows[i].selected ? "* " : "  ") + rows[i].name + "  " + rows[i].server,
+                     static_cast<std::int32_t>(i), 0);
+        if (rows.size() < 8) list_add(o.config_list, "ADD SERVER", static_cast<std::int32_t>(rows.size()), 0);
+        for (std::size_t i = 0; i < rows.size(); ++i)
+            if (rows[i].selected) { array_select(o.config_list, 0, static_cast<std::uint32_t>(i)); break; }
+    }
+    oc_show(w, 0);
+}
+
+void GuiRuntime::oc_profile_keyboard(Widget* w, std::int32_t row, bool address) {
+    auto& o = *w->oc;
+    const auto rows = host_.port_online_profile_rows();
+    if (row < 0 || static_cast<std::size_t>(row) > rows.size() || (!address && rows.size() >= 8 &&
+        static_cast<std::size_t>(row) == rows.size())) return;
+    o.profile_edit = row;
+    Widget* kb = factory("GuiKeyboard", std::string("KEYBOARD"));
+    if (!kb) return;
+    const std::string initial = static_cast<std::size_t>(row) < rows.size() ?
+        (address ? rows[static_cast<std::size_t>(row)].server : rows[static_cast<std::size_t>(row)].name) : std::string();
+    kb_open(kb, address ? std::string("SERVER HOST[:PORT]") : std::string("SERVER NAME"),
+            initial, w, address ? 80 : 24, address ? 0x72 : 0x71, 0);
+}
 
 // PORT-ONLY (research/LAN_PLAY.md section 4 rows 2 / 2b / 2c): the configuration group lists HOST LAN GAME /
 // JOIN LAN GAME where 0029d120 lists the PS2 network configurations, in the state 0029d120 leaves (5: a row is

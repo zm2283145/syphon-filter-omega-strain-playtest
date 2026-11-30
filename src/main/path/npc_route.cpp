@@ -60,13 +60,13 @@ void deliver(const NpcRouteRequest& r,std::uint8_t event){
     if(!r.client->deliver)throw std::runtime_error("NPC route: the requesting actor has no delivery for path events");
     r.client->deliver({event,-1});
 }
-// State 3's failures (00162f70 a pool exhausted while linking, 001631a8 after
-// closing, 00163298 the open list empty) send event 3 without the found
-// path's guard (00162bd4): a null or stale handle sends to +58 of null
-// (address 0x58, kernel memory; the EE interpreter holds 0 there).
-void deliver_failure(const NpcRouteRequest& r,const char* at){
-    if(!client_valid(r))
-        throw std::runtime_error(std::string("NPC route: ")+at+" sends path event 3 for a request without a valid actor to +58 of null (address 0x58, kernel memory): not hosted");
+// State 3 failure sites read actor +58, then send event 3 with transport 1.
+// Retail message flags 0x05 select immediate virtual delivery (003c946c):
+// an unresolved actor is NOT a no-op in retail. Native safety deviation:
+// discard only that undeliverable event, allowing the original search and
+// RestorePath cleanup to finish. Valid recipients retain normal delivery.
+void deliver_failure(const NpcRouteRequest& r,const char*){
+    if(!client_valid(r))return;
     deliver(r,3);
 }
 // 00163410(request, node): a pool entry (none when the counter is 400) with
@@ -311,7 +311,7 @@ void request_route_los(NpcRouteManager& m,NpcRouteRequest& r){
     RootVector origin=r.destination_20;
     origin[2]=origin[2]+std::bit_cast<float>(0x40266666U);                     // 2.6
     NpcLosRequest q;
-    q.origin_30=origin;
+    q.origin_30=origin;q.origin_30[3]=1.0F; // original cLosRequestMessage point constructor
     q.displacement_40={r.position_30[0]-r.destination_20[0],r.position_30[1]-r.destination_20[1],r.position_30[2]-r.destination_20[2],0.0F};
     NpcRouteManager* manager=&m;
     q.receiver_24=[manager](const NpcLosResult& res){npc_route_los_result(*manager,res.hit_30);};

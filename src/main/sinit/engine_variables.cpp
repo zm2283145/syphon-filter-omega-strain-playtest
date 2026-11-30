@@ -100,7 +100,7 @@ void define_engine_variable_defaults(ScriptContext& context) {
         const std::string name = std::string("game::") + v.name;
         bool defined = true;
         try { (void)context.engine_variable(name); } catch (const std::runtime_error&) { defined = false; }
-        if (!defined) context.define_engine_variable(name, Value(Word{v.bits}));
+        if (!defined) context.define_engine_variable(name, Value(Word{v.bits}), "primitive:"+std::to_string(v.type));
     }
 }
 }

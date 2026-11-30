@@ -46,6 +46,11 @@ struct AirTaserContext {
 };
 
 struct AirTaserHost {
+    // 00266200 / 00264bb0 / 00263080: generic cNetTaserMsg modes
+    // 0/1/2. Empty outside a network game; the receiver calls the vector
+    // overloads directly and never invokes this hook.
+    std::function<void(std::uint8_t mode,std::uint64_t target,bool aim_view,
+                       std::int32_t subtarget,const RootVector& point)> replicate;
     // The owner's controller +58 vcall +64(out, 0, aim view): its matrix.
     std::function<AirTaserMatrix(bool aim_view)> controller_matrix;
     std::function<float()> aim_range;                                         // *(owner +3524 inventory) +f4
@@ -92,6 +97,10 @@ inline constexpr std::uint32_t air_taser_burn_sound=0x004f1610;
 bool air_taser_entry(AirTaserObject& obj,std::uint64_t target,bool aim_view,std::int32_t subtarget,
     const AirTaserContext& ctx,const AirTaserHost& host);
 void air_taser_fire(AirTaserObject& obj,std::uint64_t target,bool aim_view,std::int32_t subtarget,const RootVector& point,
+    const AirTaserContext& ctx,const AirTaserHost& host);
+// 00264980: the network mode-1 receiver calls this vector overload without
+// the local camera, action and network constructor in 00264bb0.
+void air_taser_begin_shock(AirTaserObject& obj,std::uint64_t victim,std::int32_t bone,const RootVector& hit,
     const AirTaserContext& ctx,const AirTaserHost& host);
 // 00262d90(obj, dt).
 void air_taser_update(AirTaserObject& obj,float dt,const AirTaserContext& ctx,const AirTaserHost& host);

@@ -95,7 +95,9 @@ struct GuiViewProjection {
 std::vector<GuiTriangleVertex> gui_triangles(const GuiDrawBatch& batch, const GuiViewProjection* view = nullptr);
 // Port-only (132vf1, research/VITA.md "Front-end speed (132vf1)"): the same triangles appended to `out` (the
 // renderer's per-frame scratch, so a frame's draw allocates nothing once it has grown).
-void gui_triangles_append(const GuiDrawBatch& batch, const GuiViewProjection* view, std::vector<GuiTriangleVertex>& out);
+// Optional retained scratch maps a figure's mesh vertices to this call's projected corners; reset on every call.
+void gui_triangles_append(const GuiDrawBatch& batch, const GuiViewProjection* view, std::vector<GuiTriangleVertex>& out,
+                          std::vector<std::size_t>* figure_offsets = nullptr);
 
 // Port-only (checkpoint 132win4): a flat (no perspective record, no camera clip), untextured 00371200
 // batch whose GUI-space bounds cover the whole 640 x 448 frame (x -320..320, y -224..224). The
@@ -559,6 +561,7 @@ private:
     std::map<std::uint32_t, Ptr<gfx::Texture>> textures_;
     std::set<std::uint32_t> streamed_;  // stream_texture's slots
     std::vector<GuiHostVertex> frame_vertices_;  // port-only: draw()'s vertices, kept so a frame does not reallocate
+    std::vector<std::size_t> figure_offsets_;
     // The vision layers (Checkpoint 132cp4): the write-mask blends, the noise frames and the blur images.
     std::map<std::uint8_t, Ptr<gfx::BlendState>> channel_restore_;
     std::map<const Texture*, Ptr<gfx::Texture>> images_;

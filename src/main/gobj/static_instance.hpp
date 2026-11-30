@@ -6,6 +6,9 @@
 
 namespace omega {
 
+std::uint32_t register_global_object_00100b30(LevelLoadMemory& memory, std::uint32_t object,
+                                             std::uint32_t destructor, std::uint32_t node);
+
 // Port of 003d1020, the getter of the function-static object at 00543760 that
 // the gameplay block passes to 003d0c10. While the guard byte 00543740 is zero
 // (lb/bnez: any nonzero byte counts as built) it constructs the object: +0 = 0,

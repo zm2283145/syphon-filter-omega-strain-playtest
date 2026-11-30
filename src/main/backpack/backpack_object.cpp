@@ -183,38 +183,41 @@ void update_box(BackpackTransform& t,std::uint32_t box,const BackpackObjectHost&
 }
 }
 
-// 002561d0(bp, m, 1).
+// 002561d0(bp, m, drop). The first virtual call is cXform_SetMatrix at the
+// component's +c; the matched C++ prototype hides the matrix left in a1.
 void backpack_object_place(WeaponBackpack& bp,std::uint32_t bp_address,BackpackTransform& t,const std::array<float,16>& m,
-    const BackpackObjectHost& host,std::vector<BackpackObjectEvent>& events){
+    const BackpackObjectHost& host,std::vector<BackpackObjectEvent>& events,bool drop){
     for(std::size_t k=0;k<16;++k)t.set_word(0x10+4*k,float_bits(m[k]));   // T virtual +c = 00131c10
-    const RootVector p{m[12],m[13],m[14],m[15]};
-    if(!host.containing_region||!host.nearest_region)fail("the regions 00224ac0 / 002248a0 are not hosted");
-    BackpackObjectEvent contain;contain.kind=BackpackObjectEvent::Kind::contain;contain.origin=p;events.push_back(contain);
-    auto region=host.containing_region(p);
-    bp.set_word(0x2f8,region?region->handle:0);
-    if(bp.word(0x2f8)==0){
-        BackpackObjectEvent near;near.kind=BackpackObjectEvent::Kind::nearest;near.origin=p;events.push_back(near);
-        region=host.nearest_region(p);
-        if(!region||region->handle==0)fail("002561d0 reads the root bytes of a null region (002248a0 found none)");
-        bp.set_word(0x2f8,region->handle);
+    if(drop){
+        const RootVector p{m[12],m[13],m[14],m[15]};
+        if(!host.containing_region||!host.nearest_region)fail("the regions 00224ac0 / 002248a0 are not hosted");
+        BackpackObjectEvent contain;contain.kind=BackpackObjectEvent::Kind::contain;contain.origin=p;events.push_back(contain);
+        auto region=host.containing_region(p);
+        bp.set_word(0x2f8,region?region->handle:0);
+        if(bp.word(0x2f8)==0){
+            BackpackObjectEvent near;near.kind=BackpackObjectEvent::Kind::nearest;near.origin=p;events.push_back(near);
+            region=host.nearest_region(p);
+            if(!region||region->handle==0)fail("002561d0 reads the root bytes of a null region (002248a0 found none)");
+            bp.set_word(0x2f8,region->handle);
+        }
+        bp.set_byte(0x2f4,active(region->root)?0:1);
+        // The downward line of sight: 003c9e30(request, 005435a0), vtable
+        // 004d9180, origin = m row 3 with w = 1, displacement (0, 0, -3, 0), +50 = bp.
+        event(events,BackpackObjectEvent::Kind::los_begin);
+        BackpackObjectEvent los;los.kind=BackpackObjectEvent::Kind::los;
+        los.origin={m[12],m[13],m[14],1.0F};
+        los.displacement={0.0F,0.0F,bits_float(0xc0400000U),0.0F};
+        events.push_back(los);
+        if(!host.line_of_sight)fail("the placement's line of sight (003caa50, virtual +c) is not hosted");
+        const auto hit=host.line_of_sight(los.origin,los.displacement);
+        if(hit&&hit->class_4c==host.game_class_5468&&hit->type_68==3){
+            // 002563f8..00256444: the handle 00256630(bp) = (bp, bp +c) into the lift's +84 unless found there.
+            if(!host.attach_rider)fail("a backpack dropped onto a lift: its rider vector (00256630 .. 002564a0) is not hosted");
+            event(events,BackpackObjectEvent::Kind::attach_rider,hit->object,bp_address,bp.word(0xc));
+            host.attach_rider(hit->object,bp_address,bp.word(0xc));
+        }
+        event(events,BackpackObjectEvent::Kind::los_end);
     }
-    bp.set_byte(0x2f4,active(region->root)?0:1);
-    // The downward line of sight: 003c9e30(request, 005435a0), vtable
-    // 004d9180, origin = m row 3 with w = 1, displacement (0, 0, -3, 0), +50 = bp.
-    event(events,BackpackObjectEvent::Kind::los_begin);
-    BackpackObjectEvent los;los.kind=BackpackObjectEvent::Kind::los;
-    los.origin={m[12],m[13],m[14],1.0F};
-    los.displacement={0.0F,0.0F,bits_float(0xc0400000U),0.0F};
-    events.push_back(los);
-    if(!host.line_of_sight)fail("the placement's line of sight (003caa50, virtual +c) is not hosted");
-    const auto hit=host.line_of_sight(los.origin,los.displacement);
-    if(hit&&hit->class_4c==host.game_class_5468&&hit->type_68==3){
-        // 002563f8..00256444: the handle 00256630(bp) = (bp, bp +c) into the lift's +84 unless found there.
-        if(!host.attach_rider)fail("a backpack dropped onto a lift: its rider vector (00256630 .. 002564a0) is not hosted");
-        event(events,BackpackObjectEvent::Kind::attach_rider,hit->object,bp_address,bp.word(0xc));
-        host.attach_rider(hit->object,bp_address,bp.word(0xc));
-    }
-    event(events,BackpackObjectEvent::Kind::los_end);
     if(bp.word(0x2fc)!=0)update_box(t,bp.word(0x2fc),host,events);   // 00256460..00256474
 }
 

@@ -29,6 +29,11 @@
 //       the retail client with its RT security on (online_rt_crypto.hpp); --original-rt-elf FILE checks the key against
 //       the operator's own executable. --dns PORT (dns_port=, dns_ip=, dns_dnas_ip=, dns_upstream=, dns_names=) opens the
 //       optional DNS responder for a PS2 whose manual DNS is this host (online_dns.hpp).
+//       Checkpoint 134on7 (ONLINE.md §8.7): --nat-port N|any|off (nat_port=) the UDP NAT service an original MGCL host
+//       resolves its address with before it may create a game (default: the original port's number over UDP).
+//       Checkpoint 134web1 (ONLINE_DEPLOY.md §14, online_web_admin.hpp): --web-admin (web_admin=1) opens the web admin
+//       page on --web-port (web_port=, default 10081) at --web-bind (web_bind=, default 127.0.0.1; loopback only in
+//       this version: reach it with `ssh -L 10081:127.0.0.1:10081 user@host`). Off by default.
 //   omega_server admin HOST[:PORT] (--token TOKEN | --user NAME --password PASSWORD) COMMAND...
 //       Runs one admin command against a running server and prints the reply.
 //   omega_server demo HOST[:PORT]
@@ -57,6 +62,8 @@
 #include "online_server.hpp"
 #include "online_social.hpp"
 #include "online_tcp.hpp"
+#include "online_web_admin.hpp"
+#include "online_web_players.hpp"
 #include "online_workers.hpp"
 
 #ifdef _WIN32
@@ -67,6 +74,8 @@
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -75,12 +84,14 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <span>
 #include <mutex>
 #include <optional>
@@ -100,6 +111,41 @@ std::uint64_t unix_now() {
                                           std::chrono::system_clock::now().time_since_epoch())
                                           .count());
 }
+
+#ifndef _WIN32
+// Fixed argv, no shell and no request text. The helper is an unprivileged
+// client of the root-owned DNAS control socket; GNU timeout bounds it.
+std::string run_dnas_helper(const std::string& action) {
+    FILE* output = std::tmpfile();
+    if (!output) return "error: cannot capture helper output";
+    const int fd = fileno(output);
+    const pid_t child = fork();
+    if (child == 0) {
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        execl("/usr/bin/timeout", "timeout", "-k", "1s", "5s",
+              "/usr/local/sbin/omega-dnas-control", action.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    if (child < 0) { std::fclose(output); return "error: cannot start helper"; }
+    int code = 0;
+    while (waitpid(child, &code, 0) < 0) {
+        if (errno == EINTR) continue;
+        std::fclose(output);
+        return "error: cannot collect helper result";
+    }
+    std::rewind(output);
+    char bytes[4001]{};
+    const auto size = std::fread(bytes, 1, 4000, output);
+    std::fclose(output);
+    std::string result(bytes, size);
+    for (char& c : result) if (static_cast<unsigned char>(c) < 0x20) c = ' ';
+    while (!result.empty() && result.back() == ' ') result.pop_back();
+    if (!WIFEXITED(code) || WEXITSTATUS(code) != 0)
+        return "error: helper failed" + (result.empty() ? std::string() : " (" + result + ")");
+    return result.empty() ? "no helper output" : result;
+}
+#endif
 
 // 132on2h (the `status` command's "process:" line): this process's CPU time and memory.
 std::string process_info() {
@@ -123,12 +169,19 @@ std::string process_info() {
     getrusage(RUSAGE_SELF, &u);
     const double cpu = static_cast<double>(u.ru_utime.tv_sec + u.ru_stime.tv_sec) +
                        static_cast<double>(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6;
-    long rss_kb = 0;
+    // 134az1: the peak comes from the same file as the current size (VmHWM beside VmRSS). getrusage's ru_maxrss is
+    // only the fallback: on Linux it is sampled differently and could read below VmRSS ("resident 4.8 MB (peak 4.6
+    // MB)" in the first Linux run).
+    long rss_kb = 0, peak_kb = 0;
     std::ifstream status("/proc/self/status");
-    for (std::string line; std::getline(status, line);)
+    for (std::string line; std::getline(status, line);) {
         if (line.rfind("VmRSS:", 0) == 0) rss_kb = std::strtol(line.c_str() + 6, nullptr, 10);
+        else if (line.rfind("VmHWM:", 0) == 0) peak_kb = std::strtol(line.c_str() + 6, nullptr, 10);
+    }
+    if (peak_kb <= 0) peak_kb = static_cast<long>(u.ru_maxrss);
+    if (peak_kb < rss_kb) peak_kb = rss_kb;
     std::snprintf(text, sizeof text, "cpu %.2f s, resident %.1f MB (peak %.1f MB)", cpu, static_cast<double>(rss_kb) / 1024.0,
-                  static_cast<double>(u.ru_maxrss) / 1024.0);
+                  static_cast<double>(peak_kb) / 1024.0);
 #endif
     return text;
 }
@@ -208,6 +261,7 @@ int usage() {
                  "               [--mod-policy gameplay|any|cosmetic|none] [--relay-port N|any] [--social FILE]\n"
                  "               [--data-dir DIR] [--parent-pid N] [--service] [--original-port N|any]\n"
                  "               [--original-rt-key FILE] [--original-rt-elf FILE] [--dns PORT] [--dns-upstream IP]\n"
+                 "               [--nat-port N|any|off] [--web-admin] [--web-port N] [--web-bind IP]\n"
                  "  omega_server check [the server's options]   (validate the config and the stores, change nothing)\n"
                  "  omega_server admin HOST[:PORT] (--token TOKEN | --user NAME --password PASSWORD) COMMAND...\n"
                  "  omega_server demo HOST[:PORT]\n"
@@ -245,6 +299,14 @@ struct Settings {
     // dns_upstream: IP[:port] for every other name (empty: refused); dns_names: more "name[=ip]" entries, commas.
     int dns_port = -1;
     std::string dns_ip, dns_dnas_ip, dns_upstream, dns_names;
+    // 134on7 (online_rt.hpp nat_service_answer): the UDP NAT service an original MGCL host resolves its address with.
+    // -1 off, 0 (the default) the original listener's port number over UDP, -3 a system-picked port, else that port.
+    // Only opened with the original listener.
+    int nat_port = 0;
+    // 134web1 (online_web_admin.hpp): the web admin page (off by default; loopback only).
+    WebAdminConfig web;
+    WebPlayersConfig player_web;
+    bool dnas_control = false;  // optional Linux helper; off unless dnas_control=1
 };
 
 struct CommandLine {
@@ -253,8 +315,12 @@ struct CommandLine {
     int relay_port_override = -1;
     int original_port_override = -2;  // 133on1: -2 none, -1 off, 0 any
     int dns_port_override = -2;       // 134on5: -2 none, -1 off
+    int nat_port_override = -2;       // 134on7: -2 none, -1 off, -3 any
     std::optional<std::string> rt_key, rt_elf, dns_upstream;
     std::optional<std::string> bind, accounts, policy, log, stats, log_format, mod_policy, social;
+    bool web_admin = false;  // 134web1
+    int web_port_override = -1;
+    std::optional<std::string> web_bind;
 };
 
 Settings load_settings(const CommandLine& cl, bool write_policy = true) {
@@ -305,9 +371,37 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
         take("dns_dnas_ip", s.dns_dnas_ip);
         take("dns_upstream", s.dns_upstream);
         take("dns_names", s.dns_names);
+        if (auto it = extra.find("nat_port"); it != extra.end()) {
+            const int p = it->second == "off" ? -1 : it->second == "any" ? -3 : std::atoi(it->second.c_str());
+            if (p < -3 || p == -2 || p > 65535) throw std::runtime_error("bad nat_port " + it->second);
+            s.nat_port = p;
+        }
+        apply_web_admin_config(extra, s.web);  // 134web1
+        // The public player site has its own listener and no admin routes.
+        if (auto it = extra.find("player_web"); it != extra.end()) {
+            if (it->second != "0" && it->second != "1") throw std::runtime_error("bad player_web (0 or 1)");
+            s.player_web.enabled = it->second == "1";
+        }
+        if (auto it = extra.find("player_web_port"); it != extra.end()) {
+            const auto& value = it->second;
+            if (value.empty() || value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos ||
+                std::stoul(value) > 65535) throw std::runtime_error("bad player_web_port");
+            s.player_web.port = static_cast<std::uint16_t>(std::stoul(value));
+        }
+        if (auto it = extra.find("player_web_bind"); it != extra.end()) s.player_web.bind = it->second;
+        if (!is_loopback_bind(s.player_web.bind)) throw std::runtime_error("player_web_bind must be loopback; use an HTTPS proxy");
+        if (auto it = extra.find("dnas_control"); it != extra.end()) {
+            if (it->second != "0" && it->second != "1") throw std::runtime_error("bad dnas_control (0 or 1)");
+            s.dnas_control = it->second == "1";
+        }
     }
+    if (cl.web_admin) s.web.enabled = true;
+    if (cl.web_port_override >= 0) s.web.port = static_cast<std::uint16_t>(cl.web_port_override);
+    if (cl.web_bind) s.web.bind = *cl.web_bind;
+    apply_web_admin_config({}, s.web);  // a non-loopback --web-bind is refused too
     if (cl.original_port_override != -2) s.original_port = cl.original_port_override;
     if (cl.dns_port_override != -2) s.dns_port = cl.dns_port_override;
+    if (cl.nat_port_override != -2) s.nat_port = cl.nat_port_override;
     if (cl.rt_key) s.rt_key_path = *cl.rt_key;
     if (cl.rt_elf) s.rt_elf_path = *cl.rt_elf;
     if (cl.dns_upstream) s.dns_upstream = *cl.dns_upstream;
@@ -498,6 +592,20 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
             if (cl.dns_port_override < -1 || cl.dns_port_override == 0 || cl.dns_port_override > 65535) return usage();
         }
         else if (a == "--dns-upstream") cl.dns_upstream = next();
+        else if (a == "--nat-port") {
+            const std::string v = next();
+            cl.nat_port_override = v == "off" ? -1 : v == "any" ? -3 : std::atoi(v.c_str());
+            if (cl.nat_port_override < -3 || cl.nat_port_override == -2 || cl.nat_port_override == 0 ||
+                cl.nat_port_override > 65535)
+                return usage();
+        }
+        else if (a == "--web-admin") cl.web_admin = true;
+        else if (a == "--web-port") {
+            const std::string v = next();
+            cl.web_port_override = std::atoi(v.c_str());
+            if (v.empty() || cl.web_port_override < 0 || cl.web_port_override > 65535) return usage();
+        }
+        else if (a == "--web-bind") cl.web_bind = next();
         else if (a == "--original-rt-key") cl.rt_key = next();
         else if (a == "--original-rt-elf") cl.rt_elf = next();
         else if (a == "--parent-pid") parent_pid = std::strtoul(next().c_str(), nullptr, 10);
@@ -562,6 +670,9 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
                 report("original_rt_key", false, e.what());
             }
         }
+        report("web admin", true,
+               s.web.enabled ? "on, http://" + s.web.bind + ":" + std::to_string(s.web.port) + "/ (loopback only)"
+                             : std::string("off (web_admin=0)"));
         if (s.dns_port > 0) {
             try {
                 report("dns", true, "UDP " + std::to_string(s.dns_port) + ": " + make_dns(s).summary);
@@ -578,11 +689,13 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
         std::cerr << "omega_server: cannot open the log " << s.log_path << " (logging to stdout only)\n";
     std::mutex log_mutex;
     bool json_log = s.log_format == "json";
+    WebAdmin* web_log = nullptr;  // 134web1: the web admin's log tail (set once it exists)
     auto log = [&](const std::string& line) {
         std::lock_guard<std::mutex> lock(log_mutex);
         const std::string stamped = json_log ? json_log_line(line) : timestamp() + " " + line;
         if (!service) std::cout << stamped << "\n" << std::flush;
         log_file.write_line(stamped);
+        if (web_log) web_log->note_log(json_log ? timestamp() + " " + line : stamped);
     };
 
     const auto bind_ip = s.bind_text == "0.0.0.0" ? std::optional<std::uint32_t>(0) : resolve_ipv4(s.bind_text);
@@ -617,8 +730,80 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
         return 1;
     }
     std::map<std::uint32_t, RtSession> rt_sessions;
+    // 134on7: the NAT service (UDP) for the original MGCL host's address resolution. A port that does not open only
+    // turns it off (logged): the lobby still runs, but an original host cannot create a game.
+    UdpSocket nat_socket;
+    if (s.original_port >= 0 && s.nat_port != -1) {
+        const std::uint16_t want = s.nat_port > 0 ? static_cast<std::uint16_t>(s.nat_port) : s.nat_port == -3 ? 0 : original.port();
+        if (nat_socket.open(*bind_ip, want, &error))
+            log("original clients: NAT service on UDP " + s.bind_text + ":" + std::to_string(nat_socket.port()) +
+                " (the MGCL host's address resolution, ONLINE.md 8.7)");
+        else
+            log("omega_server: NAT service UDP port " + std::to_string(want) + " failed: " + error +
+                " (original clients cannot host games)");
+    }
     // 134on5: the RT key (a retail client with security on) and the DNS responder; both refuse to start on a bad
     // setting rather than run half-configured.
+    // 134web1 (ONLINE_DEPLOY.md §14): the web admin page, its own raw listener polled in this loop. Off by default;
+    // the bind is loopback (load_settings refuses any other).
+    TcpServer web_tcp;
+    bool web_open = false;
+    if (s.web.enabled) {
+        const auto web_ip = resolve_ipv4(s.web.bind);
+        if (!web_ip || !web_tcp.listen(*web_ip, s.web.port, &error)) {
+            std::cerr << "omega_server: web admin " << s.web.bind << ":" << s.web.port << " failed: " << error << "\n";
+            log("omega_server: web admin " + s.web.bind + ":" + std::to_string(s.web.port) + " failed: " + error);
+            return 1;
+        }
+        web_open = true;
+    }
+    WebAdmin web(
+        s.web, [&](std::uint32_t conn, std::vector<std::uint8_t> bytes) { web_tcp.send(conn, std::move(bytes)); },
+        [&](std::uint32_t conn) { web_tcp.close(conn); }, log, unix_now);
+    web.set_port(web_open ? web_tcp.port() : s.web.port);
+    web.set_version("omega_server (PORT-ONLY), protocol " + std::to_string(kProtocolVersion) + ", built " + __DATE__);
+    web.set_process_info(process_info);
+    if (web_open) {
+        {
+            std::lock_guard<std::mutex> lock(log_mutex);
+            web_log = &web;
+        }
+        log("web admin (PORT-ONLY): http://" + s.web.bind + ":" + std::to_string(web_tcp.port()) +
+            "/ (loopback only; from elsewhere: ssh -L " + std::to_string(web_tcp.port()) + ":" + s.web.bind + ":" +
+            std::to_string(web_tcp.port()) + " user@this-host; sign in with admin_token or an admin account)");
+    }
+    TcpServer::Events web_events;
+    web_events.connected = [&](std::uint32_t conn, std::uint32_t ip) { web.on_connect(conn, ip); };
+    web_events.raw = [&](std::uint32_t conn, std::span<const std::uint8_t> bytes) { web.on_bytes(conn, bytes); };
+    web_events.frame = [](std::uint32_t, const Frame&) {};
+    web_events.disconnected = [&](std::uint32_t conn) { web.on_disconnect(conn); };
+    TcpServer player_web_tcp;
+    const bool player_web_open = s.player_web.enabled;
+    if (player_web_open) {
+        const auto ip = resolve_ipv4(s.player_web.bind);
+        if (!ip || !player_web_tcp.listen(*ip, s.player_web.port, &error)) {
+            log("player portal listener failed: " + error);
+            return 1;
+        }
+        log("player portal: loopback port " + std::to_string(player_web_tcp.port()) + " (HTTPS proxy required for public access)");
+    }
+    WebPlayers player_web(s.player_web,
+        [&](std::uint32_t conn, std::vector<std::uint8_t> bytes) { player_web_tcp.send(conn, std::move(bytes)); },
+        [&](std::uint32_t conn) { player_web_tcp.close(conn); }, log, unix_now);
+    player_web.set_port(player_web_open ? player_web_tcp.port() : s.player_web.port);
+    TcpServer::Events player_web_events;
+    player_web_events.connected = [&](std::uint32_t conn, std::uint32_t ip) { player_web.on_connect(conn, ip); };
+    player_web_events.raw = [&](std::uint32_t conn, std::span<const std::uint8_t> bytes) { player_web.on_bytes(conn, bytes); };
+    player_web_events.frame = [](std::uint32_t, const Frame&) {};
+    player_web_events.disconnected = [&](std::uint32_t conn) { player_web.on_disconnect(conn); };
+    struct WebLogReset {  // the log lambda must not reach the web admin after it is gone
+        std::mutex& m;
+        WebAdmin*& p;
+        ~WebLogReset() {
+            std::lock_guard<std::mutex> lock(m);
+            p = nullptr;
+        }
+    } web_log_reset{log_mutex, web_log};
     std::shared_ptr<const rtcrypto::RsaKey> rt_key;
     std::optional<DnsSetup> dns_setup;
     UdpSocket dns_socket, dns_upstream_socket;
@@ -659,6 +844,9 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
     }
     std::signal(SIGINT, [](int) { g_stop = true; });
     std::signal(SIGTERM, [](int) { g_stop = true; });  // 132on2d: a service manager's stop (systemd, ONLINE_DEPLOY.md)
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);  // 134az1: a write to a reset connection fails with EPIPE (online_tcp.cpp kSendFlags)
+#endif
     const ParentWatch parent(parent_pid);
     if (parent.active() && parent.gone()) {
         log("omega_server: parent process " + std::to_string(parent_pid) + " is not running; not starting");
@@ -678,6 +866,7 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
         cfg.port = tcp.port();
         cfg.relay_port = udp.is_open() ? udp.port() : 0;
         cfg.original_port = s.original_port >= 0 ? original.port() : 0;
+        cfg.nat_port = nat_socket.is_open() ? nat_socket.port() : 0;
         AccountStore accounts(s.accounts_path, s.iterations);
         accounts.set_backups(s.backups, s.backup_interval);
         StatsStore stats(s.stats_path, s.backups, cfg.max_results, s.backup_interval);
@@ -703,6 +892,28 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
         WorkerPool passwords(s.password_threads > 0
                                  ? static_cast<unsigned>(s.password_threads)
                                  : std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u));
+#ifndef _WIN32
+        std::string dnas_state = "checking";
+        bool dnas_busy = false;
+        auto dnas_next_refresh = std::chrono::steady_clock::now();
+        std::unique_ptr<WorkerPool> dnas_workers;
+        if (s.dnas_control) dnas_workers = std::make_unique<WorkerPool>(1);
+        auto submit_dnas = [&](const std::string& requested) -> std::string {
+            if (dnas_busy) return "error: a DNAS helper request is already running";
+            dnas_busy = true;
+            if (requested == "status") dnas_next_refresh = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            dnas_workers->submit([&, requested]() -> std::function<void()> {
+                const std::string result = run_dnas_helper(requested);
+                return [&, requested, result] {
+                    dnas_state = result;
+                    dnas_busy = false;
+                    if (requested != "status") dnas_next_refresh = std::chrono::steady_clock::now();
+                    log("dnas helper " + requested + ": " + result);
+                };
+            });
+            return requested + " queued";
+        };
+#endif
         OmegaServer server(
             accounts, cfg,
             [&](std::uint32_t conn, std::vector<std::uint8_t> frame) {
@@ -730,6 +941,19 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
                 else tcp.close(conn);
             },
             log, unix_now);
+#ifndef _WIN32
+        if (dnas_workers) {
+            server.set_dnas_control([&](std::string_view action) -> std::string {
+                if (action.empty()) {
+                    if (!dnas_busy && std::chrono::steady_clock::now() >= dnas_next_refresh)
+                        submit_dnas("status");
+                    return dnas_state + (dnas_busy ? " (updating)" : "");
+                }
+                return submit_dnas(std::string(action));
+            });
+            server.admin_command("dnas status", "startup");
+        }
+#endif
         // 132on2h: the password work (PBKDF2) on the pool; its answers are drained on this thread after each poll.
         server.set_hash_runner([&](OmegaServer::PasswordWork work, OmegaServer::PasswordDone done) {
             passwords.submit([work = std::move(work), done = std::move(done)]() mutable -> std::function<void()> {
@@ -737,9 +961,12 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
                 return [done = std::move(done), result]() { done(std::move(*result)); };
             });
         });
+        web.attach(&server);  // 134web1: this life's server (a restart signs the web admins out)
+        player_web.attach(&server);
         server.set_policy_file(s.policy_path, s.backups);
         server.stats() = std::move(stats);
         server.social() = std::move(social);
+        server.recover_deleted_accounts();  // complete durable account removals before accepting traffic
         server.chat_filter() = std::move(filter);
         std::optional<RelayCore> relay;
         if (udp.is_open()) {
@@ -806,6 +1033,7 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
                 hex_preview(bytes, 64));
             auto out = it->second.feed(bytes);
             for (const auto& line : out.log) log("rt conn " + std::to_string(conn) + ": " + line);
+            if (out.connected) server.set_conn_note(conn | kOriginalConn, it->second.client_info());  // 134web1
             if (!out.to_client.empty()) original.send(conn, std::move(out.to_client));
             for (const auto& f : out.medius) {
                 ++frames_this_tick;
@@ -831,7 +1059,18 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
             if (g_stop && !pending_now) server.request_stop(OmegaServer::Lifecycle::Shutdown, 0, "the server is stopping");
             tcp.poll(passwords.outstanding() ? 2 : (s.original_port >= 0 ? 20 : 50), events, relay ? &udp : nullptr);
             if (s.original_port >= 0) original.poll(0, rt_events);
+            if (web_open) {  // 134web1
+                web_tcp.poll(0, web_events);
+                web.tick();
+            }
+            if (player_web_open) {
+                player_web_tcp.poll(0, player_web_events);
+                player_web.tick();
+            }
             passwords.drain();
+#ifndef _WIN32
+            if (dnas_workers) dnas_workers->drain();
+#endif
             if (dns_setup) {  // 134on5: the DNS responder (polled each tick; at most 50 ms late)
                 for (int n = 0; n < 256; ++n) {
                     auto d = dns_socket.receive();
@@ -853,6 +1092,19 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
                     if (d->ip != dns_setup->upstream->first) continue;
                     if (auto back = dns_forwarder.incoming(d->bytes, steady_ms()))
                         dns_socket.send_to(back->ip, back->port, back->reply);
+                }
+            }
+            if (nat_socket.is_open()) {  // 134on7: the NAT service (polled each tick, like the DNS responder)
+                for (int n = 0; n < 256; ++n) {
+                    auto d = nat_socket.receive();
+                    if (!d) break;
+                    if (const auto answer = nat_service_answer(d->bytes, d->ip, d->port)) {
+                        nat_socket.send_to(d->ip, d->port, *answer);
+                        log("nat: " + ip_text(d->ip) + ":" + std::to_string(d->port) + " resolved (" + hex_preview(d->bytes) + ")");
+                    } else if (!(d->bytes.size() == 4 && d->bytes[3] == 0xd4)) {  // the 5 s heartbeat: not logged
+                        log("nat: " + ip_text(d->ip) + ":" + std::to_string(d->port) + " sent " +
+                            std::to_string(d->bytes.size()) + " byte(s), no answer (" + hex_preview(d->bytes) + ")");
+                    }
                 }
             }
             if (relay) {
@@ -918,6 +1170,8 @@ int run_server(int argc, char** argv, bool service, bool check_only = false) {
         drain.disconnected = [&](std::uint32_t conn) { server.on_disconnect(conn); };
         const auto drain_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (tcp.connection_count() > 0 && std::chrono::steady_clock::now() < drain_until) tcp.poll(20, drain);
+        web.attach(nullptr);  // 134web1: before this life's server is destroyed
+        player_web.attach(nullptr);
         if (relay) log(relay->status(steady_ms()));
         if (!restart) {
             log("omega_server stopping");

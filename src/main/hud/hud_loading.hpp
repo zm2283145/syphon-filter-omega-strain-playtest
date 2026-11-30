@@ -137,6 +137,8 @@ struct LoadingFrameServices {
     std::function<std::uint64_t()> ticks;
     // The font behind a handle (0036a300's +0x4ee508; the text objects' +20).
     std::function<const GuiFont*(std::uint32_t)> font;
+    // Port-only presentation: extra GUI units on each side, without changing glyph size or IE state.
+    std::uint32_t port_text_expand = 0;
 };
 // One frame of the thread 00166840 after its wakeup (0x166850..0x166e50):
 // the first run sets 0x4ee520 to the clock; countdown = *0x48a050 + 1;

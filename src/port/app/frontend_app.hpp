@@ -240,7 +240,9 @@ public:
     // Does nothing outside an online game. The frame returns the connection-path
     // notices (132on2f, port-only; none for an original-kind session) for the level's HUD ticker.
     std::vector<std::string> online_level_frame();
-    // End reporting/advertising without destroying the connection borrowed by
+    // PORT-ONLY (134p5n3, research/ONLINE.md §7): the platform tag of the online game's player with this agent name
+    // (OnlineLobbyHost::platform_tag: online_platform_badges on and the server's Roster); nullopt outside an online game.
+    std::optional<std::string> online_platform_tag(const std::string& name);    // End reporting/advertising without destroying the connection borrowed by
     // the level's LanNetCore. release_network_level runs after level locals die.
     void network_level_exit(const AgentStatistics* live, bool completed);
     void release_network_level();

@@ -1,4 +1,4 @@
-# Deploying omega_server (132on2d, 132on2g, 132on2h)
+# Deploying omega_server (132on2d, 132on2g, 132on2h, 134web1)
 
 `omega_server` is the port's own lobby server (PORT-ONLY; design in [ONLINE.md](ONLINE.md) §5 – §6). It does the
 following:
@@ -35,8 +35,27 @@ A direct build:
 g++ -std=c++20 -O2 -pthread -Isrc/port/online src/port/online/*.cpp src/port/app/omega_server_main.cpp -o omega_server
 ```
 
-[U] The Linux build has not been run in this project yet (the agent's WSL had no compiler), so expect small fixes the
-first time. The Dockerfile (§5.4) runs the same command.
+**Linux build, checked (134az1).** Built and run on Ubuntu 24.04 (WSL) with g++ 13 and g++ 12 (Debian bookworm's
+compiler): every file compiles (three harmless unused-variable warnings with `-Wall -Wextra`), the server starts,
+answers `check`, `admin ... status`, `login`, its DNS responder and its NAT port, and stops cleanly on `shutdown now`
+(exit 0). `omega_server load` (§12) with 32 clients and the relay passed there (1500 of 1500 datagrams echoed, no
+extension frame to the original-kind clients). The command above left out `src/port/app/omega_server_load.cpp`, which `omega_server_main.cpp` needs; the
+correct, tested ways are:
+
+```
+sh tools/deploy/build_omega_server.sh . ./omega_server                      # g++ only; JOBS=2 compiles two files at once
+cmake -S . -B build-server -DOMEGA_SERVER_ONLY=ON && cmake --build build-server   # CMake: the server alone, no game
+```
+
+Two Linux-only defects were fixed on the way:
+- **SIGPIPE.** A `send()` to a connection the client had already reset raised SIGPIPE, which ends a POSIX process: one
+  client disconnecting while the server still had bytes queued for it would have stopped the whole server. The
+  transport now sends with `MSG_NOSIGNAL` (`online_tcp.cpp`), and `omega_server` also ignores SIGPIPE.
+- **The `status` memory peak** read `ru_maxrss` against `VmRSS` and could show a peak below the current size; both
+  now come from `/proc/self/status` (`VmHWM`).
+
+Each compiler process needs about 400 MB (g++ 13, `online_server.cpp`), so a 1 GB VM builds with one job and a swap
+file (the Azure kit, §13, does this).
 
 **Deployment files** (132on2g, `tools/deploy/`, no secrets in any of them):
 - `omega_server.example.cfg`: every config key with its default (§4);
@@ -340,7 +359,14 @@ sudo systemctl daemon-reload && sudo systemctl enable --now omega_server
 - A warned stop or restart (the players get 60 s of notice): `omega_server admin 127.0.0.1:10075 --token TOKEN
   shutdown 60 maintenance` (or `restart 60`). An in-process restart (§5.5) keeps the process, so systemd sees no stop.
 
-[U] The unit has not been run on a Linux host in this project (no Linux host or compiler here).
+For DNS on UDP 53 (§10.1) and a DNAS server on TCP 443, the service also needs `AmbientCapabilities=CAP_NET_BIND_SERVICE`
+(and `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`): the Azure kit's cloud-init writes that as the drop-in
+`/etc/systemd/system/omega_server.service.d/10-cloud.conf` (§13).
+
+134az1 ran it under systemd on Ubuntu 24.04 (WSL), installed by the Azure kit's `omega-server-install` (§13): the service
+started as `omega` with only `CAP_NET_BIND_SERVICE`, bound UDP 53 / TCP 10075 / UDP 10075 / TCP 10080, answered DNS and
+`admin ... status`, survived 250 connections reset by their clients (`NRestarts=0`), and `systemctl stop` ended it
+gracefully (`omega_server stopping`, `Deactivated successfully`).
 
 ### 5.3 Windows: a service
 
@@ -395,7 +421,12 @@ docker run -d --name omega_server --restart unless-stopped --stop-timeout 30 \
 - The in-level game traffic is between the players' games (§2.1), so only the lobby port and the relay's port are
   published.
 
-[U] The image has not been built here (no Docker on the agent's machine); its build command is the Linux build of §1.
+For real PS2s publish the PS2 ports too (`-p 53:53/udp -p 10075:10075/tcp -p 10075:10075/udp -p 10080:10080/tcp`, with
+the §10.1 config); the Dockerfile's header has the line, and how to give the unprivileged user port 53.
+
+[U] The image has not been built here (no Docker on the agent's machine). 134az1 fixed its build (the single `g++`
+line left out `omega_server_load.cpp`, so it could not link; it now runs `tools/deploy/build_omega_server.sh`) and ran
+the same script with Debian bookworm's compiler version (g++ 12) on Ubuntu.
 
 ### 5.5 Stopping and restarting
 
@@ -452,6 +483,7 @@ omega_server admin HOST:10075 --user NAME --password PASSWORD <command...>
 | `kick NAME [reason]` | disconnects the player |
 | `close WORLD` | closes a game (its players get a notice) |
 | `broadcast TEXT` | a notice to every port client online |
+| `msg NAME TEXT` (134web1; also `tell`) | a private server line to one player online: a notice to a port client, a private chat line from "omega_server" to an original client |
 | `cheats [on\|off]` | shows or sets `allow_cheats` live |
 | `mods` | the mod policy and each connection's mod report |
 | `relay` | the relay's limits and counters, one line per endpoint (132on2e) |
@@ -583,6 +615,8 @@ A second announcement page.
   on the loop; they are rare.
 - **The relay.** Off unless `relay_port` is set. Its tokens, same-game forwarding and rate limits are in §2.3.
 - **Admin token.** Make `admin_token` long and random, or leave it empty and use admin accounts. Wrong tokens are throttled like failed logins, and a refused token is never written to the log.
+- **The web admin page** (134web1, §14). Off by default; loopback only, so it is reached over an SSH tunnel. Its own
+  security notes are in §14.4.
 - **Run unprivileged.** Run it as an unprivileged user that owns only its working directory.
 - **Malformed input (133on1).** Every byte from the network goes through fixed-size readers: the frame reader refuses
   a length over 64 KiB, each Medius request shorter than its original size is logged and dropped, the extension and
@@ -627,15 +661,21 @@ The DISABLE_SECURITY patch keeps working with or without the key: a patched clie
 
 **b) DNAS.** Sony's DNAS servers are gone, and omega_server has no DNAS. Run a DNAS replacement that replays the
 captured answers (they are Sony's data, so the port does not ship them and you obtain them yourself):
+The optional [DNASrep companion kit](../tools/deploy/dnas/README.md), added 2026-11-03 at the user's request,
+prepares the pinned gh0stl1ne/DNASrep US service alongside omega_server. Preparation is validated; its container
+and unmodified PS2 authentication are not yet tested. Captures and certificates stay in ignored local output.
+
 - clank-dnas (MIT, a Docker image built on DNASrep): https://github.com/hashsploit/clank-dnas; or
-- DNASrep (AGPL-3.0, Apache + PHP + an OpenSSL 1.0.2 with the old SSL hello): https://github.com/corbin-zip/DNASrep.
+- DNASrep (AGPL-3.0, Apache + PHP + an OpenSSL 1.0.2 with the old SSL hello): https://gitlab.com/gh0stl1ne/DNASrep.
   Its `www/dnas/us-gw/packets` holds the US captures. Its README lists Syphon Filter: The Omega Strain (US and EU).
 
+(The port itself ships no DNAS server, and the Azure kit of §13 leaves TCP 443 shut; the tested path is the DNAS-off codes.)
 It must answer HTTPS on port 443 for `gate1.us.dnas.playstation.org` (NTSC-U; `eu` / `jp` for the other regions)
 with the replacement's own certificates. Ignore its bundled DNS server (Bind9 / dnsmasq): omega_server's DNS points
 the DNAS names at it (below). Note its address (it can be the omega_server host, if port 443 is free there). [U] DNASrep's
-certificates expired on 2026-04-16: if the DNAS step fails with a certificate error, make new ones with the same
-subject and issuer names (its `etc/dnas` files show them).
+US certificate expired on 2026-04-16 (confirmed from the pinned certificate on 2026-11-03). Real PS2 acceptance
+and any replacement certificate's trust compatibility remain unverified; do not assume a newly generated
+certificate with the same subject/issuer will work.
 
 **c) DNS.** Start omega_server with its DNS responder:
 ```
@@ -673,6 +713,13 @@ The order the server sees:
 4. the connect `(decrypted, context 3)`, then the usual Medius flow (ONLINE.md §8.5, §8.6).
 
 The in-level traffic of a PS2 game is peer to peer on port 3658 (ONLINE.md §8.3 item 8).
+
+**e) Hosting from a PS2 (134on7).** Before an original client may host, it resolves its own public address with the
+server's NAT service (ONLINE.md §8.7). omega_server opens this service on UDP, on the same port number as the
+original listener (UDP 10075 above), and logs `original clients: NAT service on UDP ...`. Allow that UDP port in the
+firewall as well. On Windows: `New-NetFirewallRule -DisplayName "omega_server NAT" -Direction Inbound -Protocol UDP
+-LocalPort 10075 -Action Allow`. Use `nat_port=N` (or `--nat-port N|any|off`) to choose another port. `public_ip`
+must be the address the PS2 sees in the reply. Without the service the host shows "Failed to create mission".
 
 Untested on real hardware so far (no PS2 at hand). The PCSX2 equivalent keeps the pnach's DNAS line, drops its four
 DISABLE_SECURITY lines and sets `original_rt_key=`.
@@ -756,3 +803,254 @@ What remains is by design: sign-up and login latency under a burst is the passwo
 iterations about 0.1 s of CPU per digest, four at a time here). A real burst of that size is unlikely; raise
 `password_threads` on a bigger host. The remaining loop p99 of about 15 ms is the once-a-second store write
 (an fsync).
+
+## 13. Cloud VM (Azure) (134az1)
+
+**2026-11-03 update:** [isolated deployment guide](../tools/deploy/azure/AZURE_QUICKSTART.md) supersedes the
+historical defaults below. The optional `-WithDnas` companion opens 443 and sets DNAS DNS; `-WithWebAdmin`
+adds HTTPS 8443 with one operator `/32` allow and an explicit deny for everyone else. New deployments require
+a fresh resource group and create their own unpeered VNet. Requested group/VM: `stena-dev-test` / `stena-dev-sfos`.
+Default sizing is now B2ls_v2 with 64 GiB Standard SSD. Azure execution and real PS2 DNAS remain unvalidated.
+
+A small Linux VM with a static public IP, so real PS2s with the original disc can be pointed at omega_server from
+anywhere. The kit is in `tools/deploy/azure/`; it creates nothing by itself:
+
+| File | What it does |
+|---|---|
+| `deploy.ps1` | prints the `az` / `ssh` / `scp` commands; runs them only with `-Execute` |
+| `main.bicep` | the VNet, the NSG, the NIC (fixed private IP 10.42.0.10) and an Ubuntu 24.04 LTS VM (SSH key only) |
+| `cloud-init.yaml` | a template: installs `g++` and `git`, writes `/etc/omega_server/deploy.env`, installs `omega-server-install`, runs its `--prepare` |
+| `omega-server-install.sh` | on the VM: the user, the folders, a swap file on a 1 GB VM, `omega_server.cfg`, the unit and its drop-in; builds from a tarball or a repository and starts the service |
+| `teardown.ps1` | prints (or with `-Execute` runs) the deletion of the resource group |
+
+### 13.1 What is opened (checked against `omega_server_main.cpp`)
+
+| NSG rule | Listener in omega_server | Config key (written by the kit) | Who |
+|---|---|---|---|
+| UDP 53 | the DNS responder (`UdpSocket dns_socket`; UDP only, no TCP listener) | `dns_port=53` | the PS2's manual DNS |
+| TCP 10075 | the original-client listener (SCE-RT; the disc's `MAS_PORT`) | `original_port=10075` | the PS2's lobby connection |
+| UDP 10075 | the NAT service (the original host's address resolution, §10.1 e) | `nat_port=0` (= `original_port`, over UDP) | a PS2 that hosts a game |
+| TCP 10080 | the port clients' framing (`port`), which also carries `omega_server admin` | `port=10080` | PC port players; the admin |
+| TCP 443 | **not opened** (the port ships no DNAS server; `openDnas=false`) | — | — |
+| TCP 22 | sshd | — | the operator's address only (`-SshSourceIp`) |
+
+Nothing else is opened. TCP 53 is not, because the responder has no TCP listener (a PS2 resolves its names over UDP).
+The web admin page (134web1, §14) needs no rule either: it listens on the VM's loopback and is reached through the SSH
+port the operator already has.
+The relay (UDP `relay_port`) is off and PS2 sessions are never offered it (§2.3). The in-level game traffic (UDP 3658)
+goes between the players' consoles, not through the VM (§10.1 d). `-GameSourcePrefix A.B.C.D[/NN]` limits the game
+ports to the players' addresses, which is advisable: the DNS responder answers only its own names (other names are
+refused, so the VM is no open resolver), but anyone could query it.
+
+### 13.2 Deploy
+
+You need the Azure CLI logged in (`az login`) and an SSH key pair. From the repository root:
+
+```
+pwsh tools/deploy/azure/deploy.ps1 -ResourceGroup omega-rg -Location eastus -SshSourceIp <your public IP> -AdminKey ~/.ssh/id_ed25519.pub
+```
+
+prints every command. Read them, then run the same line with `-Execute`. The steps:
+1. A resource group of its own, tagged `purpose=omega_server`.
+2. A static Standard public IPv4 address (`omega-ip`). The script reads its address for the next step.
+3. `cloud-init.yaml` rendered with that address (`public_ip`, `dns_ip`, and `dns_dnas_ip`, unset unless you
+   pass `-DnasIp`), and the parameters file for `main.bicep`. Both go to `local/deploy/azure-omega/`.
+4. `az deployment group create` with `main.bicep`.
+5. The sources:
+   - by default, `git archive` of only the server's files (`src/port/online`, `src/port/app/omega_server_main.cpp`,
+     `src/port/app/omega_server_load.cpp`, `tools/deploy`; no game data, which the server never needs), copied with
+     `scp`, then `sudo omega-server-install --tarball ...` on the VM;
+   - or, with `-SourceRepo URL [-SourceRef BRANCH]`, cloud-init fetches only those files from that repository (a sparse,
+     shallow clone) and builds them itself.
+
+On the VM, `omega-server-install` writes `/var/lib/omega_server/omega_server.cfg` once:
+- `public_ip` and `dns_ip`: the static IP;
+- `bind=10.42.0.10`: the NIC's private address, which Azure maps the public IP onto. Binding it, rather than
+  `0.0.0.0`, also keeps clear of systemd-resolved's `127.0.0.53:53`;
+- `original_port=10075`, `port=10080`, `nat_port=0`, `dns_port=53`, `dns_dnas_ip`;
+- a random `admin_token`.
+
+It installs the unit of §5.2 with a drop-in that grants only `CAP_NET_BIND_SERVICE` (for 53 and 443) and
+`LimitNOFILE=8192`. Then it runs `omega_server check` and starts the service. To give an unpatched disc the RT key
+(§10.1 a), copy the key file to `/var/lib/omega_server/` (owner `omega`, mode 0640), uncomment `original_rt_key=` in
+the config and run `sudo systemctl restart omega_server`. A config edit is kept by later `--tarball` updates.
+
+To update the server later, run step 5 again (a new tarball and `--tarball`). If the address ever changes, run
+`sudo omega-server-install --set-ip A.B.C.D`.
+
+### 13.3 Pointing a PS2 at it
+
+In the disc's network setup (§10.1 d), set the DNS to manual, with **Primary DNS = the VM's public IP** and the
+secondary empty. Nothing else changes on the PS2. Through the home router, the PS2 then asks the VM:
+1. DNS (UDP 53) for the MAS name;
+2. the lobby on TCP 10075;
+3. for a host, the NAT service on UDP 10075.
+
+**DNAS.** The retail disc runs Sony's DNAS check before it connects, and Sony's DNAS servers are gone. The port does not
+ship a DNAS server (it would have to impersonate Sony's service). The tested path is the DNAS-off / DISABLE_SECURITY codes
+from `tools/pcsx2/SCUS-97264_D5605611.pnach`: PCSX2 applies them as a patch file; on a real PS2 enter the same
+addresses and values as a code list in a cheat device (GameShark / CodeBreaker / Action Replay MAX; raw form in
+tools/ps2/SCUS-97264_online_raw_codes.txt) and boot the disc
+through it. With them the disc skips DNAS and the RT encryption and goes straight to this VM.
+
+The player's router must let the console's outgoing connections through (all home routers do). For a PS2-hosted game,
+the joiners reach the host's console directly on UDP 3658, so the host's router must allow or forward that (§2.5).
+
+### 13.4 Checking it
+
+```
+ssh omegaadmin@<IP> sudo journalctl -u omega_server -f                  # the live log (stdout)
+ssh omegaadmin@<IP> sudo tail -f /var/lib/omega_server/omega_server.log # the log file (rotated, §8)
+ssh omegaadmin@<IP> 'sudo sh -c "/opt/omega_server/omega_server admin 10.42.0.10:10080 --token $(sed -n s/^admin_token=//p /var/lib/omega_server/omega_server.cfg) status"'
+ssh omegaadmin@<IP> sudo cat /var/log/cloud-init-output.log             # the first boot, the build
+```
+
+At start the log lists the listeners. A PS2's arrival then shows, in this order:
+1. `dns <PS2's public IP>: gate1.us.dnas.playstation.org (type 1) answered`;
+2. the MAS name;
+3. `rt conn N: ...` (§10.1).
+
+`omega_server check --data-dir /var/lib/omega_server --config omega_server.cfg` (run as `omega`) checks an edited
+config without starting anything.
+
+### 13.5 Tearing it down
+
+```
+pwsh tools/deploy/azure/teardown.ps1 -ResourceGroup omega-rg              # prints
+pwsh tools/deploy/azure/teardown.ps1 -ResourceGroup omega-rg -Execute     # deletes the group and everything in it
+```
+
+The script deletes only a group tagged `purpose=omega_server`. It prints how to copy the accounts and statistics off
+first. The public IP is billed until it is deleted, even while the VM is stopped (deallocated).
+
+### 13.6 Cost (approximate)
+
+Pay-as-you-go Linux prices in East US, 730 hours a month; other regions differ, so check the Azure pricing calculator.
+
+| Item | Per month |
+|---|---|
+| VM Standard_B1s (1 vCPU, 1 GiB; the default) | about US$7.60 |
+| or Standard_B1ms (1 vCPU, 2 GiB) / Standard_B2s (2 vCPU, 4 GiB) | about US$15 / US$30 |
+| static Standard public IPv4 | about US$3.65 |
+| 30 GB Standard HDD OS disk (`Standard_LRS`) | about US$1.50 |
+| outbound traffic | the first 100 GB a month are free; the lobby uses a few KB per player-minute |
+
+Total with B1s: about **US$13 a month**. Deallocating the VM (`az vm deallocate`) stops the VM charge but not the IP or
+the disk. The B1s runs the server comfortably (the load test, §12, peaked near 12 MB). The first build takes a few
+minutes there: one compiler job, with the swap file.
+
+[U] Not deployed: the agent had no permission to create Azure resources. What was checked:
+- `main.bicep`: `bicep lint` and `bicep build` (the standalone Bicep CLI 0.30.23) are clean.
+- The rendered cloud-init: `cloud-init schema` says it is valid, and its embedded script equals the committed one.
+- `omega-server-install.sh --prepare` / `--tarball` / `--set-ip`: run under systemd on Ubuntu 24.04 (WSL) from a
+  `git archive` tarball, with loopback addresses in place of the VM's (§5.2).
+- `deploy.ps1` (print mode, and its refusals of `0.0.0.0/0` and of a private key) and `teardown.ps1`: run in
+  Windows PowerShell 5.1 and PowerShell 7.
+
+Untested: cloud-init's first boot on a real VM, the NSG, `-Execute` against Azure, and a real PS2 over the internet.
+
+## 14. The web admin page (PORT-ONLY, 134web1)
+
+A page in the browser for what the console and `omega_server admin` do: the server's state, the players with their
+platforms, the open games, recent results, the bans, a live log, and the common actions. It is port-made (the original
+Medius operator tools were never on the disc). Code: `src/port/online/online_web_admin.*` (our own small HTTP/1.1
+server inside omega_server's loop; no third-party code, no CDN; the page is one self-contained HTML file with its
+CSS and script inline).
+
+### 14.1 Turning it on
+
+It is **off by default**. In the config (§4):
+
+```
+web_admin=1
+# default 10081
+web_port=10081
+# default 127.0.0.1; only loopback addresses are accepted in this version
+web_bind=127.0.0.1
+# a web admin is signed out after this long without a request (default 30m; at most 12 h per session)
+web_session_idle=30m
+```
+
+or on the command line: `--web-admin [--web-port N] [--web-bind IP]`. At start the log says
+`web admin (PORT-ONLY): http://127.0.0.1:10081/ ...`, and `omega_server check` reports the setting. A `web_bind` that
+is not a loopback address (`0.0.0.0`, a LAN or public address) is **refused at start** in this version: the page
+speaks plain HTTP, so it must not face a network. The web port is opened once per process: an in-process `restart`
+keeps it (and signs the web admins out); changing `web_*` needs a process restart.
+
+### 14.2 Reaching it
+
+- On the server host: browse `http://127.0.0.1:10081/`.
+- From your own machine: tunnel it over SSH, then browse `http://127.0.0.1:10081/` locally:
+
+```
+ssh -L 10081:127.0.0.1:10081 omegaadmin@IP
+```
+
+  (`omegaadmin` is the Azure kit's default user, §13; use the server's own user elsewhere). The tunnel carries the page
+  encrypted; nothing on the server is opened to the network.
+
+**Signing in.** Leave the account name empty and give the `admin_token`, or give an admin account's name and password
+(`admin <name> on` makes one). The sign-in goes through the same limits as the rest of the server: the token through
+the failed-login throttle under the name `<admin token>` per address (as `omega_server admin --token`), an account
+through `login_attempts_per_ip` / `login_attempts_per_account` and the failed-login throttle of the game's login. An
+account that is not an admin, or is banned, is refused. The password work runs on the password threads.
+
+### 14.3 What it shows and does
+
+Refreshed every 3 seconds (the log every 2):
+- **Server:** name, version, uptime, connections (port / original), players logged in, games, accounts and bans,
+  the finished games kept, the loop's work (p99), the process's CPU and memory, a pending shutdown / restart.
+- **Players:** every connection, logged in or not: name, **platform** (ONLINE.md §7.1), connection kind (port /
+  original), address, where (lobby, an original client's channel, in a game), the game, how long it has been connected.
+  - Platform: "PS2 (original disc)" for an original (SCE-RT) session, with its RT connect line as a note. A real PS2
+    and PCSX2 send the same bytes, so the server cannot tell them apart (ONLINE.md §7.1 lists what was checked).
+  - "PC (Windows)", "PC (Linux)", "PS Vita", "PS5" for a port client that sends the Hello's `os` (134web1 and later).
+  - "port (unknown)" for an older port client.
+- **Open games:** world id, name, mission / filter (from the host's own statistics record, ONLINE.md §3.6; until it
+  arrives, the four numbers of the game name), host and its address, the players with their platforms, password, age.
+- **Recent results:** the last 20 finished games, each player's statistics change. **Bans** with an Unban button.
+- **Accounts:** a separate authenticated search and page view of all stored accounts, including offline accounts.
+  It shows ID, name, creation time, admin flag, active ban status, expiry and reason, with Ban / Unban actions. The
+  endpoint returns at most 50 rows per request, sorted by ID; the 3-second status refresh does not fetch it. Password
+  salts, digests and session tokens are never returned by this endpoint.
+- **Log:** the last 500 lines of the server log, appended as they come.
+
+Every action is a POST that runs the console's own command through `OmegaServer::admin_command`, the code path of the
+console and `omega_server admin`; the audit line names the web admin (`admin web:<name>: ...`):
+
+| Page action | Console command |
+|---|---|
+| Announce | `broadcast <text>` |
+| Message (a player's row) | `msg <name> <text>` (new in 134web1, also in the console: a private server line; a port client gets a notice, an original client a private chat line from "omega_server") |
+| Kick | `kick <name> [reason]` |
+| Ban / Unban | `ban <name> <duration> [reason]` (30m, 2h, 7d, seconds or perm) / `unban <name>` (the account store's own bans) |
+| Close (a game's row) | `close <world id>` |
+| Shutdown / Restart | `shutdown <seconds> [reason]` / `restart <seconds> [reason]` (seconds, 5m or now) (the players are warned) |
+| Cancel pending | `shutdown cancel` |
+
+### 14.4 Security notes
+
+- **Loopback only, plain HTTP.** No TLS in this version; the bind is refused unless it is 127.0.0.0/8 or `localhost`.
+  Anyone with a shell on the server host can reach the port, but still needs the token or an admin account.
+- **Sessions.** A 256-bit random token in the cookie `omega_admin_session` (`HttpOnly; SameSite=Strict; Path=/`),
+  kept in memory only; idle after `web_session_idle`, at most 12 hours, at most 32 at once; a restart signs everyone
+  out; Sign out ends it.
+- **CSRF.** Every POST needs the session's own CSRF token (header `X-CSRF-Token`, or a `csrf` form field), the header
+  `X-Omega-Admin: 1` (a cross-site form cannot send it, and a cross-site script would need a CORS preflight the server
+  never grants), a form body, and, when the browser sends `Origin`, the page's own origin.
+- **DNS rebinding.** Only `Host: 127.0.0.1:<port>`, `localhost:<port>` (or the configured loopback bind) is answered.
+- **The page.** A Content-Security-Policy with a per-response nonce (no other script or style runs, nothing is loaded
+  from elsewhere, no framing); every value from the server is inserted as text, never as HTML.
+- **Limits.** One request per connection, 10 s for a request to arrive, 16 connections at once, 8 KiB of headers,
+  16 KiB of body, no chunked bodies.
+- **Logging.** Sign-ins, refusals, sign-outs and every action are logged; the token and passwords never are.
+
+### 14.5 Tests
+
+The core test "Online server web admin" (`tests/online_web_admin_tests.cpp`): the HTTP parser (each refusal: 400,
+413, 431, 501, 505) and the exact response bytes; the form, cookie and JSON helpers; the config keys and the refused
+public bind; the Hello's `os` both ways; sign-in (the token throttle locks after `login_failures`, a non-admin and a
+wrong password are refused), the cookie flags, CSRF, the marker header, the Origin and Host checks, idle expiry, a
+restart, a request timeout; the status JSON's shape with a Windows client, an older client, a Vita client and an
+original session; every action and its audit line; and a loopback run with omega_server's two listeners, a port
+client and the page over real sockets.

@@ -3,14 +3,16 @@
 // fills (vector 0x587ff0, inventory.cc) and an actor's +0x3528 item list of
 // {item index, count} pairs. The row's +0x28 resource handle is loaded by
 // 004703b0 (level load, through the weapon model library) and freed by
-// 004702a0 (teardown); pickups, HUD display and the multiplayer sends are
-// outside this component.
+// 004702a0 (teardown); pickups and HUD display are outside this component.
+// The cNetInventoryMsg sender is installed by the live mission host.
 
 #include "localization.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace omega {
@@ -53,11 +55,15 @@ class ItemInventory {
 public:
     // 00470870 (solo): a negative index is ignored; the item's pair gets
     // count += n, or {index, n} is appended.
-    void add(std::int32_t index, std::int32_t count);
+    void add(std::int32_t index, std::int32_t count, bool silent = false);
     // 004706c0 (solo): n < held subtracts n and returns n; otherwise the
     // count becomes 0 (the pair stays) and the old count is returned. A
     // negative index or a missing pair returns 0.
-    std::int32_t remove(std::int32_t index, std::int32_t count);
+    std::int32_t remove(std::int32_t index, std::int32_t count, bool silent = false);
+    // 00470870 / 004706c0 call this only for a newly appended item pair,
+    // or an existing pair's removal, with the original requested count.
+    using NetworkSend = std::function<void(std::int16_t, std::uint8_t, bool)>;
+    void set_network_send(NetworkSend send) { network_send_ = std::move(send); }
     // 00470560: the pair's count, 0 when absent.
     std::int32_t count(std::int32_t index) const;
     // 004704f0: any pair with a nonzero count.
@@ -66,6 +72,7 @@ public:
 private:
     ItemStack* find(std::int32_t index);
     std::vector<ItemStack> stacks_;
+    NetworkSend network_send_;
 };
 
 }

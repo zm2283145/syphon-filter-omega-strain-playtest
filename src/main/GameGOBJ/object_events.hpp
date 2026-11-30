@@ -35,6 +35,7 @@ public:
     void add(const PopulationObject& object);
     void remove(std::uint32_t id);
     const PathMotion& motion(std::uint32_t id) const;
+    PathMotion* find_motion(std::uint32_t id);
     void set_filter(Filter filter);
     void send(std::uint32_t id, ObjectMessage message);
     void script_trigger(std::uint32_t id);

@@ -1,0 +1,345 @@
+diff --git a/hardening_test.go b/hardening_test.go
+new file mode 100644
+index 0000000..e7cb0fd
+--- /dev/null
++++ b/hardening_test.go
+@@ -0,0 +1,127 @@
++package main
++
++import (
++	"bufio"
++	"bytes"
++	"crypto/tls"
++	"io"
++	"net"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestHTTPFramingRejectsMalformedLengthsAndBounds(t *testing.T) {
++	for _, tc := range []struct {
++		name, raw string
++	}{
++		{"negative", "Content-Length: -1"},
++		{"overflow", "Content-Length: 999999999999999999999999999"},
++		{"nonnumeric", "Content-Length: x"},
++		{"duplicate", "Content-Length: 1\r\ncontent-length: 1"},
++		{"oversized body", "Content-Length: 65537"},
++		{"transfer encoding", "Transfer-Encoding: chunked"},
++		{"missing length", "Host: example.org"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			raw := []byte("POST /us-gw/v2.5_others HTTP/1.0\r\n" + tc.raw + "\r\n\r\n")
++			if done, _, err := parseHTTPRequestBounded(raw); err == nil || done {
++				t.Fatalf("accepted malformed framing: done=%t err=%v", done, err)
++			}
++		})
++	}
++	if done, _, err := parseHTTPRequestBounded(bytes.Repeat([]byte{'A'}, maxHTTPHeader+1)); err == nil || done {
++		t.Fatal("unbounded incomplete header")
++	}
++	valid := []byte("POST /us-gw/v2.5_others HTTP/1.0\r\nContent-Length: 3\r\n\r\nabc")
++	if done, req, err := parseHTTPRequestBounded(valid[:len(valid)-1]); done || err != nil || req.body != nil {
++		t.Fatalf("partial request: done=%t err=%v", done, err)
++	}
++	if done, req, err := parseHTTPRequestBounded(valid); !done || err != nil || string(req.body) != "abc" {
++		t.Fatalf("valid request: done=%t err=%v body=%q", done, err, req.body)
++	}
++}
++
++func TestMalformedClientHelloAndRecordLimits(t *testing.T) {
++	// A v3 hello with version+random but no session length used to index p[34].
++	v3 := append([]byte{hsClientHello, 0, 0, 34}, make([]byte, 34)...)
++	record := append([]byte{ctHandshake, 3, 1, 0, byte(len(v3))}, v3...)
++	c := &tls10Conn{br: bufio.NewReader(bytes.NewReader(record))}
++	if _, err := c.readClientHello(); err == nil {
++		t.Fatal("accepted truncated ClientHello")
++	}
++	big := bytes.Repeat([]byte{0}, maxPlaintext+1)
++	record = append([]byte{ctHandshake, 3, 1, byte(len(big) >> 8), byte(len(big))}, big...)
++	c = &tls10Conn{br: bufio.NewReader(bytes.NewReader(record))}
++	if _, _, err := c.readRecord(); err == nil || !strings.Contains(err.Error(), "too large") {
++		t.Fatalf("accepted oversized plaintext TLS record: %v", err)
++	}
++}
++
++func TestAcceptedClientCapacity(t *testing.T) {
++	srv := &Server{defaultRegion: "us", certs: map[string]*tls.Certificate{"us": ptrTestCert(t)}}
++	clients := make(chan struct{}, 1)
++	clients <- struct{}{}
++	server, peer := net.Pipe()
++	defer peer.Close()
++	if srv.serveAcceptedTLS10(server, clients) {
++		t.Fatal("accepted client above capacity")
++	}
++	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
++	var b [1]byte
++	if _, err := peer.Read(b[:]); err != io.EOF {
++		t.Fatalf("rejected client not closed: %v", err)
++	}
++	<-clients
++	server, peer = net.Pipe()
++	if !srv.serveAcceptedTLS10(server, clients) {
++		t.Fatal("rejected client below capacity")
++	}
++	peer.Close()
++	deadline := time.Now().Add(time.Second)
++	for len(clients) != 0 && time.Now().Before(deadline) {
++		time.Sleep(time.Millisecond)
++	}
++	if len(clients) != 0 {
++		t.Fatal("client slot not released after disconnect")
++	}
++}
++
++type deadlineRecordingConn struct {
++	net.Conn
++	deadlines chan time.Time
++}
++
++func (c *deadlineRecordingConn) SetDeadline(t time.Time) error {
++	c.deadlines <- t
++	return c.Conn.SetDeadline(t)
++}
++
++func TestHandshakeDeadlineInstalled(t *testing.T) {
++	srv := &Server{defaultRegion: "us", certs: map[string]*tls.Certificate{"us": ptrTestCert(t)}}
++	server, peer := net.Pipe()
++	c := &deadlineRecordingConn{Conn: server, deadlines: make(chan time.Time, 1)}
++	done := make(chan struct{})
++	go func() { srv.serveTLS10(c); close(done) }()
++	select {
++	case deadline := <-c.deadlines:
++		remaining := time.Until(deadline)
++		if remaining <= 0 || remaining > tlsHandshakeTimeout {
++			t.Fatalf("wrong handshake deadline: %v remaining", remaining)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("handshake read started without a deadline")
++	}
++	peer.Close()
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		t.Fatal("server did not stop after peer disconnect")
++	}
++}
++
++func ptrTestCert(t *testing.T) *tls.Certificate {
++	t.Helper()
++	c := testRSACert(t)
++	return &c
++}
+diff --git a/tls10.go b/tls10.go
+index 3df7c69..5b2dfc0 100644
+--- a/tls10.go
++++ b/tls10.go
+@@ -25,6 +25,7 @@ import (
+ 	"path/filepath"
+ 	"strconv"
+ 	"strings"
++	"time"
+ )
+ 
+ // This is a deliberately minimal, single-purpose TLS 1.0 server. Go's
+@@ -60,7 +61,12 @@ const (
+ 	ivLen    = 8  // DES block
+ 	blockLen = 8
+ 	// maxPlaintext is the largest record fragment TLS 1.0 allows.
+-	maxPlaintext = 1 << 14
++	maxPlaintext        = 1 << 14
++	maxHTTPHeader       = 16 << 10
++	maxHTTPBody         = 64 << 10
++	maxTLSClients       = 64
++	tlsHandshakeTimeout = 15 * time.Second
++	tlsHTTPTimeout      = 20 * time.Second
+ )
+ 
+ var tls10Version = []byte{0x03, 0x01}
+@@ -141,12 +147,18 @@ func (c *tls10Conn) readRecord() (byte, []byte, error) {
+ 		return 0, nil, err
+ 	}
+ 	if !c.readActive {
++		if length > maxPlaintext {
++			return 0, nil, errors.New("tls: plaintext record too large")
++		}
+ 		return hdr[0], frag, nil
+ 	}
+ 	content, err := c.decrypt(hdr[0], frag)
+ 	if err != nil {
+ 		return 0, nil, err
+ 	}
++	if len(content) > maxPlaintext {
++		return 0, nil, errors.New("tls: decrypted record too large")
++	}
+ 	return hdr[0], content, nil
+ }
+ 
+@@ -230,6 +242,7 @@ func (c *tls10Conn) writeHandshake(msg []byte) error {
+ 
+ func (s *Server) serveTLS10(raw net.Conn) {
+ 	defer raw.Close()
++	_ = raw.SetDeadline(time.Now().Add(tlsHandshakeTimeout))
+ 	c := &tls10Conn{conn: raw, br: bufio.NewReader(raw)}
+ 	if err := s.handshakeAndServe(c); err != nil && err != io.EOF {
+ 		log.Printf("tls: %s handshake/serve: %v", clientIP(raw.RemoteAddr().String()), err)
+@@ -332,6 +345,9 @@ func (s *Server) handshakeAndServe(c *tls10Conn) error {
+ 	}
+ 
+ 	// 7) Application data: read the HTTP request, dispatch, reply.
++	if err := c.conn.SetDeadline(time.Now().Add(tlsHTTPTimeout)); err != nil {
++		return err
++	}
+ 	return s.serveHTTP(c)
+ }
+ 
+@@ -351,6 +367,9 @@ func (c *tls10Conn) readClientHello() ([]byte, error) {
+ 			return nil, err
+ 		}
+ 		recLen := int(hdr[0]&0x7f)<<8 | int(hdr[1])
++		if recLen > maxPlaintext {
++			return nil, errors.New("tls: SSLv2 hello too large")
++		}
+ 		body := make([]byte, recLen)
+ 		if _, err := io.ReadFull(c.br, body); err != nil {
+ 			return nil, err
+@@ -395,7 +414,7 @@ func (c *tls10Conn) readClientHello() ([]byte, error) {
+ 	c.transcript = append(c.transcript, body...)
+ 
+ 	p := body[4:] // skip handshake header
+-	if len(p) < 34 {
++	if len(p) < 35 {
+ 		return nil, errors.New("tls: short ClientHello")
+ 	}
+ 	random := append([]byte{}, p[2:34]...)
+@@ -604,7 +623,11 @@ func (s *Server) serveHTTP(c *tls10Conn) error {
+ 			return err
+ 		}
+ 		buf = append(buf, chunk...)
+-		if complete, req := parseHTTPRequest(buf); complete {
++		complete, req, parseErr := parseHTTPRequestBounded(buf)
++		if parseErr != nil {
++			return parseErr
++		}
++		if complete {
+ 			req.remote = clientIP(c.conn.RemoteAddr().String())
+ 			log.Printf("https: %s %s %s (%d-byte body)", req.remote, req.method, req.path, len(req.body))
+ 			resp := s.dispatch(req)
+@@ -630,33 +653,74 @@ type httpRequest struct {
+ 
+ // parseHTTPRequest returns (true, req) once the full request is buffered.
+ func parseHTTPRequest(buf []byte) (bool, httpRequest) {
++	ok, req, _ := parseHTTPRequestBounded(buf)
++	return ok, req
++}
++
++// parseHTTPRequestBounded rejects malformed framing before a peer can hold a
++// connection or grow its receive buffer without limit. A valid DNAS request
++// keeps the same HTTP body bytes and response path as before.
++func parseHTTPRequestBounded(buf []byte) (bool, httpRequest, error) {
+ 	idx := bytes.Index(buf, []byte("\r\n\r\n"))
+ 	if idx < 0 {
+-		return false, httpRequest{}
++		if len(buf) > maxHTTPHeader {
++			return false, httpRequest{}, errors.New("http: headers too large")
++		}
++		return false, httpRequest{}, nil
++	}
++	if idx+4 > maxHTTPHeader {
++		return false, httpRequest{}, errors.New("http: headers too large")
+ 	}
+ 	head := string(buf[:idx])
+ 	lines := strings.Split(head, "\r\n")
+ 	parts := strings.Fields(lines[0])
+-	if len(parts) < 2 {
+-		return false, httpRequest{}
++	if len(parts) != 3 || !strings.HasPrefix(parts[2], "HTTP/") {
++		return false, httpRequest{}, errors.New("http: malformed request line")
+ 	}
+ 	header := http.Header{}
++	var contentLen int
++	seenLength := false
+ 	for _, l := range lines[1:] {
+-		if k, v, ok := strings.Cut(l, ":"); ok {
+-			header.Add(strings.TrimSpace(k), strings.TrimSpace(v))
++		k, v, ok := strings.Cut(l, ":")
++		if !ok || k == "" {
++			return false, httpRequest{}, errors.New("http: malformed header")
+ 		}
++		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
++		if strings.EqualFold(k, "Content-Length") {
++			if seenLength {
++				return false, httpRequest{}, errors.New("http: duplicate Content-Length")
++			}
++			seenLength = true
++			if v == "" || strings.Trim(v, "0123456789") != "" {
++				return false, httpRequest{}, errors.New("http: invalid Content-Length")
++			}
++			n, err := strconv.ParseUint(v, 10, 32)
++			if err != nil || n > maxHTTPBody {
++				return false, httpRequest{}, errors.New("http: Content-Length too large")
++			}
++			contentLen = int(n)
++		}
++		if strings.EqualFold(k, "Transfer-Encoding") {
++			return false, httpRequest{}, errors.New("http: Transfer-Encoding unsupported")
++		}
++		header.Add(k, v)
++	}
++	if !seenLength && parts[0] == "POST" {
++		return false, httpRequest{}, errors.New("http: missing Content-Length")
+ 	}
+-	contentLen, _ := strconv.Atoi(header.Get("Content-Length"))
+ 	bodyStart := idx + 4
++	if len(buf) > bodyStart+maxHTTPBody {
++		return false, httpRequest{}, errors.New("http: body too large")
++	}
+ 	if len(buf)-bodyStart < contentLen {
+-		return false, httpRequest{}
++		return false, httpRequest{}, nil
+ 	}
+ 	return true, httpRequest{
+ 		method: parts[0],
+ 		path:   parts[1],
+ 		header: header,
+ 		body:   buf[bodyStart : bodyStart+contentLen],
+-	}
++	}, nil
+ }
+ 
+ // dispatch routes the request the same way Apache + the PHP scripts did.
+@@ -725,6 +789,7 @@ func httpStatus(status string) []byte {
+ // endpoints.
+ func (s *Server) listenTLS10(addrs []string) error {
+ 	errCh := make(chan error, len(addrs))
++	clients := make(chan struct{}, maxTLSClients)
+ 	for _, addr := range addrs {
+ 		ln, err := net.Listen("tcp", addr)
+ 		if err != nil {
+@@ -738,10 +803,23 @@ func (s *Server) listenTLS10(addrs []string) error {
+ 					errCh <- err
+ 					return
+ 				}
+-				log.Printf("https: connection from %s", clientIP(conn.RemoteAddr().String()))
+-				go s.serveTLS10(conn)
++				s.serveAcceptedTLS10(conn, clients)
+ 			}
+ 		}(ln)
+ 	}
+ 	return <-errCh
+ }
++
++// Refuse excess clients before creating a goroutine. This also bounds peers
++// that open TCP and then never send a ClientHello.
++func (s *Server) serveAcceptedTLS10(conn net.Conn, clients chan struct{}) bool {
++	select {
++	case clients <- struct{}{}:
++	default:
++		conn.Close()
++		return false
++	}
++	log.Printf("https: connection from %s", clientIP(conn.RemoteAddr().String()))
++	go func() { defer func() { <-clients }(); s.serveTLS10(conn) }()
++	return true
++}

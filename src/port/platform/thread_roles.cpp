@@ -1,5 +1,6 @@
 // Port-only (checkpoint 132vt1): thread roles, core pinning and busy-time accounting; see thread_roles.hpp.
 #include "thread_roles.hpp"
+#include "cpu_capture.hpp"
 
 #if defined(__vita__)
 #include <psp2/kernel/processmgr.h>
@@ -9,6 +10,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <stdexcept>
 #endif
 
 namespace omega {
@@ -35,6 +37,13 @@ unsigned thread_role_core(ThreadRole role) {
     return 0;
 }
 
+unsigned vita_thread_affinity_mask(ThreadRole role, bool fourth_core) {
+    constexpr unsigned core0 = 0x10000;
+    if (role == ThreadRole::worker)
+        return (core0 << 1) | (core0 << 2) | (fourth_core ? core0 << 3 : 0);
+    return core0 << thread_role_core(role);
+}
+
 #if defined(__vita__)
 
 namespace {
@@ -42,6 +51,7 @@ namespace {
 // Priorities: the Vita's user range is 64 (highest) .. 191 (lowest); the main thread starts at 0x10000100 (the
 // "default" relative value, 160 here). Audio must not starve behind the worker sharing its core, so it runs higher.
 std::atomic<int> g_worker_priority{0};  // 132vc1: set_worker_priority (0: the default below)
+std::atomic<unsigned> g_user_cores{3};
 
 int role_priority(ThreadRole role) {
     if ((role == ThreadRole::worker) && g_worker_priority.load() != 0) return g_worker_priority.load();
@@ -72,10 +82,36 @@ std::once_flag g_exit_once;
 void mark_gone(void* slot) {
     const auto index = reinterpret_cast<std::uintptr_t>(slot) - 1;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (index < g_threads.size()) g_threads[index].gone = true;
+    if (index < g_threads.size()) {
+        cpu_capture::unregister_thread(g_threads[index].id);
+        g_threads[index].gone = true;
+    }
 }
 
 }  // namespace
+
+unsigned vita_user_core_count() { return g_user_cores.load(); }
+
+int configure_vita_worker_cores(bool allow_fourth_core) {
+    g_user_cores.store(3);
+    if (!allow_fourth_core) return 0;
+    const SceUID probe = sceKernelCreateThread(
+        "omega-core-probe", [](SceSize, void*) -> int { return 0; }, 144, 4096, 0,
+        SCE_KERNEL_CPU_MASK_USER_2, nullptr);
+    if (probe < 0)
+        throw std::runtime_error("Vita worker core probe: create failed (" + std::to_string(probe) + ")");
+    const unsigned wanted = vita_thread_affinity_mask(ThreadRole::worker, true);
+    const int changed = sceKernelChangeThreadCpuAffinityMask(probe, static_cast<int>(wanted));
+    const int actual = changed < 0 ? changed : sceKernelGetThreadCpuAffinityMask(probe);
+    const int removed = sceKernelDeleteThread(probe);
+    if (removed < 0)
+        throw std::runtime_error("Vita worker core probe: delete failed (" + std::to_string(removed) + ")");
+    if (actual < 0) return actual;
+    if (static_cast<unsigned>(actual) != wanted)
+        throw std::runtime_error("Vita worker core probe: affinity read-back differs");
+    g_user_cores.store(4);
+    return 0;
+}
 
 void set_worker_priority(int priority) {
     g_worker_priority.store(priority);
@@ -89,9 +125,8 @@ void set_worker_priority(int priority) {
 void enter_thread_role(ThreadRole role, const std::string& name) {
     std::call_once(g_exit_once, [] { pthread_key_create(&g_exit_key, mark_gone); });
     const SceUID id = sceKernelGetThreadId();
-    const int mask = role == ThreadRole::worker
-        ? (SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2)   // 132vt2d: also the render core's idle time
-        : SCE_KERNEL_CPU_MASK_USER_0 << thread_role_core(role);
+    cpu_capture::register_thread(id, static_cast<unsigned>(role));
+    const int mask = static_cast<int>(vita_thread_affinity_mask(role, vita_user_core_count() == 4));
     const int set = sceKernelChangeThreadCpuAffinityMask(id, mask);
     const int prio = sceKernelChangeThreadPriority(id, role_priority(role));
     Entry e{};
@@ -139,12 +174,12 @@ std::vector<ThreadUsage> thread_usage() {
     return out;
 }
 
-bool core_idle_us(std::uint64_t (&idle)[3]) {
+bool core_idle_us(std::uint64_t (&idle)[4]) {
     SceKernelSystemInfo info{};
     info.size = sizeof(info);
     if (sceKernelGetSystemInfo(&info) < 0) return false;
     bool any = false;
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 4; ++i) {
         idle[i] = info.cpuInfo[i].idleClock;
         any = any || idle[i] != 0;
     }
@@ -168,7 +203,7 @@ void set_worker_priority(int) {}
 void enter_thread_role(ThreadRole, const std::string&) {}
 void count_busy_time(std::uint64_t) {}
 std::vector<ThreadUsage> thread_usage() { return {}; }
-bool core_idle_us(std::uint64_t (&)[3]) { return false; }
+bool core_idle_us(std::uint64_t (&)[4]) { return false; }
 
 #endif
 

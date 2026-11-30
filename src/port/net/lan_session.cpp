@@ -3,10 +3,47 @@
 
 #include "lan_wire.hpp"
 
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <memory>
 #include <random>
 #include <vector>
 
 namespace omega::lan {
+
+namespace {
+std::string dotted(std::uint32_t ip) {
+    return std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 255) + "." + std::to_string((ip >> 8) & 255) +
+           "." + std::to_string(ip & 255);
+}
+
+// 134x2: the original wire's transport settings. PORT-ONLY: its events go to the log ("Original wire: ..."), and
+// OMEGA_ORIGINAL_WIRE_LOG=<file> appends every datagram in omega_rt_probe's capture format ("<ms> in|out <a.b.c.d:port>
+// <hex> | <decode>"), which the tests replay through OMEGA_ORIGINAL_CAPTURE.
+OriginalLanConfig original_config(const LanSessionConfig& c, std::uint16_t max_peers, std::uint64_t session,
+                                  std::uint32_t local_ip) {
+    OriginalLanConfig oc;
+    oc.transport.max_peers = max_peers;
+    oc.transport.clock = c.clock;
+    oc.transport.socket_factory = c.socket_factory;
+    oc.session_id = session;
+    for (int b = 0; b < 4; ++b) oc.local_ip[b] = static_cast<std::uint8_t>(local_ip >> (24 - 8 * b));
+    oc.log = [](const std::string& line) { std::cout << line << std::endl; };
+    if (const char* path = std::getenv("OMEGA_ORIGINAL_WIRE_LOG"); path && *path) {
+        auto file = std::make_shared<std::ofstream>(path, std::ios::app);
+        const auto clock = c.clock;
+        const auto start = clock();
+        oc.transport.datagram_log = [file, clock, start](bool outgoing, const LanAddress& peer,
+                                                         std::span<const std::uint8_t> d) {
+            *file << (clock() - start) << (outgoing ? " out " : " in ") << dotted(peer.ip) << ":" << peer.port << " "
+                  << orig::hex(d) << " | " << orig::describe_datagram(d) << std::endl;
+        };
+        std::cout << "Original wire: every datagram is logged to " << path << " (OMEGA_ORIGINAL_WIRE_LOG)" << std::endl;
+    }
+    return oc;
+}
+}  // namespace
 
 std::uint32_t lan_build_hash(std::string_view iso_sha256, std::string_view executable_sha256,
                              std::uint16_t protocol_version, std::uint32_t port_revision) {
@@ -66,11 +103,37 @@ bool LanSession::host(const LanHostSetup& setup) {
     tc.join_filter = config_.join_filter;                             // 132md5
     tc.clock = config_.clock;
     tc.socket_factory = config_.socket_factory;
-    auto transport = std::make_unique<LanTransport>(tc);
-    if (!transport->host(config_.game_port)) return false;
+    // PORT-ONLY (134p5n2): each host step goes to the LAN trace (the PS5's log), so a failed create names its step.
+    lan_trace("LanSession host: mission " + std::to_string(setup.mission) + ", agents " +
+              std::to_string(setup.num_agents) + ", filter " + std::to_string(setup.join_filter) + ", game port " +
+              std::to_string(config_.game_port) + (config_.game_port ? "" : " (system-picked)") +
+              (original_wire_ ? ", original wire" : ", port wire"));
+    std::unique_ptr<LanGameTransport> transport;
+    if (original_wire_) {
+        // 134x2: the original wire (OriginalLanTransport); max peers = the host and its joiners (rt_p2p_set_max_peers).
+        auto original = std::make_unique<OriginalLanTransport>(
+            original_config(config_, static_cast<std::uint16_t>(setup.num_agents), advert.session_id, local_ip_));
+        if (!original->host(config_.game_port)) {
+            lan_trace("LanSession host: the game socket (UDP " + std::to_string(config_.game_port) +
+                      ") could not be opened: not hosted");
+            return false;
+        }
+        transport = std::move(original);
+    } else {
+        auto lan = std::make_unique<LanTransport>(tc);
+        if (!lan->host(config_.game_port)) {
+            lan_trace("LanSession host: the game socket (UDP " + std::to_string(config_.game_port) +
+                      ") could not be opened: not hosted");
+            return false;
+        }
+        transport = std::move(lan);
+    }
     advert.game_port = transport->local_port();
+    lan_trace("LanSession host: the game transport is on UDP " + std::to_string(advert.game_port));
     auto discovery = std::make_unique<LanDiscoveryHost>(config_.discovery);
     if (!discovery->start(advert)) {
+        lan_trace("LanSession host: the discovery socket (UDP " + std::to_string(config_.discovery.discovery_port) +
+                  ") could not be opened: not hosted");
         transport->close();
         return false;
     }
@@ -78,6 +141,8 @@ bool LanSession::host(const LanHostSetup& setup) {
     discovery_ = std::move(discovery);
     advert_ = advert;
     hosting_ = true;
+    lan_trace("LanSession host: hosting (discovery on UDP " + std::to_string(discovery_->local_port()) +
+              (config_.discovery.send_beacons ? ", beacons on)" : ", no beacons)"));
     return true;
 }
 
@@ -124,8 +189,12 @@ bool LanSession::browse(bool on) {
     }
     if (browser_) return true;
     auto browser = std::make_unique<LanDiscoveryBrowser>(config_.discovery);
-    if (!browser->start()) return false;
+    if (!browser->start()) {
+        lan_trace("LanSession browse: the discovery query socket could not be opened");
+        return false;
+    }
     browser_ = std::move(browser);
+    lan_trace("LanSession browse: on");
     return true;
 }
 
@@ -138,7 +207,10 @@ bool LanSession::join(std::uint64_t session_id, const std::string& agent_name) {
     const LanBrowseEntry* entry = nullptr;
     for (const auto& e : browser_->entries())
         if (e.advert.session_id == session_id) entry = &e;
-    if (!entry || entry->version_mismatch) return false;
+    if (!entry || entry->version_mismatch) {
+        lan_trace(entry ? "LanSession join: the game's version does not match" : "LanSession join: no such game listed");
+        return false;
+    }
     LanTransportConfig tc;
     tc.protocol_version = kLanProtocolVersion;
     tc.build_hash = config_.build_hash;
@@ -147,7 +219,12 @@ bool LanSession::join(std::uint64_t session_id, const std::string& agent_name) {
     tc.clock = config_.clock;
     tc.socket_factory = config_.socket_factory;
     auto transport = std::make_unique<LanTransport>(tc);
-    if (!transport->connect(entry->game_address)) return false;
+    if (!transport->connect(entry->game_address)) {
+        lan_trace("LanSession join " + lan_address_text(entry->game_address) + ": the game socket could not be opened");
+        return false;
+    }
+    lan_trace("LanSession join " + lan_address_text(entry->game_address) + ": connecting from UDP " +
+              std::to_string(transport->local_port()));
     transport_ = std::move(transport);
     hosting_ = false;
     joined_session_ = session_id;
@@ -169,7 +246,29 @@ bool LanSession::join_at(const LanAddress& host_address, const std::string& agen
     tc.clock = config_.clock;
     tc.socket_factory = config_.socket_factory;
     auto transport = std::make_unique<LanTransport>(tc);
-    if (!transport->connect(host_address)) return false;
+    if (!transport->connect(host_address)) {
+        lan_trace("LanSession join_at " + lan_address_text(host_address) + ": the game socket could not be opened");
+        return false;
+    }
+    lan_trace("LanSession join_at " + lan_address_text(host_address) + ": connecting from UDP " +
+              std::to_string(transport->local_port()));
+    transport_ = std::move(transport);
+    hosting_ = false;
+    joined_session_ = 0;
+    return true;
+}
+
+bool LanSession::join_original(const LanAddress& internal, const LanAddress& external) {
+    if (transport_) return false;
+    // NetConnect_PeerToPeerUDP's parameters +4: the game's 4 agents (rt_p2p_set_max_peers).
+    auto transport = std::make_unique<OriginalLanTransport>(original_config(config_, kLanMaxClients, 0, local_ip_));
+    if (!transport->connect(internal, external)) {
+        lan_trace("LanSession join_original " + lan_address_text(internal) + " / " + lan_address_text(external) +
+                  ": the game socket could not be opened");
+        return false;
+    }
+    lan_trace("LanSession join_original " + lan_address_text(internal) + " / " + lan_address_text(external) +
+              ": connecting from UDP " + std::to_string(transport->local_port()));
     transport_ = std::move(transport);
     hosting_ = false;
     joined_session_ = 0;
@@ -188,6 +287,13 @@ LanJoinState LanSession::join_state() const {
     case LanTransportState::Disconnected: return LanJoinState::Failed;
     default: return LanJoinState::Idle;
     }
+}
+
+std::optional<OriginalLanTransport::HeldMessage> LanSession::take_original_game_message(std::uint8_t category,
+                                                                                        std::uint8_t id, std::size_t size) {
+    auto* original = dynamic_cast<OriginalLanTransport*>(transport_.get());
+    if (!original) return std::nullopt;
+    return original->take_held(category, id, size);
 }
 
 void LanSession::cancel_join() {

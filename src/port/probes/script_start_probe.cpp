@@ -327,8 +327,8 @@ void write_script_start_probe(std::ostream& out, const std::map<std::string, Scr
         return found->second;
     });
     // Written by init::ClientStartLevel before any read (the S1 host owns it).
-    context.define_engine_variable("game::DarknessDecreaser", Word{0});
-    context.define_engine_variable("game::ToHit", to_hit.address());
+    context.define_engine_variable("game::DarknessDecreaser", Word{0}, "primitive:1");
+    context.define_engine_variable("game::ToHit", to_hit.address(), "object:ToHitSettings");
 
     struct Stage {
         std::string name;

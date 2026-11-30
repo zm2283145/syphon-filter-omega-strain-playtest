@@ -17,6 +17,8 @@ public:
     void set_current_scope(Word scope);
     RuntimeObjectHandle register_world_object(Word id, Word scope);
     RuntimeObjectHandle register_npc(Word id, Word scope);
+    // 134x3d: an object of this ID is registered (alive or hidden).
+    bool registered(Word id) const { return objects_.contains(id); }
     // 0040c240(&id, category) then registration: the category (low byte)
     // counter at 00571780 is pre-incremented, wrapping from 0x10000 to 0,
     // until 0040c480 finds no visible object with (category << 16) | counter.

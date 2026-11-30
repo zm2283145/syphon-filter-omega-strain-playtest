@@ -350,7 +350,13 @@ std::string_view platform_badge(Platform p);       // "PC", "VITA", "PS4", "PS5"
 // (port setting online_platform_badges=0).
 std::string badged_name(std::string_view name, Platform p, bool show_badges);
 std::optional<Platform> parse_platform(std::string_view name);
-Platform this_platform();  // the build's own platform (PC today)
+// The build's own platform. 134web1: the Vita build is recognised by __vita__ and the PS5 build by OMEGA_PS5 (the
+// CMake toolchains define those; the OMEGA_PLATFORM_* names this tested before were never defined, so every target
+// reported pc).
+Platform this_platform();
+// PORT-ONLY (134web1): the build's operating system, sent as the hello's optional `os` text: "windows", "linux",
+// "macos", "vita", "ps5" (empty: none known). Each platform stays its own native target; only this text differs.
+std::string_view this_platform_os();
 
 // ---- PORT-ONLY: extension message types --------------------------------------------------------------------------
 namespace ext {
@@ -460,7 +466,12 @@ constexpr std::uint32_t Mods = 1u << 6;
 constexpr std::uint32_t Relay = 1u << 7;
 // 132on2g: ext::RecentPlayers / RecentPlayersList / ChatFilter (port-only social extras).
 constexpr std::uint32_t Social = 1u << 8;
-constexpr std::uint32_t All = Roster | Notices | CheatPolicy | Admin | HostEndpoint | GamePassword | Mods | Relay | Social;
+// 134x2 (research/ORIGINAL_P2P_WIRE.md section 7): the client speaks the original in-level wire (rt_udp + rt_p2p,
+// OriginalLanTransport). Not an extension message: a port host that negotiated it hosts every online game on the
+// original wire, and the server then gives every joiner of that game (port or original) ConnectInfo Type 2.
+constexpr std::uint32_t OriginalWire = 1u << 9;
+constexpr std::uint32_t All =
+    Roster | Notices | CheatPolicy | Admin | HostEndpoint | GamePassword | Mods | Relay | Social | OriginalWire;
 }  // namespace cap
 
 // Which wire a session arrived on (ONLINE.md §8). Port: the port client's TCP framing. Original: a session from the
@@ -473,9 +484,21 @@ struct HelloInfo {
     Platform platform = Platform::Unknown;
     std::uint32_t build = 0;
     std::uint32_t caps = 0;
+    // PORT-ONLY (134web1, ONLINE.md §7.1): an optional trailing str after caps, this_platform_os() of the client's
+    // build. Older clients send none (the body ends after caps; empty here), and older servers ignore the trailing
+    // bytes (decode_hello never required the body to end), so both directions stay compatible. At most
+    // kMaxHelloOs printable ASCII characters; anything else is dropped (empty), never a refused hello.
+    std::string os;
 };
+constexpr std::size_t kMaxHelloOs = 16;
 std::vector<std::uint8_t> encode_hello(const HelloInfo& h);
 std::optional<HelloInfo> decode_hello(std::span<const std::uint8_t> body);
+// PORT-ONLY (134web1): the platform an admin sees for a session (the web admin page, ONLINE_DEPLOY.md §14):
+//   an original (SCE-RT) session: "PS2 (original disc)" (a real PS2 and PCSX2 send the same bytes, ONLINE.md §7.1);
+//   a port session whose hello carried `os`: "PC (Windows)", "PC (Linux)", "PS Vita", "PS5", ...;
+//   a port session without `os` (a client older than 134web1, whose platform byte said pc on every target) or
+//   without a hello: "port (unknown)".
+std::string platform_label(ClientKind kind, bool helloed, Platform platform, std::string_view os);
 
 struct RosterEntry {
     std::uint32_t account_id = 0;

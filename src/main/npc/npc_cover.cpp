@@ -125,7 +125,7 @@ std::uint8_t npc_approach_search(NpcAiComponent& c,NpcAiHost& host){
 }
 
 std::uint8_t npc_los_check_request(NpcAiComponent& c,NpcAiHost& host){
-    const RootVector origin=perception(host).last_known_00;
+    RootVector origin=perception(host).last_known_00;
     if(!c.path.route_74)throw std::runtime_error("NPC AI: 00151790 without a route buffer (the original reads the point at address 0)");
     // A buffer no route was written to holds heap content: measured as the
     // origin for actors loaded with the level (NPC_COMBAT.md 5.6, as 00160130
@@ -138,7 +138,8 @@ std::uint8_t npc_los_check_request(NpcAiComponent& c,NpcAiHost& host){
     else if(host.spawned_route_policy_reads)++*host.spawned_route_policy_reads;   // the undefined-read policy of 0014d730: the origin
     else throw std::runtime_error("NPC AI: 00151790 reads the route buffer's point before any route of an actor not loaded with the level (heap content)");
     RootVector d=sub4(point,origin);
-    d[2]=d[2]+4.5F;
+    origin[2]=origin[2]+4.5F; // 00151790 lifts the ray start, not its displacement
+    origin[3]=1.0F;d[3]=0.0F; // MsgLos point/direction constructors
     if(c.path.field_58>=0&&(graph(host).node(c.path.field_58).flags&4U))d[2]=d[2]-3.0F;
     if(d[0]==0.0F&&d[1]==0.0F&&d[2]==0.0F)return 0;                         // vaddx.xyz, vi17 == 0xe
     auto& m=routes(host);

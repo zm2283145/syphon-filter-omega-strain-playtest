@@ -1,11 +1,13 @@
 #include "dme_game.hpp"
 
 #include "game_libm.hpp"
+#include "npc_generator.hpp"
 
 #include <array>
 #include <bit>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace omega {
@@ -22,6 +24,12 @@ void busy_enter(LevelLoadMemory& m) {
     if (!r8(m, kBusy)) w8(m, kBusy, 1);
 }
 
+struct NetReceiveGuard {
+    LevelLoadMemory& memory;
+    explicit NetReceiveGuard(LevelLoadMemory& m) : memory(m) { busy_enter(memory); }
+    ~NetReceiveGuard() { w8(memory, kBusy, 0); }
+};
+
 // `byte 005721c8 ? byte 005721c0 : 1`: a host or a solo game.
 std::uint32_t host_or_solo(const LevelLoadMemory& m) { return r8(m, kNetworkGame) ? r8(m, kHostRole) : 1U; }
 
@@ -35,6 +43,15 @@ std::uint32_t local_slot(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t 
 
 std::int32_t s32(std::uint32_t v) { return static_cast<std::int32_t>(v); }
 }  // namespace
+
+std::uint32_t net_next_id_003fbba0(LevelLoadMemory& m, LevelLoadHost& host) {
+    const auto next = r32(m, dme::kNetIdCounter) + 1U;
+    const auto world = r32(m, dme::kWorld);
+    const auto network = r8(m, dme::kNetworkGame);
+    w32(m, dme::kNetIdCounter, next);
+    const auto slot = local_slot(m, host, network, world);
+    return r32(m, dme::kNetIdCounter) + slot * 1000U;
+}
 
 std::uint32_t dme_timer_install_00429430(LevelLoadMemory& m, LevelLoadHost& host) {
     w32(m, kT0Mode, 0xc00);
@@ -429,16 +446,25 @@ std::uint32_t npc_info_release_00436ba0(LevelLoadMemory& m, LevelLoadHost& host,
 
 namespace {
 // 0013a2a0: the NetMap iterator's ++ (a red-black tree node: +0 left, +4 right, +8 parent | colour bit).
-std::uint32_t net_map_next(const LevelLoadMemory& m, std::uint32_t node) {
+template<class Read, class Write>
+void rb_next(const LevelLoadMemory& m, Read read, Write write) {
+    auto node = read();
     if (auto n = r32(m, node + 4)) {
         while (const auto left = r32(m, n)) n = left;
-        return n;
+        write(n);
+        return;
     }
     for (;;) {
+        node = read();
         const auto parent = r32(m, node + 8) & ~1U;
-        if (node == r32(m, parent)) return parent;
-        node = parent;
+        const bool done = node == r32(m, parent);
+        write(parent);
+        if (done) return;
     }
+}
+std::uint32_t net_map_next(const LevelLoadMemory& m, std::uint32_t node) {
+    rb_next(m, [&] { return node; }, [&](std::uint32_t value) { node = value; });
+    return node;
 }
 }  // namespace
 
@@ -460,10 +486,12 @@ std::uint32_t net_map_take_003fa780(LevelLoadMemory& m, std::uint32_t a_out, std
 namespace {
 // 0013cf60 / 0013cff0: the red-black tree's left / right rotation at x; *root_slot is the caller's root copy,
 // the parent's link (the header's +0 for the root) is rewritten through x's parent.
-void net_map_rotate(LevelLoadMemory& m, std::uint32_t x, std::uint32_t& root_slot, bool left) {
+template<class Read, class Write>
+void rb_rotate(LevelLoadMemory& m, std::uint32_t x, Read read_root, Write write_root, bool left) {
     const auto near = left ? 4U : 0U, far = left ? 0U : 4U;  // y = x.right (left rotation) / x.left
+    const auto root = read_root();
     const auto y = r32(m, x + near);
-    if (root_slot == x) root_slot = y;
+    if (root == x) write_root(y);
     w32(m, x + near, r32(m, y + far));
     if (const auto inner = r32(m, y + far)) w32(m, inner + 8, x | (r32(m, inner + 8) & 1));
     w32(m, y + 8, (r32(m, x + 8) & ~1U) | (r32(m, y + 8) & 1));
@@ -473,14 +501,18 @@ void net_map_rotate(LevelLoadMemory& m, std::uint32_t x, std::uint32_t& root_slo
     w32(m, y + far, x);
     w32(m, x + 8, y | (r32(m, x + 8) & 1));
 }
+void net_map_rotate(LevelLoadMemory& m, std::uint32_t x, std::uint32_t& root_slot, bool left) {
+    rb_rotate(m, x, [&] { return root_slot; }, [&](std::uint32_t value) { root_slot = value; }, left);
+}
 
 // 0013cd40(node, root): the insert fix-up (colour bit 1 = red); the root copy ends black.
-void net_map_rebalance(LevelLoadMemory& m, std::uint32_t node, std::uint32_t root) {
+template<class Read, class Rotate>
+void rb_rebalance(LevelLoadMemory& m, std::uint32_t node, Read read_root, Rotate rotate) {
     const auto parent_of = [&](std::uint32_t n) { return r32(m, n + 8) & ~1U; };
     const auto red = [&](std::uint32_t n) { return (r32(m, n + 8) & 1) != 0; };
     const auto paint = [&](std::uint32_t n, bool r) { w32(m, n + 8, (r32(m, n + 8) & ~1U) | (r ? 1U : 0U)); };
     w32(m, node + 8, r32(m, node + 8) | 1);
-    while (node != root && red(parent_of(node))) {
+    while (node != read_root() && red(parent_of(node))) {
         const auto parent = parent_of(node);
         const auto grand = parent_of(parent);
         const bool on_left = parent == r32(m, grand);
@@ -494,13 +526,17 @@ void net_map_rebalance(LevelLoadMemory& m, std::uint32_t node, std::uint32_t roo
         }
         if (node == r32(m, parent + (on_left ? 4 : 0))) {
             node = parent;
-            net_map_rotate(m, node, root, on_left);
+            rotate(node, on_left);
         }
         paint(parent_of(node), false);
         paint(parent_of(parent_of(node)), true);
-        net_map_rotate(m, parent_of(parent_of(node)), root, !on_left);
+        rotate(parent_of(parent_of(node)), !on_left);
     }
-    paint(root, false);
+    paint(read_root(), false);
+}
+void net_map_rebalance(LevelLoadMemory& m, std::uint32_t node, std::uint32_t root) {
+    rb_rebalance(m, node, [&] { return root; },
+        [&](std::uint32_t at, bool left) { net_map_rotate(m, at, root, left); });
 }
 
 // 002d1430(map, parent, left, leftmost, pair): a new 0x24-byte node ("allocator.hh" line 0x5c) holding the pair.
@@ -1172,15 +1208,10 @@ std::uint32_t recv_character_002c7810(LevelLoadMemory& m, LevelLoadHost& host, s
 void create_remote_human_002c6b70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t client,
                                   std::uint32_t stack) {
     const auto sp = stack - 0x620;
-    // 0040b6d0 on the list, then the found character's chain (+0x1c, then +0) must reach the list.
     const auto find = [&](std::uint32_t slot) -> std::uint32_t {
         const auto list = r32(m, kCharacterList);
         w32(m, slot, r32(m, msg + 4));
-        const auto found = host.call(m, 0x40b6d0, {list, slot});
-        if (!found) return 0;
-        for (auto link = r32(m, found + 0x1c); link; link = r32(m, link))
-            if (link == list) return found;
-        return 0;
+        return object_scope_lookup_0040c080(m, host, list, slot);
     };
     if (find(sp + 0x618)) {
         host.call(m, 0x3fb750, {client});
@@ -1235,7 +1266,7 @@ void create_remote_human_002c6b70(LevelLoadMemory& m, LevelLoadHost& host, std::
     if (const auto current = sext16(r16(m, msg + 0x24)); current != 0xffffffffU)
         host.call(m, 0x1439b0, {r32(m, human + 0x3524), current});
     const auto list = r32(m, kCharacterList);
-    w32(m, human + 0x1c, list);
+    object_set_scope_0040c990(m, human, list);
     host.call(m, 0x40b790, {list, human});
     const auto health = r32(m, msg + 0x20);
     w32(m, human + 0x3398, health);
@@ -1277,12 +1308,13 @@ void human_set_net_entry_00185970(LevelLoadMemory& m, LevelLoadHost& host, std::
 namespace {
 // 0013c800(z, root): unlinks z from its red-black tree with the erase fix-up (colour bit 1 = red); root is the
 // root's value, kept as a local copy the rotations (0013cf60 / 0013cff0) update.
-void rb_unlink_0013c800(LevelLoadMemory& m, std::uint32_t z, std::uint32_t root) {
+template<class Read, class Write, class Next, class Rotate>
+void rb_unlink(LevelLoadMemory& m, std::uint32_t z, Read read_root, Write write_root, Next next, Rotate rotate) {
     const auto parent_of = [&](std::uint32_t n) { return r32(m, n + 8) & ~1U; };
     const auto red = [&](std::uint32_t n) { return (r32(m, n + 8) & 1) != 0; };
     const auto paint = [&](std::uint32_t n, bool r) { w32(m, n + 8, (r32(m, n + 8) & ~1U) | (r ? 1U : 0U)); };
     auto y = z;
-    if (r32(m, z) && r32(m, z + 4)) y = net_map_next(m, y);
+    if (r32(m, z) && r32(m, z + 4)) y = next(y);
     auto x = r32(m, y) ? r32(m, y) : r32(m, y + 4);
     auto x_parent = parent_of(y);
     if (x) w32(m, x + 8, x_parent | (r32(m, x + 8) & 1));
@@ -1305,18 +1337,18 @@ void rb_unlink_0013c800(LevelLoadMemory& m, std::uint32_t z, std::uint32_t root)
         if (const auto r = r32(m, y + 4)) w32(m, r + 8, y | (r32(m, r + 8) & 1));
         else x_parent = y;
         paint(y, red(z));
-        if (root == z) root = y;
-    } else if (!x && z == root) {
+        if (read_root() == z) write_root(y);
+    } else if (!x && z == read_root()) {
         fix = false;
     }
     if (!fix) return;
-    while (x != root && (!x || !red(x))) {
+    while (x != read_root() && (!x || !red(x))) {
         const auto near = x_left ? 4U : 0U;  // the sibling's side
         auto w = r32(m, x_parent + near);
         if (red(w)) {
             paint(w, false);
             paint(x_parent, true);
-            net_map_rotate(m, x_parent, root, x_left);
+            rotate(x_parent, x_left);
             w = r32(m, x_parent + near);
         }
         const auto inner = r32(m, w + (x_left ? 0 : 4)), outer = r32(m, w + near);
@@ -1330,16 +1362,21 @@ void rb_unlink_0013c800(LevelLoadMemory& m, std::uint32_t z, std::uint32_t root)
         if (!outer || !red(outer)) {
             paint(inner, false);
             paint(w, true);
-            net_map_rotate(m, w, root, !x_left);
+            rotate(w, !x_left);
             w = r32(m, x_parent + near);
         }
         paint(w, red(x_parent));
         paint(x_parent, false);
         paint(r32(m, w + near), false);
-        net_map_rotate(m, x_parent, root, x_left);
-        x = root;
+        rotate(x_parent, x_left);
+        x = read_root();
     }
     if (x) paint(x, false);
+}
+void rb_unlink_0013c800(LevelLoadMemory& m, std::uint32_t z, std::uint32_t root) {
+    rb_unlink(m, z, [&] { return root; }, [&](std::uint32_t value) { root = value; },
+        [&](std::uint32_t node) { return net_map_next(m, node); },
+        [&](std::uint32_t node, bool left) { net_map_rotate(m, node, root, left); });
 }
 
 // 003fc0c0 / 001be870(map, &it): erase the node (the leftmost +0xc moves on first), free it ("allocator.hh" line
@@ -1393,6 +1430,13 @@ std::uint32_t rb_map_find(const LevelLoadMemory& m, std::uint32_t map, std::uint
     return at;
 }
 }  // namespace
+
+bool net_map_erase_system_001be870(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t key) {
+    const auto node = rb_map_find(m, dme::kNetMap, key);
+    if (node == dme::kNetMap + 4) return false;
+    rb_map_erase(m, host, dme::kNetMap, node, 0x49ed08);
+    return true;
+}
 
 // 134lt6: cNetObjectMgr_TerrainActivation 0042d790's insert (NetObjectMgr_3.c) for an object whose +7c answers 0.
 bool terrain_activation_insert_0042d790(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t object) {
@@ -1550,6 +1594,30 @@ void net_transfer_timer_add_0042d1b0(LevelLoadMemory& m, LevelLoadHost& host, st
     const auto deadline = transfer_clock(m) + 45000U;  // 0x7fff + 0x2fc9
     if (node == map + 4) transfer_map_insert(m, host, map, r32(m, idp), deadline, 0x4bfb48);
     else w32(m, node + 0x10, deadline);
+}
+
+// 0042df20: generator controller destruction removes transfer bookkeeping.
+// The terrain reference cleanup is nested under a hit in the owned-object map.
+void net_object_delete_0042df20(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t idp) {
+    constexpr std::uint32_t objects=0x5826a0, references=0x582700;
+    const auto node=transfer_map_find(m,objects,r32(m,idp));
+    if(node==objects+4)return;
+    const auto entry=r32(m,node+0x10);
+    rb_map_erase(m,host,objects,node,0x4bfbb8);
+    const auto reference=r32(m,entry);
+    heap_enter(m,host);
+    host.call(m,0x36b130,{0,reference,0x4bfb00,0x119});
+    heap_leave(m,host);
+    heap_enter(m,host);
+    host.call(m,0x36b130,{0,entry,0x4bfb00,0x11a});
+    heap_leave(m,host);
+    const auto refnode=transfer_map_find(m,references,r32(m,idp)); // original rereads *idp
+    if(refnode==references+4)return;
+    const auto registered=r32(m,refnode+0x10);
+    heap_enter(m,host);
+    host.call(m,0x36b130,{0,registered,0x4bfb00,0x121});
+    heap_leave(m,host);
+    rb_map_erase(m,host,references,refnode,0x4bfb98);
 }
 
 void net_object_add_activate_0042e180(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t object, std::uint32_t peer,
@@ -1932,7 +2000,7 @@ void remote_controller_update_002d83c0(LevelLoadMemory& m, LevelLoadHost& host, 
 }
 
 std::uint32_t object_base_construct_003cb4b0(LevelLoadMemory& m, std::uint32_t self, std::uint32_t type) {
-    w32(m, self, 0x4ddde0);
+    w32(m, self, 0x4dfde0);
     w32(m, self + 4, 0xbebaafdeU);
     w32(m, self + 8, type);
     w32(m, self + 0xc, 0xffffffffU);
@@ -1941,6 +2009,1309 @@ std::uint32_t object_base_construct_003cb4b0(LevelLoadMemory& m, std::uint32_t s
     w32(m, self + 0x18, 0);
     return self;
 }
+
+std::uint32_t object_base_destroy_003cb330(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                          std::uint32_t mode) {
+    if (!self) return self;
+    w32(m, self, 0x4dfde0);
+    w32(m, self + 4, 0);
+    w32(m, self + 0xc, 0xf0fffff0U);
+    if (const auto buffer = r32(m, self + 0x18)) {
+        heap_enter(m, host);
+        try {
+            if (const auto data = r32(m, buffer)) {
+                heap_enter(m, host);
+                try {
+                    host.call(m, 0x36b130, {0, data, 0x4bd1e8, 0x34});
+                } catch (...) {
+                    heap_leave(m, host);
+                    throw;
+                }
+                heap_leave(m, host);
+            }
+            host.call(m, 0x36b130, {0, buffer, 0x4bd1a8, 0x54});
+        } catch (...) {
+            heap_leave(m, host);
+            throw;
+        }
+        heap_leave(m, host);
+    }
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
+    return self;
+}
+
+namespace {
+constexpr std::uint32_t kCallbackList = 0x55a2e0, kCallbackCurrent = 0x55a2f0, kCallbackClosed = 0x55a2f8;
+
+void callback_destroy_record(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t self,
+                             std::uint32_t line, std::uint32_t sp) {
+    heap_enter(m, h);
+    try {
+        h.call_framed(m, r32(m, r32(m, self + 8) + 8), {self, 0xffffffffU}, sp);
+        h.call_framed(m, 0x36b130, {0, self, 0x4bdfc8, line}, sp);
+    } catch (...) {
+        heap_leave(m, h);
+        throw;
+    }
+    heap_leave(m, h);
+}
+}
+
+std::uint32_t pointer_list_temporary_node_00139060(std::uint32_t self) {
+    return self + 4U;
+}
+
+std::uint32_t pointer_list_construct_00139070(LevelLoadMemory& m, std::uint32_t self) {
+    w32(m, self, 0);
+    w32(m, self + 8, self + 4);
+    w32(m, self + 4, self + 4);
+    return self;
+}
+
+namespace {
+std::uint32_t destroy_pointer_list_nodes(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t self,
+                                         std::uint32_t flags, std::uint32_t stack, std::uint32_t erase) {
+    if (self) {
+        const auto sp = stack - 0x40;
+        w32(m, sp + 0x34, self + 4);
+        w32(m, sp + 0x38, r32(m, self + 8));
+        h.call_framed(m, erase, {sp + 0x3c, self, sp + 0x38, sp + 0x34}, sp);
+        if (static_cast<std::int16_t>(flags) > 0) h.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+
+std::uint32_t destroy_pointer_list_wrapper(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t self,
+                                           std::uint32_t flags, std::uint32_t stack, std::uint32_t base) {
+    if (self) {
+        const auto sp = stack - 0x30;
+        h.call_framed(m, base, {self, 0}, sp);
+        if (static_cast<std::int16_t>(flags) > 0) h.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+}
+
+std::uint32_t pointer_list_destroy_00135c90(LevelLoadMemory& m, LevelLoadHost& h,
+                                          std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
+    return destroy_pointer_list_nodes(m, h, self, flags, stack, 0x138c60);
+}
+
+std::uint32_t callback_list_destroy_003ea2e0(LevelLoadMemory& m, LevelLoadHost& h,
+                                           std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
+    return destroy_pointer_list_wrapper(m, h, self, flags, stack, 0x135c90);
+}
+
+void callback_static_init_004d6880(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t stack) {
+    const auto sp = stack - 0x10;
+    h.call_framed(m, 0x139070, {kCallbackList}, sp);
+    h.call_framed(m, 0x100b30, {kCallbackList, 0x3ea2e0, 0x55a2d0}, sp);
+}
+
+void object_schedule_delete_003cb230(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t target,
+                                    float seconds, std::uint32_t stack) {
+    const auto ticks = deferred_release_delay_ms(seconds);
+    const auto sp = stack - 0x50;
+    heap_enter(m, h);
+    const auto event = h.call_framed(m, 0x36b180, {0, 0x10, 0x4bd1a8, 0x6c}, sp);
+    heap_leave(m, h);
+    if (event) {
+        w32(m, event + 8, 0x4d9de0);
+        w8(m, event + 4, 1);
+        w32(m, event, static_cast<std::uint32_t>(ticks));
+        w8(m, event + 5, 1);
+        w32(m, event + 8, 0x4dfe20);
+        w32(m, event + 12, target);
+    }
+    h.call_framed(m, 0x3ea1d0, {event}, sp);
+}
+
+std::uint32_t object_delete_timer_destroy_003cb530(LevelLoadMemory& m, LevelLoadHost& h,
+                                                   std::uint32_t self, std::uint32_t flags) {
+    if (self) {
+        w32(m, self + 8, 0x4dfe20);
+        w32(m, self + 8, 0x4d9de0);
+        if (static_cast<std::int16_t>(flags) > 0) h.call(m, 0x100740, {self});
+    }
+    return self;
+}
+
+std::uint32_t object_delete_timer_references_003cb590(LevelLoadMemory& m, std::uint32_t self,
+                                                      std::uint32_t target) {
+    return r32(m, self + 12) == target;
+}
+
+void callback_list_begin_0013b180(LevelLoadMemory& m, std::uint32_t out, std::uint32_t list) {
+    w32(m, out, r32(m, list + 8));
+}
+void callback_list_begin_003e9e10(LevelLoadMemory& m, std::uint32_t out, std::uint32_t list) {
+    w32(m, out, r32(m, list + 8));
+}
+void callback_list_end_003e9df0(LevelLoadMemory& m, std::uint32_t out, std::uint32_t list) {
+    w32(m, out, list + 4);
+}
+std::uint32_t callback_iterator_copy_003e9e00(LevelLoadMemory& m, std::uint32_t out, std::uint32_t source) {
+    w32(m, out, r32(m, source));
+    return out;
+}
+std::uint32_t callback_iterator_copy_003e9e20(LevelLoadMemory& m, std::uint32_t out, std::uint32_t source) {
+    w32(m, out, r32(m, source));
+    return out;
+}
+
+void callback_list_insert_00138ea0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t out,
+                                   std::uint32_t list, std::uint32_t position, std::uint32_t value,
+                                   std::uint32_t stack) {
+    const auto sp = stack - 0x90;
+    w8(m, sp + 0x8c, 0);
+    heap_enter(m, h);
+    const auto node = h.call_framed(m, 0x36b180, {0, 12, 0x49ae70, 0x5c}, sp);
+    heap_leave(m, h);
+    w32(m, sp + 0x78, list + 4);
+    w32(m, sp + 0x7c, node);
+    if (node + 8) w32(m, node + 8, r32(m, value));
+    w32(m, sp + 0x7c, 0);
+    const auto at = r32(m, position);
+    w32(m, r32(m, at) + 4, node);
+    w32(m, node, r32(m, at));
+    w32(m, at, node);
+    w32(m, node + 4, at);
+    w32(m, list, r32(m, list) + 1U);
+    w32(m, out, node);
+    if (r32(m, sp + 0x7c)) {
+        h.call_framed(m, 0x139060, {sp + 0x78}, sp);
+        if (const auto owned = r32(m, sp + 0x7c)) {
+            heap_enter(m, h);
+            h.call_framed(m, 0x36b130, {0, owned, 0x49ae80, 0x64}, sp);
+            heap_leave(m, h);
+        }
+    }
+}
+
+void callback_list_push_back_003ea2b0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t list,
+                                      std::uint32_t value, std::uint32_t stack) {
+    const auto sp = stack - 0x20;
+    w32(m, sp + 0x18, list + 4);
+    h.call_framed(m, 0x138ea0, {sp + 0x1c, list, sp + 0x18, value}, sp);
+}
+
+namespace {
+void erase_pointer_list_nodes(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t out,
+                              std::uint32_t list, std::uint32_t first, std::uint32_t last,
+                              std::uint32_t file) {
+    const auto begin = r32(m, first), end = r32(m, last);
+    if (begin != end) {
+        const auto previous_end = r32(m, end);
+        w32(m, r32(m, begin) + 4, r32(m, previous_end + 4));
+        w32(m, r32(m, previous_end + 4), r32(m, begin));
+        while (r32(m, first) != r32(m, last)) {
+            const auto node = r32(m, first);
+            w32(m, first, r32(m, node + 4));
+            if (node) {
+                heap_enter(m, h);
+                try {
+                    h.call(m, 0x36b130, {0, node, file, 0x64});
+                } catch (...) {
+                    heap_leave(m, h);
+                    throw;
+                }
+                heap_leave(m, h);
+            }
+            w32(m, list, r32(m, list) - 1U);
+        }
+    }
+    w32(m, out, r32(m, last));
+}
+}
+
+void callback_list_erase_00138c60(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t out,
+                                  std::uint32_t list, std::uint32_t first, std::uint32_t last) {
+    erase_pointer_list_nodes(m, h, out, list, first, last, 0x49ae80);
+}
+
+void callback_list_remove_00138ab0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t list,
+                                   std::uint32_t event_pointer, std::uint32_t stack) {
+    const auto sp = stack - 0x60, end = list + 4;
+    auto node = r32(m, list + 8);
+    while (node != end) {
+        const auto event = r32(m, event_pointer);
+        if (r32(m, node + 8) == event) {
+            auto next = r32(m, node + 4);
+            while (next != end && r32(m, next + 8) == event) next = r32(m, next + 4);
+            w32(m, sp + 0x58, node);
+            w32(m, sp + 0x54, next);
+            h.call_framed(m, 0x138c60, {sp + 0x5c, list, sp + 0x58, sp + 0x54}, sp);
+            node = r32(m, sp + 0x5c);
+            if (node == end) break;
+        }
+        node = r32(m, node + 4);
+    }
+}
+
+void callback_enqueue_003ea1d0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t event, std::uint32_t stack) {
+    const auto sp = stack - 0x30;
+    w32(m, sp + 0x28, event);
+    if (!r8(m, kCallbackClosed)) h.call_framed(m, 0x3ea2b0, {kCallbackList, sp + 0x28}, sp);
+    else if (event) callback_destroy_record(m, h, event, 0x27, sp);
+}
+
+void callback_remove_003ea0e0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t event, std::uint32_t stack) {
+    const auto sp = stack - 0x40;
+    w32(m, sp + 0x2c, event);
+    if (r32(m, kCallbackCurrent) == event) return;
+    w8(m, sp + 0x30, r8(m, sp + 0x38));
+    w32(m, sp + 0x34, sp + 0x2c);
+    h.call_framed(m, 0x138ab0, {kCallbackList, sp + 0x2c}, sp);
+    callback_destroy_record(m, h, r32(m, sp + 0x2c), 0x36, sp);
+}
+
+void callback_process_003e9e30(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t real_delta,
+                               std::uint32_t game_delta, std::uint32_t stack) {
+    if (s32(real_delta) < 0 || s32(game_delta) < 0) return;
+    const auto sp = stack - 0x80;
+    const auto call = [&](std::uint32_t fn, std::initializer_list<std::uint32_t> args) {
+        return h.call_framed(m, fn, args, sp);
+    };
+    const auto end = [&](std::uint32_t temporary, std::uint32_t copy) {
+        call(0x3e9df0, {sp + temporary, kCallbackList});
+        call(0x3e9e00, {sp + copy, sp + temporary});
+    };
+    call(0x13b180, {sp + 0x58, kCallbackList});
+    call(0x3e9e20, {sp + 0x68, sp + 0x58});
+    w32(m, sp + 0x7c, r32(m, sp + 0x68));
+    end(0x54, 0x78);
+    while (r32(m, sp + 0x7c) != r32(m, sp + 0x78)) {
+        const auto node = r32(m, sp + 0x7c);
+        w32(m, sp + 0x7c, r32(m, node + 4));
+        const auto event = r32(m, node + 8);
+        w32(m, event, r32(m, event) - (r8(m, event + 4) ? game_delta : real_delta));
+        end(0x54, 0x78);
+    }
+    call(0x3e9e10, {sp + 0x50, kCallbackList});
+    call(0x3e9e00, {sp + 0x74, sp + 0x50});
+    w32(m, sp + 0x44, r32(m, sp + 0x74));
+    end(0x48, 0x6c);
+    while (r32(m, sp + 0x44) != r32(m, sp + 0x6c)) {
+        const auto node = r32(m, sp + 0x44);
+        w32(m, sp + 0x44, r32(m, node + 4));
+        const auto event = r32(m, node + 8);
+        if (s32(r32(m, event)) <= 0) {
+            w32(m, kCallbackCurrent, event);
+            call(r32(m, r32(m, event + 8) + 0x10), {event});
+            w32(m, sp + 0x64, event);
+            w32(m, kCallbackCurrent, 0);
+            if (event) {
+                w8(m, sp + 0x38, r8(m, sp + 0x5c));
+                w32(m, sp + 0x3c, sp + 0x64);
+                call(0x138ab0, {kCallbackList, sp + 0x64});
+                callback_destroy_record(m, h, r32(m, sp + 0x64), 0x36, sp);
+            }
+            call(0x3e9e10, {sp + 0x4c, kCallbackList});
+            call(0x3e9e00, {sp + 0x70, sp + 0x4c});
+            w32(m, sp + 0x44, r32(m, sp + 0x70));
+        }
+        end(0x48, 0x6c);
+    }
+}
+
+void callback_flush_003e9c20(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t stack) {
+    const auto sp = stack - 0x60;
+    const auto call = [&](std::uint32_t fn, std::initializer_list<std::uint32_t> args) {
+        return h.call_framed(m, fn, args, sp);
+    };
+    const auto end = [&] {
+        call(0x3e9df0, {sp + 0x38, kCallbackList});
+        call(0x3e9e00, {sp + 0x54, sp + 0x38});
+    };
+    call(0x13b180, {sp + 0x40, kCallbackList});
+    call(0x3e9e20, {sp + 0x50, sp + 0x40});
+    w32(m, sp + 0x5c, r32(m, sp + 0x50));
+    end();
+    while (r32(m, sp + 0x5c) != r32(m, sp + 0x54)) {
+        const auto event = r32(m, r32(m, sp + 0x5c) + 8);
+        if (r8(m, event + 5)) {
+            w32(m, kCallbackCurrent, event);
+            call(r32(m, r32(m, event + 8) + 0x10), {event});
+            w32(m, kCallbackCurrent, 0);
+        }
+        w32(m, sp + 0x4c, event);
+        if (r32(m, kCallbackCurrent) != event) {
+            w8(m, sp + 0x30, r8(m, sp + 0x44));
+            w32(m, sp + 0x34, sp + 0x4c);
+            call(0x138ab0, {kCallbackList, sp + 0x4c});
+            callback_destroy_record(m, h, r32(m, sp + 0x4c), 0x36, sp);
+        }
+        call(0x3e9e10, {sp + 0x3c, kCallbackList});
+        call(0x3e9e00, {sp + 0x58, sp + 0x3c});
+        w32(m, sp + 0x5c, r32(m, sp + 0x58));
+        end();
+    }
+    w8(m, kCallbackClosed, 0);
+}
+
+void object_delete_callback_003cb4f0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self) {
+    const auto target = r32(m, self + 0xc);
+    if (r32(m, target + 4) == 0xbebaafdeU) host.call(m, 0x40bf50, {target});
+}
+
+void object_delete_now_0040bf50(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                               std::uint32_t stack) {
+    const auto root = r32(m, 0x571740);
+    const auto id = host.call(m, 0x12f2b0, {self});
+    const auto sp = stack - 0x50;
+    host.call(m, 0x40c120, {sp + 0x48, root + 0x14, id});
+    host.call(m, 0x40c100, {sp + 0x44, root + 0x14});
+    if (!host.call(m, 0x40c0e0, {sp + 0x48, sp + 0x44}) && host.call(m, 0x40c080, {root, id}))
+        return;
+    w8(m, 0x571768, 1);
+    try {
+        if (self) {
+            heap_enter(m, host);
+            try {
+                host.call(m, r32(m, r32(m, self) + 8), {self, 0xffffffffU});
+                host.call(m, 0x36b130, {0, self, 0x4beca8, 0x11c});
+            } catch (...) {
+                heap_leave(m, host);
+                throw;
+            }
+            heap_leave(m, host);
+        }
+    } catch (...) {
+        w8(m, 0x571768, 0);
+        throw;
+    }
+    w8(m, 0x571768, 0);
+}
+
+std::uint32_t object_id_address_0012f2b0(std::uint32_t self) {
+    return self + 0xc;
+}
+
+std::uint32_t object_id_vector_data_0040c1e0(std::uint32_t vector) {
+    return vector + 8;
+}
+
+std::uint32_t object_id_iterator_ne_0040c0e0(LevelLoadMemory& m, std::uint32_t first, std::uint32_t second) {
+    return r32(m, first) != r32(m, second) ? 1U : 0U;
+}
+
+void object_id_vector_end_0040c100(LevelLoadMemory& m, std::uint32_t out, std::uint32_t vector) {
+    const auto count = r32(m, vector + 4);
+    w32(m, out, r32(m, vector + 8) + count * 4U);
+}
+
+void object_id_vector_find_0040c120(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t out,
+                                  std::uint32_t vector, std::uint32_t id) {
+    auto at = r32(m, host.call(m, 0x40c1e0, {vector}));
+    const auto data = host.call(m, 0x40c1e0, {vector});
+    const auto count = r32(m, vector + 4);
+    const auto end = r32(m, data) + count * 4U;
+    if (at != end) {
+        const auto wanted = r32(m, id);
+        for (; at != end; at += 4U) {
+            if (r32(m, at) == wanted) break;
+        }
+    }
+    w32(m, out, at);
+}
+
+std::uint32_t object_scope_lookup_0040c080(LevelLoadMemory& m, LevelLoadHost& host,
+                                         std::uint32_t scope, std::uint32_t id) {
+    const auto object = host.call(m, 0x40b6d0, {scope, id});
+    if (object) {
+        for (auto owner = r32(m, object + 0x1c); owner; owner = r32(m, owner)) {
+            if (owner == scope) return object;
+        }
+    }
+    return 0;
+}
+
+void object_registry_find_0040ca40(LevelLoadMemory& m, std::uint32_t out,
+                                  std::uint32_t map, std::uint32_t id) {
+    const auto end = map + 4;
+    auto candidate = end;
+    auto node = r32(m, map + 4);
+    if (node) {
+        const auto wanted = r32(m, id);
+        do {
+            if (r32(m, node + 0xc) < wanted) {
+                node = r32(m, node + 4);
+            } else {
+                candidate = node;
+                node = r32(m, node);
+            }
+        } while (node);
+    }
+    if (candidate == end || r32(m, id) < r32(m, candidate + 0xc)) candidate = end;
+    w32(m, out, candidate);
+}
+
+std::uint32_t object_registry_lookup_0040b6d0(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t unused_scope, std::uint32_t id,
+                                             std::uint32_t stack) {
+    (void)unused_scope;
+    const auto out = stack - 4;
+    host.call(m, 0x40ca40, {out, 0x571c10, id});
+    const auto node = r32(m, out);
+    return node == 0x571c14 ? 0U : r32(m, node + 0x10);
+}
+
+void object_set_scope_0040c990(LevelLoadMemory& m, std::uint32_t object, std::uint32_t scope) {
+    w32(m, object + 0x1c, scope);
+}
+
+std::uint32_t object_root_scope_0040ca20(LevelLoadMemory& m) {
+    return r32(m, 0x571740);
+}
+
+std::uint32_t object_world_scope_0040ca30(LevelLoadMemory& m) {
+    return r32(m, 0x571748);
+}
+
+void local_player_set_0040bed0(LevelLoadMemory& m, std::uint32_t player) {
+    w32(m, 0x571770, player);
+    w32(m, 0x571774, player ? r32(m, player + 0xc) : 0xffffffffU);
+}
+
+std::uint32_t object_manager_lookup_id_0040c540(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t id, std::uint32_t stack) {
+    const auto root = r32(m, 0x571740);
+    const auto sp = stack - 0x30;
+    const auto object = host.call_framed(m, 0x40b6d0, {root, id}, sp);
+    if (object) {
+        auto owner = host.call_framed(m, 0x40c470, {object}, sp);
+        while (owner) {
+            if (owner == root) return object;
+            owner = host.call_framed(m, 0x40c460, {owner}, sp);
+        }
+    }
+    return 0;
+}
+
+void object_manager_initialize_0040c2d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack) {
+    const auto sp = stack - 0x30;
+    heap_enter(m, host);
+    const auto root = host.call(m, 0x36b180, {0, 0x24, 0x4beca8, 0xcf});
+    heap_leave(m, host);
+    if (root) host.call_framed(m, 0x40ba10, {root, 4500, 0}, sp);
+    w32(m, 0x571740, root);
+    heap_enter(m, host);
+    const auto world = host.call(m, 0x36b180, {0, 0x24, 0x4beca8, 0xd0});
+    heap_leave(m, host);
+    if (world) host.call_framed(m, 0x40ba10, {world, 2500, r32(m, 0x571740)}, sp);
+    w32(m, 0x571748, world);
+    for (std::uint32_t index = 0; index < 256; ++index) w32(m, 0x571780 + 4U * index, 0);
+}
+
+void object_manager_next_id_0040c240(LevelLoadMemory& m, LevelLoadHost& host,
+                                    std::uint32_t out, std::uint32_t category) {
+    category &= 0xffU;
+    const auto counter = 0x571780 + category * 4U;
+    do {
+        const auto next = r32(m, counter) + 1U;
+        w32(m, counter, next);
+        if (s32(next) >= 0x10000) w32(m, counter, 0);
+    } while (host.call(m, 0x40c480, {category, r32(m, counter)}));
+    w32(m, out, r32(m, counter) | (category << 16));
+}
+
+std::uint32_t object_manager_lookup_0040c480(LevelLoadMemory& m, LevelLoadHost& host,
+                                            std::uint32_t category, std::uint32_t index,
+                                            std::uint32_t stack) {
+    const auto root = r32(m, 0x571740);
+    const auto sp = stack - 0x50;
+    if (!host.call_framed(m, 0x40c530, {category}, sp) ||
+        !host.call_framed(m, 0x40c520, {index}, sp)) return 0;
+    const auto id = host.call_framed(m, 0x40c500, {sp + 0x4c, category, index, 0xffffffffU}, sp);
+    return host.call_framed(m, 0x40c080, {root, id}, sp);
+}
+
+std::uint32_t object_id_construct_0040c500(LevelLoadMemory& m, std::uint32_t out,
+                                          std::uint32_t category, std::uint32_t index,
+                                          std::uint32_t kind) {
+    w32(m, out, index | (category << 16) | ((kind + 1U) << 24));
+    return out;
+}
+
+std::uint32_t object_id_valid_index_0040c520(std::uint32_t index) {
+    return index < 0x10000U ? 1U : 0U;
+}
+
+std::uint32_t object_id_valid_category_0040c530(std::uint32_t category) {
+    return category < 0x100U ? 1U : 0U;
+}
+
+std::uint32_t object_scope_parent_0040c460(LevelLoadMemory& m, std::uint32_t scope) {
+    return r32(m, scope);
+}
+
+std::uint32_t object_owning_scope_0040c470(LevelLoadMemory& m, std::uint32_t object) {
+    return r32(m, object + 0x1c);
+}
+
+std::uint32_t object_scope_deleting_destroy_0040c8e0(LevelLoadMemory& m, LevelLoadHost& host,
+                                                     std::uint32_t scope, std::uint32_t flags,
+                                                     std::uint32_t stack) {
+    if (scope) {
+        const auto sp = stack - 0x30;
+        host.call_framed(m, 0x40b830, {scope, 0}, sp);
+        if (s32(sext16(flags)) > 0) host.call_framed(m, 0x100740, {scope}, sp);
+    }
+    return scope;
+}
+
+void object_manager_add_node_0040c940(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t object) {
+    const auto root = r32(m, 0x571740);
+    host.call(m, 0x40c990, {object, root});
+    host.call(m, 0x40b790, {root, object});
+}
+
+std::uint32_t object_manager_add_world_0040c9d0(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t object) {
+    const auto world = r32(m, 0x571748);
+    host.call(m, 0x40c990, {object, world});
+    return host.call(m, 0x40b790, {world, object});
+}
+
+void object_manager_remove_world_0040c9a0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t object) {
+    if (object) host.call(m, 0x40b720, {r32(m, 0x571748), object});
+}
+
+void object_manager_purge_0040c5c0(LevelLoadMemory& m, LevelLoadHost& host) {
+    host.call(m, 0x40b4b0, {});
+}
+
+void object_manager_remove_all_0040c5d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack) {
+    const auto sp = stack - 0x60;
+    const auto call = [&](std::uint32_t address, std::initializer_list<std::uint32_t> args = {}) {
+        return host.call_framed(m, address, args, sp);
+    };
+    call(0x40c5c0);
+    const auto root = r32(m, 0x571740);
+    const auto end_vector = call(0x1339a0, {root});
+    call(0x133960, {sp + 0x5c, end_vector});
+    const auto deleting = r8(m, 0x571768);
+    w8(m, 0x571768, 1);
+    const auto begin_vector = call(0x1339a0, {root});
+    call(0x133990, {sp + 0x54, begin_vector});
+    w32(m, sp + 0x58, r32(m, sp + 0x54));
+    while (r32(m, sp + 0x58) != r32(m, sp + 0x5c)) {
+        const auto object = r32(m, r32(m, sp + 0x58));
+        if (r32(m, object + 4) == 0xbebaafdeU) {
+            heap_enter(m, host);
+            call(r32(m, r32(m, object) + 8), {object, 0xffffffffU});
+            call(0x36b130, {0, object, 0x4beca8, 0x9b});
+            heap_leave(m, host);
+        }
+        w32(m, sp + 0x58, r32(m, sp + 0x58) + 4U);
+    }
+    w8(m, 0x571768, deleting);
+    call(0x40cac0, {0x571c10});
+    const auto destroy = [&](std::uint32_t self, std::uint32_t guard,
+                             std::uint32_t destructor, std::uint32_t line) {
+        call(0x136da0, {guard});
+        call(destructor, {self, 0xffffffffU});
+        call(0x36b130, {0, self, 0x4beca8, line});
+        call(0x12f530, {guard, 0xffffffffU});
+    };
+    destroy(r32(m, 0x571748), sp + 0x4c, 0x40c8e0, 0xa0);
+    destroy(r32(m, 0x571740), sp + 0x48, 0x40c8e0, 0xa1);
+    w32(m, 0x571748, 0);
+    w32(m, 0x571740, 0);
+    if (r32(m, 0x571750)) {
+        for (const auto global : {0x571750U, 0x571758U, 0x571760U}) w32(m, r32(m, global) + 4, 0);
+        destroy(r32(m, 0x571750), sp + 0x44, 0x134e80, 0xac);
+        destroy(r32(m, 0x571758), sp + 0x40, 0x134e80, 0xad);
+        destroy(r32(m, 0x571760), sp + 0x3c, 0x134e80, 0xae);
+        for (const auto global : {0x571750U, 0x571758U, 0x571760U}) w32(m, global, 0);
+    }
+}
+
+std::uint32_t object_scope_vector_001339a0(std::uint32_t scope) {
+    return scope + 4U;
+}
+
+void object_pointer_vector_end_00133960(LevelLoadMemory& m, std::uint32_t out, std::uint32_t vector) {
+    w32(m, out, r32(m, vector + 8) + 4U * r32(m, vector + 4));
+}
+
+void object_pointer_vector_begin_00133990(LevelLoadMemory& m, std::uint32_t out, std::uint32_t vector) {
+    w32(m, out, r32(m, vector + 8));
+}
+
+std::uint32_t object_heap_guard_construct_00136da0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self) {
+    heap_enter(m, host);
+    return self;
+}
+
+std::uint32_t object_heap_guard_destroy_0012f530(LevelLoadMemory& m, LevelLoadHost& host,
+                                                std::uint32_t self, std::uint32_t flags) {
+    if (self) {
+        heap_leave(m, host);
+        if (s32(sext16(flags)) > 0) host.call(m, 0x100740, {self});
+    }
+    return self;
+}
+
+std::uint32_t object_pool_destroy_00134e80(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
+    if (self) {
+        host.call_framed(m, 0x134ee0, {self, 0}, stack - 0x30);
+        if (s32(sext16(flags)) > 0) host.call(m, 0x100740, {self});
+    }
+    return self;
+}
+
+std::uint32_t object_id_vector_begin_0040b6c0(LevelLoadMemory& m, std::uint32_t vector) {
+    return r32(m, vector + 8);
+}
+
+void object_id_iterator_copy_00174000(LevelLoadMemory& m, std::uint32_t out,
+                                      std::uint32_t unused_vector, std::uint32_t pointer) {
+    (void)unused_vector;
+    w32(m, out, r32(m, pointer));
+}
+
+std::uint32_t object_id_vector_end_value_00174010(LevelLoadMemory& m, std::uint32_t vector) {
+    const auto count = r32(m, vector + 4);
+    return r32(m, vector + 8) + count * 4U;
+}
+
+void object_id_vector_clear_00175230(LevelLoadMemory& m, std::uint32_t vector) {
+    w32(m, vector + 4, 0);
+}
+
+std::uint32_t object_pointer_vector_append_0040b810(LevelLoadMemory& m, LevelLoadHost& host,
+                                                    std::uint32_t vector, std::uint32_t object_pointer) {
+    const auto count = r32(m, vector + 4);
+    const auto data = r32(m, vector + 8);
+    return host.call(m, 0x139200, {vector, data + count * 4U, 1, object_pointer});
+}
+
+std::uint32_t object_scope_add_0040b790(LevelLoadMemory& m, LevelLoadHost& host,
+                                       std::uint32_t scope, std::uint32_t object, std::uint32_t stack) {
+    const auto sp = stack - 0x40;
+    w32(m, sp + 0x2c, object);
+    host.call(m, 0x40b810, {scope + 4, sp + 0x2c});
+    if (const auto parent = r32(m, scope))
+        return host.call_framed(m, 0x40b790, {parent, r32(m, sp + 0x2c)}, sp);
+    const auto inserted = r32(m, sp + 0x2c);
+    w32(m, sp + 0x30, r32(m, inserted + 0xc));
+    w32(m, sp + 0x34, inserted);
+    host.call(m, 0x40cc40, {sp + 0x38, 0x571c10, sp + 0x30});
+    return r8(m, sp + 0x3c);
+}
+
+void object_scope_remove_0040b720(LevelLoadMemory& m, LevelLoadHost& host,
+                                 std::uint32_t scope, std::uint32_t object) {
+    if (!object) return;
+    const auto count = r32(m, scope + 0x18);
+    const auto data = r32(m, scope + 0x1c);
+    host.call(m, 0x174b60, {scope + 0x14, data + count * 4U, 1, object + 0xc});
+    if (const auto parent = r32(m, scope)) host.call(m, 0x40b720, {parent, object});
+}
+
+void object_scope_purge_0040b510(LevelLoadMemory& m, LevelLoadHost& host,
+                                std::uint32_t scope, std::uint32_t stack) {
+    const auto sp = stack - 0x60, ids = scope + 0x14;
+    w32(m, sp + 0x3c, host.call(m, 0x40b6c0, {ids}));
+    host.call(m, 0x174000, {sp + 0x48, ids, sp + 0x3c});
+    w32(m, sp + 0x54, r32(m, sp + 0x48));
+    w32(m, sp + 0x5c, r32(m, sp + 0x54));
+    const auto refresh_end = [&] {
+        w32(m, sp + 0x38, host.call(m, 0x174010, {ids}));
+        host.call(m, 0x174000, {sp + 0x40, ids, sp + 0x38});
+    };
+    refresh_end();
+    while (r32(m, sp + 0x5c) != r32(m, sp + 0x40)) {
+        w32(m, sp + 0x58, r32(m, r32(m, sp + 0x5c)));
+        host.call(m, 0x40ca40, {sp + 0x50, 0x571c10, sp + 0x58});
+        const auto node = r32(m, sp + 0x50);
+        if (node != 0x571c14) {
+            auto last = r32(m, scope + 8) - 1U;
+            const auto object = r32(m, node + 0x10);
+            for (std::uint32_t index = 0; s32(index) <= s32(last); ++index) {
+                const auto data = r32(m, scope + 0xc);
+                const auto at = data + index * 4U;
+                if (r32(m, at) == object) {
+                    const auto tail = r32(m, data + last * 4U);
+                    --last;
+                    w32(m, at, tail);
+                }
+            }
+            w32(m, sp + 0x4c, 0);
+            host.call(m, 0x1bac40, {scope + 4, last + 1U, sp + 0x4c});
+            if (!r32(m, scope)) {
+                w32(m, sp + 0x44, node);
+                host.call(m, 0x40cb00, {0x571c10, sp + 0x44});
+            }
+        }
+        w32(m, sp + 0x5c, r32(m, sp + 0x5c) + 4U);
+        refresh_end();
+    }
+    host.call(m, 0x175230, {ids});
+}
+
+void object_registry_insert_unique_0040cc40(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t out, std::uint32_t map, std::uint32_t pair) {
+    bool left = true, first = true;
+    auto parent = map + 4, candidate = std::uint32_t{0};
+    for (auto node = r32(m, map + 4); node;) {
+        parent = node;
+        if (r32(m, pair) < r32(m, node + 0xc)) {
+            node = r32(m, node);
+            left = true;
+        } else {
+            candidate = node;
+            node = r32(m, node + 4);
+            left = first = false;
+        }
+    }
+    if (!candidate || r32(m, candidate + 0xc) < r32(m, pair)) {
+        w32(m, out, host.call(m, 0x40cff0, {map, parent, left ? 1U : 0U, first ? 1U : 0U, pair}));
+        w8(m, out + 4, r8(m, 0x493c28));
+    } else {
+        w32(m, out, candidate);
+        w8(m, out + 4, r8(m, 0x493c30));
+    }
+}
+
+namespace {
+constexpr std::uint32_t kObjectVectorLimit = 0x1800000;
+
+std::uint32_t vector_word_distance(std::uint32_t bytes) {
+    return static_cast<std::uint32_t>(s32(bytes) / 4);
+}
+
+std::uint32_t vector_grown_capacity(std::uint32_t capacity, std::uint32_t needed) {
+    if (!capacity) capacity = 1;
+    while (capacity < needed) capacity = capacity < 0xc00000 ? capacity * 2U : kObjectVectorLimit;
+    return capacity;
+}
+
+[[noreturn]] void container_length_error(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t text,
+                                         const char* message = "Original vector length-error abort returned") {
+    host.call(m, 0x123be8, {r32(m, r32(m, 0x489738) + 0xc), text});
+    host.call(m, 0x121b60, {});
+    throw std::length_error(message);
+}
+
+void vector_copy_forward(LevelLoadMemory& m, std::uint32_t destination,
+                          std::uint32_t source, std::uint32_t end) {
+    while (source < end) {
+        w32(m, destination, r32(m, source));
+        source += 4;
+        destination += 4;
+    }
+}
+
+void vector_release(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t data, std::uint32_t file) {
+    if (!data) return;
+    heap_enter(m, host);
+    host.call(m, 0x36b130, {0, data, file, 0x64});
+    heap_leave(m, host);
+}
+
+void vector_construct_id(LevelLoadMemory& m, std::uint32_t destination, std::uint32_t source,
+                          std::uint32_t count) {
+    if (destination) w32(m, destination, r32(m, source));
+    w32(m, count, r32(m, count) + 1U);
+}
+}  // namespace
+
+void object_pointer_vector_insert_00139200(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t vector, std::uint32_t position,
+                                           std::uint32_t count, std::uint32_t value) {
+    if (!count) return;
+    if (count > kObjectVectorLimit || r32(m, vector + 4) > kObjectVectorLimit - count)
+        container_length_error(m, host, 0x49ab70);
+    const auto needed = r32(m, vector + 4) + count;
+    if (r32(m, vector) >= needed) {
+        auto end = r32(m, vector + 8) + r32(m, vector + 4) * 4U;
+        const auto after = vector_word_distance(end - position);
+        const auto moved = end - (after - count) * 4U;
+        if (value >= moved && value < end) value += count * 4U;
+        if (after && position < end) {
+            auto destination = end + count * 4U;
+            do {
+                end -= 4;
+                destination -= 4;
+                w32(m, destination, r32(m, end));
+            } while (position < end);
+        }
+        for (auto remaining = count; remaining; --remaining, position += 4)
+            w32(m, position, r32(m, value));
+        w32(m, vector + 4, r32(m, vector + 4) + count);
+        return;
+    }
+    const auto old = r32(m, vector + 8);
+    const auto offset = vector_word_distance(position - old) * 4U;
+    const auto capacity = vector_grown_capacity(r32(m, vector), needed);
+    heap_enter(m, host);
+    const auto data = host.call(m, 0x36b180, {0, capacity * 4U, 0x49ae50, 0x5c});
+    heap_leave(m, host);
+    w32(m, vector + 8, data);
+    auto destination = r32(m, vector + 8) + offset;
+    for (auto remaining = count; remaining; --remaining, destination += 4)
+        w32(m, destination, r32(m, value));
+    if (old) {
+        vector_copy_forward(m, r32(m, vector + 8), old, old + offset);
+        const auto end = old + r32(m, vector + 4) * 4U;
+        destination = r32(m, vector + 8) + offset + count * 4U;
+        vector_copy_forward(m, destination, old + offset, end);
+        vector_release(m, host, old, 0x49af00);
+    }
+    w32(m, vector + 4, needed);
+    w32(m, vector, capacity);
+}
+
+void object_pointer_vector_reserve_001396d0(LevelLoadMemory& m, LevelLoadHost& host,
+                                            std::uint32_t vector, std::uint32_t capacity) {
+    if (r32(m, vector) >= capacity) return;
+    if (capacity > kObjectVectorLimit) container_length_error(m, host, 0x49ab90);
+    const auto old = r32(m, vector + 8);
+    heap_enter(m, host);
+    const auto data = host.call(m, 0x36b180, {0, capacity * 4U, 0x49ae50, 0x5c});
+    heap_leave(m, host);
+    w32(m, vector + 8, data);
+    if (old) {
+        const auto end = old + r32(m, vector + 4) * 4U;
+        vector_copy_forward(m, r32(m, vector + 8), old, end);
+        vector_release(m, host, old, 0x49af00);
+    }
+    w32(m, vector, capacity);
+}
+
+void object_pointer_vector_resize_001bac40(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t vector, std::uint32_t count, std::uint32_t value) {
+    const auto size = r32(m, vector + 4);
+    if (size < count) {
+        const auto added = count - size;
+        const auto data = r32(m, vector + 8), end = r32(m, vector + 4);
+        host.call(m, 0x139200, {vector, data + end * 4U, added, value});
+    } else if (count < size) {
+        const auto end = r32(m, vector + 4), data = r32(m, vector + 8);
+        host.call(m, 0x1bd860, {vector, data + count * 4U, data + end * 4U});
+    }
+}
+
+std::uint32_t object_pointer_vector_erase_001bd860(LevelLoadMemory& m, std::uint32_t vector,
+                                                  std::uint32_t first, std::uint32_t last) {
+    if (first == last) return first;
+    const auto end = r32(m, vector + 8) + r32(m, vector + 4) * 4U;
+    if (vector_word_distance(end - last) && last < end) vector_copy_forward(m, first, last, end);
+    const auto removed = vector_word_distance(last - first);
+    w32(m, vector + 4, r32(m, vector + 4) - removed);
+    return first;
+}
+
+void object_id_vector_swap_00174ff0(LevelLoadMemory& m, std::uint32_t first, std::uint32_t second) {
+    if (first == second) return;
+    for (auto offset : {0U, 8U, 4U}) {
+        const auto value = r32(m, first + offset), other = r32(m, second + offset);
+        w32(m, first + offset, other);
+        w32(m, second + offset, value);
+    }
+}
+
+void object_id_vector_insert_00174b60(LevelLoadMemory& m, LevelLoadHost& host,
+                                     std::uint32_t vector, std::uint32_t position,
+                                     std::uint32_t count, std::uint32_t value, std::uint32_t stack) {
+    if (!count) return;
+    if (count > kObjectVectorLimit || r32(m, vector + 4) > kObjectVectorLimit - count)
+        container_length_error(m, host, 0x49ca80);
+    if (r32(m, vector) >= r32(m, vector + 4) + count) {
+        auto end = r32(m, vector + 8) + r32(m, vector + 4) * 4U;
+        const auto after = vector_word_distance(end - position);
+        auto destination = end;
+        if (after < count) {
+            while (after < count) {
+                vector_construct_id(m, destination, value, vector + 4);
+                --count;
+                destination += 4;
+            }
+            for (auto source = position; source < end; source += 4, destination += 4)
+                vector_construct_id(m, destination, source, vector + 4);
+        } else {
+            for (auto source = end - count * 4U; source < end; source += 4, destination += 4)
+                vector_construct_id(m, destination, source, vector + 4);
+            const auto shifted = (after - count) * 4U;
+            if (value >= end - shifted && value < end) value += count * 4U;
+            auto source = position + shifted;
+            if (position < source) {
+                do {
+                    source -= 4;
+                    end -= 4;
+                    w32(m, end, r32(m, source));
+                } while (position < source);
+            }
+        }
+        for (; count; --count, position += 4) w32(m, position, r32(m, value));
+        return;
+    }
+    const auto temporary = stack - 0xb0 + 0x98;
+    w32(m, temporary, 0);
+    w32(m, temporary + 4, 0);
+    w32(m, temporary + 8, 0);
+    const auto capacity = vector_grown_capacity(r32(m, vector), r32(m, vector + 4) + count);
+    heap_enter(m, host);
+    const auto data = host.call(m, 0x36b180, {0, capacity * 4U, 0x49cad8, 0x5c});
+    heap_leave(m, host);
+    w32(m, temporary + 8, data);
+    w32(m, temporary, capacity);
+    auto source = r32(m, vector + 8);
+    const auto end = source + r32(m, vector + 4) * 4U;
+    auto destination = r32(m, temporary + 8);
+    for (; source < position; source += 4, destination += 4)
+        vector_construct_id(m, destination, source, temporary + 4);
+    for (; count; --count, destination += 4)
+        vector_construct_id(m, destination, value, temporary + 4);
+    for (; source < end; source += 4, destination += 4)
+        vector_construct_id(m, destination, source, temporary + 4);
+    host.call(m, 0x174ff0, {temporary, vector});
+    w32(m, temporary + 4, 0);
+    vector_release(m, host, r32(m, temporary + 8), 0x49cac8);
+}
+
+void object_id_vector_reserve_00175030(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t vector, std::uint32_t capacity, std::uint32_t stack) {
+    if (r32(m, vector) >= capacity) return;
+    if (capacity > kObjectVectorLimit) container_length_error(m, host, 0x49caa0);
+    const auto temporary = stack - 0x80 + 0x68;
+    w32(m, temporary, 0);
+    w32(m, temporary + 4, 0);
+    w32(m, temporary + 8, 0);
+    heap_enter(m, host);
+    const auto data = host.call(m, 0x36b180, {0, capacity * 4U, 0x49cad8, 0x5c});
+    heap_leave(m, host);
+    w32(m, temporary + 8, data);
+    w32(m, temporary, capacity);
+    auto source = r32(m, vector + 8);
+    const auto end = source + r32(m, vector + 4) * 4U;
+    auto destination = r32(m, temporary + 8);
+    for (; source < end; source += 4, destination += 4)
+        vector_construct_id(m, destination, source, temporary + 4);
+    host.call(m, 0x174ff0, {temporary, vector});
+    w32(m, temporary + 4, 0);
+    vector_release(m, host, r32(m, temporary + 8), 0x49cac8);
+}
+
+std::uint32_t object_vector_construct_001c29f0(LevelLoadMemory& m, std::uint32_t vector) {
+    w32(m, vector, 0);
+    w32(m, vector + 4, 0);
+    w32(m, vector + 8, 0);
+    return vector;
+}
+
+std::uint32_t object_array_capacity_001361d0(LevelLoadMemory& m, std::uint32_t capacity) {
+    return r32(m, capacity);
+}
+
+void object_pointer_vector_reserve_0040bc90(LevelLoadMemory& m, LevelLoadHost& host,
+                                            std::uint32_t vector, std::uint32_t capacity) {
+    host.call(m, 0x1396d0, {vector, capacity});
+}
+
+void object_scope_list_resize_0040bc50(LevelLoadMemory& m, LevelLoadHost& host,
+                                       std::uint32_t vector, std::uint32_t count, std::uint32_t value) {
+    host.call(m, 0x1bac40, {vector, count, value});
+}
+
+std::uint32_t object_scope_list_size_0040bc60(LevelLoadMemory& m, std::uint32_t vector) {
+    return r32(m, vector + 4);
+}
+
+std::uint32_t object_scope_list_front_0040bb70(LevelLoadMemory& m, std::uint32_t vector) {
+    return r32(m, vector + 8);
+}
+
+std::uint32_t object_scope_reverse_dereference_0040bb80(LevelLoadMemory& m, std::uint32_t iterator) {
+    return r32(m, iterator) - 4U;
+}
+
+std::uint32_t object_scope_reverse_increment_0040bb90(LevelLoadMemory& m, std::uint32_t iterator) {
+    w32(m, iterator, r32(m, iterator) - 4U);
+    return iterator;
+}
+
+std::uint32_t object_scope_reverse_ne_0040bbb0(LevelLoadMemory& m, std::uint32_t first,
+                                              std::uint32_t second) {
+    return r32(m, first) != r32(m, second);
+}
+
+void object_scope_reverse_end_0040bbd0(LevelLoadMemory& m, std::uint32_t out, std::uint32_t vector) {
+    w32(m, out, r32(m, vector + 8));
+}
+
+std::uint32_t object_scope_reverse_copy_0040bc00(LevelLoadMemory& m, std::uint32_t out,
+                                                std::uint32_t source) {
+    w32(m, out, r32(m, source));
+    return out;
+}
+
+void object_scope_reverse_begin_0040bc10(LevelLoadMemory& m, std::uint32_t out, std::uint32_t vector) {
+    w32(m, out, r32(m, vector + 8) + r32(m, vector + 4) * 4U);
+}
+
+std::uint32_t object_pointer_vector_destroy_0040b920(LevelLoadMemory& m, LevelLoadHost& host,
+                                                     std::uint32_t vector, std::uint32_t flags) {
+    if (vector) {
+        vector_release(m, host, r32(m, vector + 8), 0x49af00);
+        if (static_cast<std::int16_t>(flags) > 0) host.call(m, 0x100740, {vector});
+    }
+    return vector;
+}
+
+std::uint32_t object_id_vector_destroy_00175240(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t vector, std::uint32_t flags) {
+    if (vector) {
+        w32(m, vector + 4, 0);
+        vector_release(m, host, r32(m, vector + 8), 0x49cac8);
+        if (static_cast<std::int16_t>(flags) > 0) host.call(m, 0x100740, {vector});
+    }
+    return vector;
+}
+
+std::uint32_t object_scope_list_destroy_0040bd50(LevelLoadMemory& m, LevelLoadHost& host,
+                                                 std::uint32_t vector, std::uint32_t flags,
+                                                 std::uint32_t stack) {
+    if (vector) {
+        host.call_framed(m, 0x40bdb0, {vector, 0}, stack - 0x30);
+        if (static_cast<std::int16_t>(flags) > 0) host.call(m, 0x100740, {vector});
+    }
+    return vector;
+}
+
+std::uint32_t object_scopes_purge_list_0040bcc0(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t stack) {
+    constexpr std::uint32_t list = 0x571c40;
+    if (!r8(m, 0x571c20)) {
+        const auto sp = stack - 0x30, capacity = sp + 0x2c;
+        const auto call = [&](std::uint32_t address, std::initializer_list<std::uint32_t> args) {
+            return host.call_framed(m, address, args, sp);
+        };
+        w32(m, capacity, 0x20);
+        call(0x40beb0, {list});
+        const auto requested = call(0x1361d0, {capacity});
+        call(0x40bea0, {list, requested});
+        w8(m, list + 0xc, 1);
+        call(0x100b30, {list, 0x40bd50, 0x571c28});
+        w8(m, 0x571c20, 1);
+    }
+    return list;
+}
+
+std::uint32_t object_scope_construct_0040ba10(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t scope, std::uint32_t capacity,
+                                             std::uint32_t parent, std::uint32_t stack) {
+    const auto sp = stack - 0x50, self_slot = sp + 0x38, zero_slot = sp + 0x3c;
+    const auto end = sp + 0x40, destination = sp + 0x44, source = sp + 0x48, capacity_slot = sp + 0x4c;
+    const auto call = [&](std::uint32_t address, std::initializer_list<std::uint32_t> args = {}) {
+        return host.call_framed(m, address, args, sp);
+    };
+    w32(m, self_slot, scope);
+    w32(m, capacity_slot, capacity);
+    const auto objects = r32(m, self_slot) + 4U;
+    call(0x40bca0, {objects});
+    const auto requested = call(0x1361d0, {capacity_slot});
+    call(0x40bc90, {objects, requested});
+    w8(m, objects + 0xc, 0);
+    const auto ids = r32(m, self_slot) + 0x14U;
+    call(0x1c29f0, {ids});
+    w8(m, ids + 0xc, 1);
+    w32(m, r32(m, self_slot), parent);
+    const auto list = call(0x40bcc0);
+    if (parent) {
+        call(0x40bc70, {list, self_slot});
+    } else {
+        w32(m, zero_slot, 0);
+        const auto count = call(0x40bc60, {list});
+        call(0x40bc50, {list, count + 1U, zero_slot});
+        call(0x40bc10, {source, list});
+        call(0x40bc00, {destination, source});
+        call(0x40bbd0, {end, list});
+        if (call(0x40bbb0, {source, end})) call(0x40bb90, {source});
+        while (call(0x40bbb0, {source, end})) {
+            const auto value = r32(m, call(0x40bb80, {source}));
+            const auto at = call(0x40bb80, {destination});
+            w32(m, at, value);
+            call(0x40bb90, {source});
+            call(0x40bb90, {destination});
+        }
+        const auto value = r32(m, self_slot);
+        const auto front = call(0x40bb70, {list});
+        w32(m, front, value);
+    }
+    return r32(m, self_slot);
+}
+
+std::uint32_t object_scope_destroy_0040b830(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t scope, std::uint32_t flags,
+                                           std::uint32_t stack) {
+    if (scope) {
+        const auto sp = stack - 0x40, zero = sp + 0x3c;
+        const auto call = [&](std::uint32_t address, std::initializer_list<std::uint32_t> args = {}) {
+            return host.call_framed(m, address, args, sp);
+        };
+        const auto list = call(0x40bcc0);
+        auto last = r32(m, list + 4) - 1U;
+        for (auto index = 0U; static_cast<std::int32_t>(index) <= static_cast<std::int32_t>(last); ++index) {
+            const auto data = r32(m, list + 8), at = data + index * 4U;
+            if (r32(m, at) == scope) {
+                w32(m, at, r32(m, data + last * 4U));
+                --last;
+            }
+        }
+        w32(m, zero, 0);
+        call(0x1bac40, {list, last + 1U, zero});
+        if (const auto ids = scope + 0x14U) call(0x175240, {ids, 0});
+        if (const auto objects = scope + 4U) call(0x40b920, {objects, 0xffffffffU});
+        if (static_cast<std::int16_t>(flags) > 0) call(0x100740, {scope});
+    }
+    return scope;
+}
+
+void object_scopes_purge_removals_0040b4b0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack) {
+    const auto sp = stack - 0x30;
+    const auto list = host.call_framed(m, 0x40bcc0, {}, sp);
+    for (auto index = r32(m, list + 4) - 1U; static_cast<std::int32_t>(index) >= 0; --index)
+        host.call_framed(m, 0x40b510, {r32(m, r32(m, list + 8) + index * 4U)}, sp);
+}
+
+void red_black_iterator_next_0013a2a0(LevelLoadMemory& m, std::uint32_t iterator) {
+    rb_next(m, [&] { return r32(m, iterator); },
+        [&](std::uint32_t node) { w32(m, iterator, node); });
+}
+
+void red_black_rotate_left_0013cf60(LevelLoadMemory& m, std::uint32_t node, std::uint32_t root_slot) {
+    rb_rotate(m, node, [&] { return r32(m, root_slot); },
+        [&](std::uint32_t root) { w32(m, root_slot, root); }, true);
+}
+
+void red_black_rotate_right_0013cff0(LevelLoadMemory& m, std::uint32_t node, std::uint32_t root_slot) {
+    rb_rotate(m, node, [&] { return r32(m, root_slot); },
+        [&](std::uint32_t root) { w32(m, root_slot, root); }, false);
+}
+
+void red_black_balance_insert_0013cd40(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t node, std::uint32_t root, std::uint32_t stack) {
+    const auto root_slot = stack - 0x30 + 0x2c;
+    w32(m, root_slot, root);
+    rb_rebalance(m, node, [&] { return r32(m, root_slot); },
+        [&](std::uint32_t at, bool left) { host.call(m, left ? 0x13cf60U : 0x13cff0U, {at, root_slot}); });
+}
+
+void red_black_balance_erase_0013c800(LevelLoadMemory& m, LevelLoadHost& host,
+                                     std::uint32_t node, std::uint32_t root, std::uint32_t stack) {
+    const auto root_slot = stack - 0x50 + 0x48, next_slot = root_slot + 4;
+    w32(m, root_slot, root);
+    w32(m, next_slot, node);
+    rb_unlink(m, node, [&] { return r32(m, root_slot); },
+        [&](std::uint32_t value) { w32(m, root_slot, value); },
+        [&](std::uint32_t) {
+            host.call(m, 0x13a2a0, {next_slot});
+            return r32(m, next_slot);
+        },
+        [&](std::uint32_t at, bool left) { host.call(m, left ? 0x13cf60U : 0x13cff0U, {at, root_slot}); });
+}
+
+std::uint32_t object_registry_insert_node_0040cff0(LevelLoadMemory& m, LevelLoadHost& host,
+                                                  std::uint32_t map, std::uint32_t parent,
+                                                  std::uint32_t left, std::uint32_t first,
+                                                  std::uint32_t pair, std::uint32_t stack) {
+    if (r32(m, map) == 0xffffffffU)
+        container_length_error(m, host, 0x4becc0, "Original registry length-error abort returned");
+    heap_enter(m, host);
+    const auto node = host.call(m, 0x36b180, {0, 0x14, 0x4bece0, 0x5c});
+    heap_leave(m, host);
+    if (node + 0xc) {
+        w32(m, node + 0xc, r32(m, pair));
+        w32(m, node + 0x10, r32(m, pair + 4));
+    }
+    w32(m, node + 4, 0);
+    w32(m, node, 0);
+    w32(m, node + 8, parent | (r32(m, node + 8) & 1U));
+    w32(m, parent + (left ? 0U : 4U), node);
+    w32(m, map, r32(m, map) + 1U);
+    host.call_framed(m, 0x13cd40, {node, r32(m, map + 4)}, stack - 0x80);
+    if (first) w32(m, map + 0xc, node);
+    return node;
+}
+
+void object_registry_erase_0040cb00(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t map,
+                                  std::uint32_t iterator, std::uint32_t stack) {
+    const auto node = r32(m, iterator);
+    if (node == r32(m, map + 0xc)) {
+        red_black_iterator_next_0013a2a0(m, iterator);
+        w32(m, map + 0xc, r32(m, iterator));
+    }
+    host.call_framed(m, 0x13c800, {node, r32(m, map + 4)}, stack - 0x40);
+    vector_release(m, host, node, 0x4becf0);
+    w32(m, map, r32(m, map) - 1U);
+}
+
+void object_registry_clear_0040cac0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t map,
+                                   std::uint32_t stack) {
+    if (const auto root = r32(m, map + 4)) {
+        host.call_framed(m, 0x40cd10, {map, root}, stack - 0x20);
+        w32(m, map, 0);
+        w32(m, map + 4, 0);
+        w32(m, map + 0xc, map + 4);
+    }
+}
+
+namespace {
+template <typename Grandchild, typename Child>
+void destroy_two_level_tree_children(LevelLoadMemory& m, std::uint32_t node,
+                                     Grandchild destroy_grandchild, Child destroy_child) {
+    const auto visit_child = [&](std::uint32_t child) {
+        if (const auto left = r32(m, child)) destroy_grandchild(left);
+        if (const auto right = r32(m, child + 4)) destroy_grandchild(right);
+        destroy_child(child);
+    };
+    if (const auto left = r32(m, node)) visit_child(left);
+    if (const auto right = r32(m, node + 4)) visit_child(right);
+}
+}
+
+void object_registry_destroy_subtree_0040cd10(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t map, std::uint32_t node, std::uint32_t stack) {
+    const auto call = [&](std::uint32_t address, std::initializer_list<std::uint32_t> args) {
+        return host.call_framed(m, address, args, stack - 0x60);
+    };
+    const auto destroy_grandchild = [&](std::uint32_t grandchild) {
+        if (const auto left = r32(m, grandchild)) call(0x40cd10, {map, left});
+        if (const auto right = r32(m, grandchild + 4)) call(0x40cd10, {map, right});
+        const auto value_allocator = call(0x40d2d0, {map});
+        call(0x40d2c0, {value_allocator, grandchild + 0xc});
+        const auto node_allocator = call(0x40d2b0, {map});
+        call(0x40d210, {node_allocator, grandchild, 1});
+    };
+    const auto destroy_child = [&](std::uint32_t child) {
+        call(0x40d2d0, {map});
+        call(0x40d2b0, {map});
+        call(0x40d160, {child, 0, 0, 0x4becf0, 0x64});
+    };
+    destroy_two_level_tree_children(m, node, destroy_grandchild, destroy_child);
+    vector_release(m, host, node, 0x4becf0);
+}
+
+void object_registry_guarded_delete_0040d160(LevelLoadMemory& m, LevelLoadHost& host,
+                                            std::uint32_t node, std::uint32_t allocator,
+                                            std::uint32_t, std::uint32_t file, std::uint32_t line) {
+    heap_enter(m, host);
+    host.call(m, 0x36b130, {allocator, node, file, line});
+    heap_leave(m, host);
+}
+
+void object_registry_deallocate_node_0040d210(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t, std::uint32_t node, std::uint32_t) {
+    vector_release(m, host, node, 0x4becf0);
+}
+
+std::uint32_t object_registry_node_allocator_0040d2b0(std::uint32_t map) { return map + 4; }
+void object_registry_destroy_pair_0040d2c0(std::uint32_t, std::uint32_t) {}
+std::uint32_t object_registry_value_allocator_0040d2d0(std::uint32_t map) { return map; }
 
 std::uint32_t aim_base_construct_003ea630(LevelLoadMemory& m, std::uint32_t self) {
     object_base_construct_003cb4b0(m, self, 0x55a840);
@@ -2135,7 +3506,7 @@ void net_human_send_002d1d80(LevelLoadMemory& m, LevelLoadHost& host, std::uint3
     if (!host.call(m, 0x2ec3c8, {r32(m, data + 0x24)})) w8(m, data + 0x28, 1);
 }
 
-void net_human_release_002d2110(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t data, std::uint32_t stack) {
+bool net_human_owned_002d2210(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t data, std::uint32_t stack) {
     const auto sp = stack - 0x40;
     bool owner = false;
     if (!host.call(m, 0x2eb650, {sp + 0x3c, r32(m, data + 0x24)}) && r32(m, sp + 0x3c)) {
@@ -2143,7 +3514,12 @@ void net_human_release_002d2110(LevelLoadMemory& m, LevelLoadHost& host, std::ui
         const auto who = r32(m, r32(m, sp + 0x3c) + 4);
         owner = who == local || (who == 0xffffffffU && host_or_solo(m));
     }
-    if (owner && !host.call(m, 0x2ec460, {r32(m, data + 0x24)})) w8(m, data + 0x28, 0);
+    return owner;
+}
+
+void net_human_release_002d2110(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t data, std::uint32_t stack) {
+    if (net_human_owned_002d2210(m, host, data, stack) &&
+        !host.call(m, 0x2ec460, {r32(m, data + 0x24)})) w8(m, data + 0x28, 0);
 }
 
 namespace {
@@ -2748,6 +4124,38 @@ void npc_info_set_owner_00434600(LevelLoadMemory& m, LevelLoadHost& host, std::u
     host.call(m, 0x434920, {a0, r32(m, sp + 0x5c)});
 }
 
+// 134lt17: cNPCInfoObject::DisconnectOwner 00435d80 (NPCInfoObject_15.c). Only where NpcAuth_IsLocal (the host in a
+// network game): the entry of *idp (004361c0); found: a 0x14-byte copy ("NPCInfoObject.cc" line 0x20e) with the old
+// owner's active byte +6+o cleared, +5 the old owner, +4 v and +10 the handle, pushed to 0x00582b30 (the owner-change
+// list 004352c0 sends); the entry's +6+o cleared and +4 = v (its +5 is left); then 00434920(a0, handle). No 004355d0.
+void npc_info_disconnect_owner_00435d80(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t a0, std::uint32_t idp,
+                                        std::uint32_t v, std::uint32_t stack) {
+    const auto sp = stack - 0x60;
+    if (r8(m, kNetworkGame) && !r8(m, kHostRole)) return;
+    const auto found = host.call(m, 0x4361c0, {idp, sp + 0x5c});
+    if (!found) return;
+    heap_enter(m, host);
+    const auto copy = host.call(m, 0x36b180, {0, 0x14, kNpcSource, 0x20e});
+    heap_leave(m, host);
+    if (!copy) return;
+    w8(m, copy + 4, r8(m, found + 4));
+    w32(m, copy, r32(m, found));
+    w8(m, copy + 5, r8(m, found + 5));
+    for (std::uint32_t s = 0; s < 4; ++s) {
+        w8(m, copy + 6 + s, r8(m, found + 6 + s));
+        w8(m, copy + 0xa + s, r8(m, found + 0xa + s));
+    }
+    const auto owner = r8(m, found + 4);
+    w8(m, copy + 6 + owner, 0);
+    w8(m, copy + 5, owner);
+    w8(m, copy + 4, v & 0xffU);
+    w32(m, copy + 0x10, r32(m, sp + 0x5c));
+    w8(m, found + 6 + owner, 0);
+    w8(m, found + 4, v & 0xffU);
+    geninfo_list_push(m, host, kNpcOwnerChanges, copy);
+    host.call(m, 0x434920, {a0, r32(m, sp + 0x5c)});
+}
+
 void npc_info_set_owner_key_004344a0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t a0, std::uint32_t key,
                                      std::uint32_t owner, std::uint32_t stack) {
     const auto keyp = stack - 0x20 + 0x1c;
@@ -3187,6 +4595,8 @@ void queue_message(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t out, s
     w32(m, entry + 8, target);
     host.call(m, 0x3ca0e0, {out, 0x5435c0, at, entry});
 }
+}  // namespace
+
 // 003c9ca0(msg, key, .., cap t1, buf t2): the header word (the clock << 2 | the transport, 3 when above 3) and the
 // key; always -1.
 std::uint32_t message_header_003c9ca0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t key,
@@ -3197,6 +4607,7 @@ std::uint32_t message_header_003c9ca0(LevelLoadMemory& m, LevelLoadHost& host, s
     w32(m, buf + 4, key);
     return 0xffffffffU;
 }
+namespace {
 // 003ff330(msg, key, typeptr, .., cap t1, buf t2): the action header (+8 the action byte, +9 the kind), *typeptr the
 // action type 0x0055d490; 0xc, or -1 when there is no room or no typeptr.
 std::uint32_t action_header_003ff330(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t key,
@@ -3210,6 +4621,819 @@ std::uint32_t action_header_003ff330(LevelLoadMemory& m, LevelLoadHost& host, st
     return 0xc;
 }
 }  // namespace
+
+std::uint32_t message_base_value_003c8c60(const LevelLoadMemory& m) {
+    return r32(m,0x543610);
+}
+
+void message_script_construct_003c8c40() {}
+
+std::uint32_t message_type_address_003c8c50() { return 0x543610; }
+
+void message_globals_construct_004d5890(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t stack) {
+    const auto sp=stack-0x20;
+    h.call_framed(m,0x3ca2e0,{0x5435c0},sp);
+    h.call_framed(m,0x100b30,{0x5435c0,0x3ca4d0,0x5435b0},sp);
+    h.call_framed(m,0x3ca2e0,{0x5435e0},sp);
+    h.call_framed(m,0x100b30,{0x5435e0,0x3ca4d0,0x5435d0},sp);
+    h.call_framed(m,0x3ca2c0,{0x543600,sp+0x1c},sp);
+    h.call_framed(m,0x100b30,{0x543600,0x3ca460,0x5435f0},sp);
+    w32(m,0x543610,h.call_framed(m,0x3d8c50,{0x4bd168,0x3c8c40,1,0},sp));
+    w32(m,0x543618,r32(m,0x543610));
+}
+
+std::uint32_t script_type_name_last_character_00129c30(const LevelLoadMemory& m, std::uint32_t name,
+                                                      std::uint32_t character) {
+    const auto wanted=static_cast<std::uint8_t>(character);
+    std::uint32_t found=0;
+    for (;;) {
+        const auto byte=r8(m,name);
+        if (byte==wanted) found=name;
+        if (!byte) return found;
+        ++name;
+    }
+}
+
+std::uint32_t script_type_capacity_temporary_00290bb0(LevelLoadMemory& m, std::uint32_t self,
+                                                      std::uint32_t value) {
+    w32(m,self,value);
+    return self;
+}
+
+std::uint32_t script_type_vector_base_construct_003d8e60(LevelLoadMemory& m, std::uint32_t self) {
+    w32(m,self,0);w32(m,self+4,0);w32(m,self+8,0);
+    return self;
+}
+std::uint32_t script_type_vector_base_construct_003d8ed0(LevelLoadMemory& m, std::uint32_t self) {
+    return script_type_vector_base_construct_003d8e60(m,self);
+}
+std::uint32_t script_type_vector_base_construct_003d8f40(LevelLoadMemory& m, std::uint32_t self) {
+    return script_type_vector_base_construct_003d8e60(m,self);
+}
+
+std::uint32_t script_type_vector_construct_003d8e30(LevelLoadMemory& m, LevelLoadHost& h,
+                                                   std::uint32_t self, std::uint32_t stack) {
+    h.call_framed(m,0x3d8e60,{self},stack-0x20);
+    w8(m,self+0xc,1);
+    return self;
+}
+
+namespace {
+std::uint32_t construct_script_type_vector(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t self,
+                                           std::uint32_t capacity, std::uint32_t flag,
+                                           std::uint32_t base, std::uint32_t stack) {
+    h.call_framed(m,base,{self},stack-0x40);
+    h.call_framed(m,0x1396d0,{self,r32(m,capacity)},stack-0x40);
+    w8(m,self+0xc,flag);
+    return self;
+}
+}
+
+std::uint32_t script_type_vector_reserve_construct_003d8e80(LevelLoadMemory& m, LevelLoadHost& h,
+                                                           std::uint32_t self, std::uint32_t capacity,
+                                                           std::uint32_t flag, std::uint32_t stack) {
+    return construct_script_type_vector(m,h,self,capacity,flag,0x3d8ed0,stack);
+}
+std::uint32_t script_type_vector_reserve_construct_003d8ef0(LevelLoadMemory& m, LevelLoadHost& h,
+                                                           std::uint32_t self, std::uint32_t capacity,
+                                                           std::uint32_t flag, std::uint32_t stack) {
+    return construct_script_type_vector(m,h,self,capacity,flag,0x3d8f40,stack);
+}
+
+void script_type_append_003d8e10(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t types,
+                                std::uint32_t value, std::uint32_t stack) {
+    h.call_framed(m,0x139200,{types,r32(m,types+8)+4U*r32(m,types+4),1,value},stack);
+}
+
+void script_field_append_003d8a10(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t fields,
+                                  std::uint32_t value, std::uint32_t stack) {
+    script_type_append_003d8e10(m,h,fields,value,stack);
+}
+
+void script_field_register_003d88e0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t type,
+                                    std::uint32_t name, std::uint32_t value, std::uint32_t offset,
+                                    std::uint32_t stack) {
+    const auto sp=stack-0x70;
+    if(r8(m,name)=='m' && (r8(m,0x499c71+static_cast<std::int8_t>(r8(m,name+1)))&1U))++name;
+    const auto owner=r32(m,r32(m,r32(m,0x554f28)+8)+4U*(type-0x64U));
+    heap_enter(m,h);
+    std::uint32_t record;
+    try{record=h.call_framed(m,0x36b180,{0,12,0x4bd3b0,0x96},sp);}
+    catch(...){heap_leave(m,h);throw;}
+    heap_leave(m,h);
+    if(record){w32(m,record+4,value);w32(m,record+8,offset);w32(m,record,name);}
+    w32(m,sp+0x6c,record);
+    h.call_framed(m,0x3d8a10,{owner+4,sp+0x6c},sp);
+}
+
+void script_registry_check_init_003d7e90(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t stack) {
+    if (r8(m,0x554f10)) return;
+    const auto sp=stack-0x40;
+    const auto call=[&](std::uint32_t fn,std::initializer_list<std::uint32_t> args) {
+        return h.call_framed(m,fn,args,sp);
+    };
+    w8(m,0x554f10,1);
+    const std::array<std::array<std::uint32_t,5>,4> tables={{
+        {0x554f28,0x100,0x3d84d0,0x3d84c0,0x3c},
+        {0x554f30,0x80,0x3d84a0,0x3d8490,0x38},
+        {0x554f20,0x800,0x3d8380,0x3d8370,0x34},
+        {0x554f18,0x400,0x3d8350,0x3d8340,0x30}}};
+    for(unsigned i=0;i<tables.size();++i){
+        heap_enter(m,h);
+        std::uint32_t header;
+        try{header=call(0x36b180,{0,16,0x4bd3b0,0xde + i});}
+        catch(...){heap_leave(m,h);throw;}
+        heap_leave(m,h);
+        const auto& table=tables[i];
+        if(header){
+            w32(m,sp+table[4],table[1]);
+            call(table[2],{header});
+            const auto capacity=call(0x1361d0,{sp+table[4]});
+            call(table[3],{header,capacity});
+            w8(m,header+12,0);
+        }
+        w32(m,table[0],header);
+    }
+}
+
+std::uint32_t script_type_table_construct_003d84d0(LevelLoadMemory& m, std::uint32_t self) {
+    return object_vector_construct_001c29f0(m,self);
+}
+std::uint32_t script_function_table_construct_003d84a0(LevelLoadMemory& m, std::uint32_t self) {
+    return object_vector_construct_001c29f0(m,self);
+}
+std::uint32_t script_variable_table_construct_003d8380(LevelLoadMemory& m, std::uint32_t self) {
+    return object_vector_construct_001c29f0(m,self);
+}
+std::uint32_t script_constant_table_construct_003d8350(LevelLoadMemory& m, std::uint32_t self) {
+    return object_vector_construct_001c29f0(m,self);
+}
+void script_type_table_reserve_003d84c0(LevelLoadMemory& m, LevelLoadHost& h,
+                                      std::uint32_t self, std::uint32_t capacity, std::uint32_t stack) {
+    h.call_framed(m,0x1396d0,{self,capacity},stack);
+}
+void script_function_table_reserve_003d8490(LevelLoadMemory& m, LevelLoadHost& h,
+                                          std::uint32_t self, std::uint32_t capacity, std::uint32_t stack) {
+    h.call_framed(m,0x1396d0,{self,capacity},stack);
+}
+void script_variable_table_reserve_003d8370(LevelLoadMemory& m, LevelLoadHost& h,
+                                          std::uint32_t self, std::uint32_t capacity, std::uint32_t stack) {
+    h.call_framed(m,0x1396d0,{self,capacity},stack);
+}
+void script_constant_table_reserve_003d8340(LevelLoadMemory& m, LevelLoadHost& h,
+                                          std::uint32_t self, std::uint32_t capacity, std::uint32_t stack) {
+    h.call_framed(m,0x1396d0,{self,capacity},stack);
+}
+
+namespace {
+std::uint32_t destroy_script_table_storage(LevelLoadMemory& m, LevelLoadHost& h,
+                                          std::uint32_t self,std::uint32_t flags,std::uint32_t stack,
+                                          std::uint32_t file=0x49af00) {
+    if(!self)return self;
+    const auto sp=stack-0x50;
+    if(const auto data=r32(m,self+8)){
+        heap_enter(m,h);
+        try{h.call_framed(m,0x36b130,{0,data,file,0x64},sp);}
+        catch(...){heap_leave(m,h);throw;}
+        heap_leave(m,h);
+    }
+    if(static_cast<std::int16_t>(flags)>0)h.call_framed(m,0x100740,{self},sp);
+    return self;
+}
+}
+std::uint32_t script_type_table_destroy_003d7280(LevelLoadMemory& m, LevelLoadHost& h,
+                                              std::uint32_t self,std::uint32_t flags,std::uint32_t stack) {
+    return destroy_script_table_storage(m,h,self,flags,stack);
+}
+std::uint32_t script_variable_table_destroy_003d8160(LevelLoadMemory& m, LevelLoadHost& h,
+                                                  std::uint32_t self,std::uint32_t flags,std::uint32_t stack) {
+    return destroy_script_table_storage(m,h,self,flags,stack);
+}
+std::uint32_t script_constant_table_destroy_003d8250(LevelLoadMemory& m, LevelLoadHost& h,
+                                                  std::uint32_t self,std::uint32_t flags,std::uint32_t stack) {
+    return destroy_script_table_storage(m,h,self,flags,stack);
+}
+std::uint32_t script_function_table_destroy_003d83a0(LevelLoadMemory& m, LevelLoadHost& h,
+                                                  std::uint32_t self,std::uint32_t flags,std::uint32_t stack) {
+    return destroy_script_table_storage(m,h,self,flags,stack);
+}
+
+std::uint32_t script_field_vector_destroy_003d7190(LevelLoadMemory& m, LevelLoadHost& h,
+                                                  std::uint32_t self,std::uint32_t flags,std::uint32_t stack) {
+    return destroy_script_table_storage(m,h,self,flags,stack);
+}
+std::uint32_t script_variable_member_vector_destroy_00397f80(LevelLoadMemory& m, LevelLoadHost& h,
+                                                            std::uint32_t self,std::uint32_t flags,std::uint32_t stack) {
+    return destroy_script_table_storage(m,h,self,flags,stack);
+}
+std::uint32_t script_type_auxiliary_vector_destroy_0013a040(LevelLoadMemory& m, LevelLoadHost& h,
+                                                           std::uint32_t self,std::uint32_t flags,std::uint32_t stack) {
+    return destroy_script_table_storage(m,h,self,flags,stack);
+}
+std::uint32_t script_field_vector_slot_003d7370(const LevelLoadMemory& m,std::uint32_t self,std::uint32_t index) {
+    return r32(m,self+8)+4U*index;
+}
+std::uint32_t script_argument_vector_construct_003d6010(LevelLoadMemory& m,std::uint32_t self) {
+    return object_vector_construct_001c29f0(m,self);
+}
+std::uint32_t script_member_function_construct_003d7380(LevelLoadMemory& m,LevelLoadHost& h,
+    std::uint32_t self,std::uint32_t name,std::uint32_t function,std::uint32_t result_type,
+    std::uint32_t count,std::uint32_t arguments,std::uint32_t stack) {
+    const auto sp=stack-0x90,vector=self+8;
+    h.call_framed(m,0x3d6010,{vector},sp);
+    w8(m,vector+12,1);
+    w32(m,self,name);w32(m,self+4,function);w32(m,self+24,result_type);
+    w32(m,sp+0x8c,0);
+    h.call_framed(m,0x1bac40,{vector,count,sp+0x8c},sp);
+    for(std::uint32_t i=0;s32(i)<s32(count);++i){
+        const auto data=r32(m,self+16),value=r32(m,arguments+4U*i);
+        w32(m,data+4U*i,value);
+    }
+    return self;
+}
+void script_enum_vector_clear_003d96c0(LevelLoadMemory& m,std::uint32_t self) {
+    w32(m,self+4,0);
+}
+std::uint32_t script_enum_vector_destroy_003d95d0(LevelLoadMemory& m, LevelLoadHost& h,
+                                                 std::uint32_t self,std::uint32_t flags,std::uint32_t stack) {
+    if(self)h.call_framed(m,0x3d96c0,{self},stack-0x50);
+    return destroy_script_table_storage(m,h,self,flags,stack,0x4bd3f8);
+}
+
+namespace {
+void release_script_record_data(LevelLoadMemory& m,LevelLoadHost& h,std::uint32_t data,
+                                 std::uint32_t line,std::uint32_t sp) {
+    heap_enter(m,h);
+    try{h.call_framed(m,0x36b130,{0,data,0x4bd3b0,line},sp);}
+    catch(...){heap_leave(m,h);throw;}
+    heap_leave(m,h);
+}
+}
+
+std::uint32_t script_variable_record_destroy_003d5dd0(LevelLoadMemory& m,LevelLoadHost& h,
+                                                      std::uint32_t self,std::uint32_t flags,std::uint32_t stack) {
+    if(!self)return self;
+    const auto sp=stack-0x50;
+    release_script_record_data(m,h,r32(m,self),0x222,sp);
+    if(const auto member=self+8)h.call_framed(m,0x397f80,{member,0xffffffffU},sp);
+    if(static_cast<std::int16_t>(flags)>0)h.call_framed(m,0x100740,{self},sp);
+    return self;
+}
+
+std::uint32_t script_type_record_destroy_003d6f40(LevelLoadMemory& m,LevelLoadHost& h,
+                                                  std::uint32_t self,std::uint32_t flags,std::uint32_t stack) {
+    if(!self)return self;
+    const auto sp=stack-0x70;
+    release_script_record_data(m,h,r32(m,self),0x170,sp);
+    for(std::uint32_t i=0;s32(i)<s32(r32(m,self+8));++i){
+        const auto slot=h.call_framed(m,0x3d7370,{self+4,i},sp);
+        const auto field=r32(m,slot);
+        heap_enter(m,h);
+        try{
+            if(field)release_script_record_data(m,h,r32(m,field),0x15c,sp);
+            h.call_framed(m,0x36b130,{0,field,0x4bd3b0,0x173},sp);
+        }catch(...){heap_leave(m,h);throw;}
+        heap_leave(m,h);
+    }
+    if(const auto member=self+0x24)h.call_framed(m,0x13a040,{member,0xffffffffU},sp);
+    if(const auto member=self+0x14)h.call_framed(m,0x3d7280,{member,0xffffffffU},sp);
+    if(const auto member=self+4)h.call_framed(m,0x3d7190,{member,0xffffffffU},sp);
+    if(static_cast<std::int16_t>(flags)>0)h.call_framed(m,0x100740,{self},sp);
+    return self;
+}
+
+void script_registry_capture_game_counts_003d7e30(LevelLoadMemory& m) {
+    const auto type_count=r32(m,r32(m,0x554f28)+4);
+    const auto functions=r32(m,0x554f30),variables=r32(m,0x554f20),constants=r32(m,0x554f18);
+    w32(m,0x554f48,type_count);
+    w32(m,0x554f50,r32(m,functions+4));
+    w32(m,0x554f40,r32(m,variables+4));
+    w32(m,0x554f38,r32(m,constants+4));
+}
+
+void script_registry_clear_symbol_records_003d7960(LevelLoadMemory& m,LevelLoadHost& h,std::uint32_t stack) {
+    const auto sp=stack-0x50;
+    const auto last=[&](std::uint32_t global){
+        const auto table=r32(m,global);
+        return r32(m,r32(m,table+8)+4U*r32(m,table+4)-4U);
+    };
+    const auto more=[&](std::uint32_t global,std::uint32_t cutoff){
+        return s32(r32(m,r32(m,global)+4))>s32(r32(m,cutoff));
+    };
+    const auto pop=[&](std::uint32_t global){
+        const auto table=r32(m,global);
+        w32(m,table+4,r32(m,table+4)-1U);
+    };
+    while(more(0x554f30,0x554f50)){
+        const auto record=last(0x554f30);
+        heap_enter(m,h);
+        try{
+            if(record){
+                release_script_record_data(m,h,r32(m,record),0x1d8,sp);
+                if(const auto member=record+4)h.call_framed(m,0x3d95d0,{member,0},sp);
+            }
+            h.call_framed(m,0x36b130,{0,record,0x4bd3b0,0xf2},sp);
+        }catch(...){heap_leave(m,h);throw;}
+        heap_leave(m,h);
+        pop(0x554f30);
+    }
+    while(more(0x554f20,0x554f40)){
+        const auto record=last(0x554f20);
+        h.call_framed(m,0x136da0,{sp+0x38},sp);
+        try{
+            h.call_framed(m,0x3d5dd0,{record,0xffffffffU},sp);
+            h.call_framed(m,0x36b130,{0,record,0x4bd3b0,0xf8},sp);
+        }catch(...){h.call_framed(m,0x12f530,{sp+0x38,0xffffffffU},sp);throw;}
+        h.call_framed(m,0x12f530,{sp+0x38,0xffffffffU},sp);
+        pop(0x554f20);
+    }
+    while(more(0x554f18,0x554f38)){
+        const auto record=last(0x554f18);
+        heap_enter(m,h);
+        try{
+            if(record){
+                release_script_record_data(m,h,r32(m,record),0x1f9,sp);
+                if(const auto data=r32(m,record+0x14))release_script_record_data(m,h,data,0x1fc,sp);
+            }
+            h.call_framed(m,0x36b130,{0,record,0x4bd3b0,0xfe},sp);
+        }catch(...){heap_leave(m,h);throw;}
+        heap_leave(m,h);
+        pop(0x554f18);
+    }
+    while(more(0x554f28,0x554f48)){
+        const auto record=last(0x554f28);
+        h.call_framed(m,0x136da0,{sp+0x34},sp);
+        try{
+            h.call_framed(m,0x3d6f40,{record,0xffffffffU},sp);
+            h.call_framed(m,0x36b130,{0,record,0x4bd3b0,0x104},sp);
+        }catch(...){h.call_framed(m,0x12f530,{sp+0x34,0xffffffffU},sp);throw;}
+        h.call_framed(m,0x12f530,{sp+0x34,0xffffffffU},sp);
+        pop(0x554f28);
+    }
+}
+
+
+std::uint32_t script_function_construct_003d6030(LevelLoadMemory& m,LevelLoadHost& h,
+    std::uint32_t self,std::uint32_t name,std::uint32_t function,std::uint32_t flag,std::uint32_t stack) {
+    const auto sp=stack-0x80;
+    object_vector_construct_001c29f0(m,self+8); // same three stores as 003d6010
+    w8(m,self+0x14,1);
+    std::uint32_t owned_name=0;
+    if(name){
+        const auto length=h.call_framed(m,0x1294f8,{name},sp);
+        // ADDIU wraps before the signed division rounded toward zero (003d6088..609c).
+        const auto count=static_cast<std::uint32_t>((static_cast<std::int64_t>(s32(length+32U))/32)*32);
+        heap_enter(m,h);
+        try{owned_name=h.call_framed(m,0x36b180,{0,count,0x4bd3b0,0x130},sp);}
+        catch(...){heap_leave(m,h);throw;}
+        heap_leave(m,h);
+        // Retail memcpy copies the complete padded allocation, including bytes beyond NUL.
+        // Valid allocator results are disjoint from the source; no invented zero-fill.
+        for(std::uint32_t k=0;k<count;++k)w8(m,owned_name+k,r8(m,name+k));
+    }
+    w32(m,self,owned_name);w32(m,self+0x18,0);w32(m,self+0x1c,function);
+    w32(m,self+0x20,0);w8(m,self+0x34,1);w32(m,self+0x28,0xffffffffU);
+    w32(m,self+0x2c,0);w32(m,self+0x24,0);w32(m,self+0x30,0);
+    w8(m,self+0x35,flag);w32(m,self+0x38,0);w8(m,self+0x40,0);w8(m,self+0x41,0);
+    return self;
+}
+
+void script_game_function_register_003d76d0(LevelLoadMemory& m,LevelLoadHost& h,
+    std::uint32_t name,std::uint32_t function,std::uint32_t result_type,std::uint32_t count,
+    std::uint32_t arguments,std::uint32_t flag,std::uint32_t stack) {
+    const auto sp=stack-0x90;
+    const auto call=[&](std::uint32_t fn,std::initializer_list<std::uint32_t> args){return h.call_framed(m,fn,args,sp);};
+    heap_enter(m,h);std::uint32_t record;
+    try{record=call(0x36b180,{0,0x44,0x4bd3b0,0x119});}
+    catch(...){heap_leave(m,h);throw;}
+    heap_leave(m,h);
+    if(record)record=call(0x3d6030,{record,name,function,flag});
+    w32(m,sp+0x8c,record);w32(m,record+4,result_type);
+    w32(m,r32(m,sp+0x8c)+0x38,1);w32(m,sp+0x88,0);
+    call(0x1bac40,{r32(m,sp+0x8c)+8,count,sp+0x88});
+    for(std::uint32_t i=0;s32(i)<s32(count);++i){
+        const auto current=r32(m,sp+0x8c),value=r32(m,arguments+4U*i);
+        w32(m,r32(m,current+0x10)+4U*i,value);
+    }
+    call(0x3d7910,{r32(m,0x554f20),sp+0x8c});
+}
+
+std::uint32_t script_member_function_register_003d84f0(LevelLoadMemory& m,LevelLoadHost& h,
+    std::initializer_list<std::uint32_t> registers,std::uint32_t stack) {
+    const auto arg=[&](unsigned i){return i<registers.size()?registers.begin()[i]:0U;};
+    const auto sp=stack-0x130;
+    w32(m,sp+0x108,arg(4));
+    for(unsigned i=0;i<3;++i)w32(m,sp+0x118+8*i,arg(5+i));
+    const auto owner=r32(m,r32(m,r32(m,0x554f28)+8)+4U*(arg(0)-100U));
+    // EE varargs occupy eight-byte slots: three saved registers, then caller stack.
+    const auto count=r32(m,sp+0x108);
+    for(std::uint32_t i=0;s32(i)<s32(count);++i)
+        w32(m,sp+0x60+4*i,r32(m,sp+0x118+8*i));
+    const auto call=[&](std::uint32_t fn,std::initializer_list<std::uint32_t> args){return h.call_framed(m,fn,args,sp);};
+    heap_enter(m,h);std::uint32_t record;
+    try{record=call(0x36b180,{0,0x1c,0x4bd3b0,0xca});}
+    catch(...){heap_leave(m,h);throw;}
+    heap_leave(m,h);
+    if(record)record=call(0x3d7380,{record,arg(3),arg(1),arg(2),r32(m,sp+0x108),sp+0x60});
+    w32(m,sp+0xbc,record);
+    call(0x3d8720,{owner+0x14,sp+0xbc});
+    call(0x3d76d0,{arg(3),arg(1),arg(2),r32(m,sp+0x108),sp+0x60,1});
+    return 0;
+}
+
+std::uint32_t script_name_with_prefix_003d9280(LevelLoadMemory& m,LevelLoadHost& h,
+    std::uint32_t path,std::uint32_t stack) {
+    const auto sp=stack-0x40;
+    const auto call=[&](std::uint32_t fn,std::initializer_list<std::uint32_t> args){return h.call_framed(m,fn,args,sp);};
+    auto name=path;
+    if(const auto colon=call(0x129c30,{path,':'})){
+        name=colon+1;auto cursor=colon-2;
+        while(cursor>path&&r8(m,cursor)!=':')--cursor;
+        auto source=cursor>path?cursor+1:path;
+        if((r8(m,source)=='c'||r8(m,source)=='n')&&
+            (r8(m,0x499c71+static_cast<std::int8_t>(r8(m,source+1)))&1U))++source;
+        const auto length=name-source-2;
+        call(0x129a70,{0x554f60,source,length});w8(m,0x554f60+length,0);
+        call(0x128f58,{0x554f60,0x4bd3d8});
+    }else w8(m,0x554f60,0);
+    if(r8(m,name)=='e'&&(r8(m,0x499c71+static_cast<std::int8_t>(r8(m,name+1)))&1U))++name;
+    call(0x128f58,{0x554f60,name});
+    return 0x554f60;
+}
+
+std::uint32_t script_global_function_register_003d8740(LevelLoadMemory& m,LevelLoadHost& h,
+    std::initializer_list<std::uint32_t> registers,std::uint32_t stack) {
+    const auto arg=[&](unsigned i){return i<registers.size()?registers.begin()[i]:0U;};
+    const auto sp=stack-0x200;
+    w32(m,sp+0x1d0,arg(3));
+    for(unsigned i=0;i<4;++i)w32(m,sp+0x1e0+8*i,arg(4+i));
+    const auto call=[&](std::uint32_t fn,std::initializer_list<std::uint32_t> args){return h.call_framed(m,fn,args,sp);};
+    call(0x3d7e90,{});
+    auto name=arg(2);if(const auto colon=call(0x129c30,{name,':'}))name=colon+1;
+    const auto normalized=call(0x3d9280,{name});
+    call(0x128bd0,{sp+0x50,0x4bd3c8,normalized});
+    const auto count=r32(m,sp+0x1d0);
+    for(std::uint32_t i=0;s32(i)<s32(count);++i)w32(m,sp+0x150+4*i,r32(m,sp+0x1e0+8*i));
+    call(0x3d76d0,{sp+0x50,arg(0),arg(1),r32(m,sp+0x1d0),sp+0x150,0});
+    return 0;
+}
+
+std::uint32_t script_type_register_003d8c50(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t name,
+                                           std::uint32_t construct, std::uint32_t clone, std::uint32_t id,
+                                           std::uint32_t stack) {
+    const auto sp=stack-0x70;
+    const auto call=[&](std::uint32_t fn,std::initializer_list<std::uint32_t> args) {
+        return h.call_framed(m,fn,args,sp);
+    };
+    call(0x3d7e90,{});
+    if (const auto colon=call(0x129c30,{name,0x3a})) name=colon+1;
+    if (r8(m,name)==0x63 &&
+        (r8(m,0x499c71+static_cast<std::int8_t>(r8(m,name+1)))&1U)) ++name;
+    heap_enter(m,h);
+    std::uint32_t record;
+    try {record=call(0x36b180,{0,0x50,0x4bd3b0,0x79});}
+    catch (...) {heap_leave(m,h);throw;}
+    heap_leave(m,h);
+    if (record) {
+        const auto first=call(0x290bb0,{sp+0x64,5});
+        call(0x3d8ef0,{record+4,first,1});
+        const auto second=call(0x290bb0,{sp+0x60,5});
+        call(0x3d8e80,{record+0x14,second,1});
+        call(0x3d8e30,{record+0x24});
+        w32(m,record,name);w32(m,record+0x34,construct);
+        w8(m,record+0x3c,0);w32(m,record+0x40,0xffffffffU);
+        w8(m,record+0x44,0);w8(m,record+0x45,clone);
+        w32(m,record+0x48,0);w8(m,record+0x4c,id);
+    }
+    w32(m,sp+0x6c,record);
+    w32(m,record+0x38,r32(m,r32(m,0x554f28)+4)+0x64);
+    w8(m,r32(m,sp+0x6c)+0x44,1);
+    call(0x3d8e10,{r32(m,0x554f28),sp+0x6c});
+    return r32(m,r32(m,sp+0x6c)+0x38);
+}
+
+std::uint32_t queued_message_iterator_value_003c92d0(const LevelLoadMemory& m, std::uint32_t iterator) {
+    return r32(m, iterator) + 8U;
+}
+
+void queued_message_iterator_advance_003c92e0(LevelLoadMemory& m, std::uint32_t iterator,
+                                             std::uint32_t distance) {
+    auto count = s32(distance);
+    while (count > 0) {
+        w32(m, iterator, r32(m, r32(m, iterator) + 4));
+        --count;
+    }
+    while (count < 0) {
+        w32(m, iterator, r32(m, r32(m, iterator)));
+        ++count;
+    }
+}
+
+void queued_message_list_begin_003c9340(LevelLoadMemory& m, std::uint32_t out, std::uint32_t list) {
+    w32(m, out, r32(m, list + 8));
+}
+
+void queued_message_list_erase_003c9ea0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t out,
+                                       std::uint32_t list, std::uint32_t first, std::uint32_t last) {
+    erase_pointer_list_nodes(m, h, out, list, first, last, 0x4bd198);
+}
+
+void queued_message_list_erase_one_003c9fe0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t out,
+                                           std::uint32_t list, std::uint32_t position) {
+    const auto node = r32(m, position);
+    w32(m, position, r32(m, node + 4));
+    w32(m, r32(m, node) + 4, r32(m, node + 4));
+    w32(m, r32(m, node + 4), r32(m, node));
+    if (node) {
+        heap_enter(m, h);
+        try {
+            h.call(m, 0x36b130, {0, node, 0x4bd198, 0x64});
+        } catch (...) {
+            heap_leave(m, h);
+            throw;
+        }
+        heap_leave(m, h);
+    }
+    w32(m, list, r32(m, list) - 1U);
+    w32(m, out, r32(m, position));
+}
+
+std::uint32_t queued_message_list_insert_003ca0e0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t out,
+                                                  std::uint32_t list, std::uint32_t position,
+                                                  std::uint32_t value, std::uint32_t stack) {
+    const auto sp = stack - 0x90;
+    w8(m, sp + 0x8c, 0);
+    heap_enter(m, h);
+    std::uint32_t allocation;
+    try {
+        allocation = h.call_framed(m, 0x36b180, {0, 20, 0x4bd188, 0x5c}, sp);
+    } catch (...) {
+        heap_leave(m, h);
+        throw;
+    }
+    heap_leave(m, h);
+    w32(m, sp + 0x78, list + 4);
+    w32(m, sp + 0x7c, allocation);
+    const auto destination = r32(m, sp + 0x7c) + 8U;
+    if (destination) {
+        for (std::uint32_t k = 0; k < 3; ++k) w32(m, destination + 4 * k, r32(m, value + 4 * k));
+    }
+    const auto node = r32(m, sp + 0x7c);
+    w32(m, sp + 0x7c, 0);
+    const auto at = r32(m, position);
+    w32(m, r32(m, at) + 4, node);
+    w32(m, node, r32(m, at));
+    w32(m, at, node);
+    w32(m, node + 4, at);
+    w32(m, list, r32(m, list) + 1U);
+    w32(m, out, node);
+    if (r32(m, sp + 0x7c)) {
+        h.call_framed(m, 0x3ca2b0, {sp + 0x78}, sp);
+        if (const auto owned = r32(m, sp + 0x7c)) {
+            heap_enter(m, h);
+            try {
+                h.call_framed(m, 0x36b130, {0, owned, 0x4bd198, 0x64}, sp);
+            } catch (...) {
+                heap_leave(m, h);
+                throw;
+            }
+            heap_leave(m, h);
+        }
+    }
+    return 0;
+}
+
+std::uint32_t queued_message_list_temporary_node_003ca2b0(std::uint32_t self) {
+    return pointer_list_temporary_node_00139060(self);
+}
+
+std::uint32_t queued_message_list_construct_003ca2e0(LevelLoadMemory& m, std::uint32_t list) {
+    return pointer_list_construct_00139070(m, list);
+}
+
+void queued_message_list_end_003ca3e0(LevelLoadMemory& m, std::uint32_t out, std::uint32_t list) {
+    w32(m, out, list + 4);
+}
+
+std::uint32_t queued_message_list_destroy_003ca300(LevelLoadMemory& m, LevelLoadHost& h,
+                                                  std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
+    return destroy_pointer_list_wrapper(m, h, self, flags, stack, 0x3ca3f0);
+}
+
+std::uint32_t queued_message_list_impl_destroy_003ca360(LevelLoadMemory& m, LevelLoadHost& h,
+                                                       std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
+    if (self) {
+        const auto sp = stack - 0x40;
+        h.call_framed(m, 0x3c9340, {sp + 0x38, self}, sp);
+        h.call_framed(m, 0x3ca3e0, {sp + 0x34, self}, sp);
+        h.call_framed(m, 0x3c9ea0, {sp + 0x3c, self, sp + 0x38, sp + 0x34}, sp);
+        if (static_cast<std::int16_t>(flags) > 0) h.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+
+std::uint32_t queued_message_list_base_destroy_003ca3f0(LevelLoadMemory& m, LevelLoadHost& h,
+                                                       std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
+    return destroy_pointer_list_nodes(m, h, self, flags, stack, 0x3c9ea0);
+}
+
+std::uint32_t queued_message_list_wrapper_destroy_003ca4d0(LevelLoadMemory& m, LevelLoadHost& h,
+                                                          std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
+    return destroy_pointer_list_wrapper(m, h, self, flags, stack, 0x3ca360);
+}
+
+std::uint32_t queued_message_tree_construct_003ca2c0(LevelLoadMemory& m, std::uint32_t self,
+                                                    std::uint32_t compare) {
+    w32(m, self, 0);
+    w32(m, self + 4, 0);
+    w8(m, self + 8, r8(m, compare));
+    w32(m, self + 0xc, self + 4);
+    return self;
+}
+
+std::uint32_t queued_message_tree_destroy_003ca460(LevelLoadMemory& m, LevelLoadHost& h,
+                                                   std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
+    if (self) {
+        const auto sp = stack - 0x30;
+        if (const auto node = r32(m, self + 4)) h.call_framed(m, 0x3ca530, {self, node}, sp);
+        if (static_cast<std::int16_t>(flags) > 0) h.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+
+void queued_message_tree_destroy_subtree_003ca530(LevelLoadMemory& m, LevelLoadHost& h,
+                                                  std::uint32_t map, std::uint32_t node, std::uint32_t stack) {
+    const auto call = [&](std::uint32_t fn, std::initializer_list<std::uint32_t> args) {
+        return h.call_framed(m, fn, args, stack - 0x60);
+    };
+    const auto destroy_grandchild = [&](std::uint32_t grandchild) {
+        if (const auto left = r32(m, grandchild)) call(0x3ca530, {map, left});
+        if (const auto right = r32(m, grandchild + 4)) call(0x3ca530, {map, right});
+        const auto values = call(0x3caa40, {map});
+        call(0x3caa10, {values, grandchild + 0xc});
+        const auto nodes = call(0x3caa00, {map});
+        call(0x3ca9a0, {nodes, grandchild, 1});
+    };
+    const auto destroy_child = [&](std::uint32_t child) {
+        call(0x3caa40, {map});
+        call(0x3ca940, {child + 0xc, 0xffffffffU});
+        call(0x3caa00, {map});
+        call(0x3ca860, {child, 0, 0, 0x4bd178, 0x64});
+    };
+    destroy_two_level_tree_children(m, node, destroy_grandchild, destroy_child);
+    if (node + 0xc && node + 0x10) call(0x3ca3f0, {node + 0x10, 0});
+    if (node) {
+        heap_enter(m, h);
+        try {
+            call(0x36b130, {0, node, 0x4bd178, 0x64});
+        } catch (...) {
+            heap_leave(m, h);
+            throw;
+        }
+        heap_leave(m, h);
+    }
+}
+
+void queued_message_tree_guarded_delete_003ca860(LevelLoadMemory& m, LevelLoadHost& h,
+                                                std::uint32_t node, std::uint32_t pool, std::uint32_t destroy,
+                                                std::uint32_t file, std::uint32_t line, std::uint32_t stack) {
+    heap_enter(m, h);
+    try {
+        if (destroy && node) h.call_framed(m, 0x3ca940, {node + 0xc, 0xffffffffU}, stack - 0x70);
+        h.call_framed(m, 0x36b130, {pool, node, file, line}, stack - 0x70);
+    } catch (...) {
+        heap_leave(m, h);
+        throw;
+    }
+    heap_leave(m, h);
+}
+
+std::uint32_t queued_message_pair_destroy_003ca940(LevelLoadMemory& m, LevelLoadHost& h,
+                                                   std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
+    if (self) {
+        const auto sp = stack - 0x30;
+        if (self + 4) h.call_framed(m, 0x3ca300, {self + 4, 0}, sp);
+        if (static_cast<std::int16_t>(flags) > 0) h.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+
+void queued_message_tree_deallocate_node_003ca9a0(LevelLoadMemory& m, LevelLoadHost& h,
+                                                 std::uint32_t, std::uint32_t node, std::uint32_t,
+                                                 std::uint32_t stack) {
+    if (!node) return;
+    const auto sp = stack - 0x30, guard = sp + 0x2c;
+    h.call_framed(m, 0x136da0, {guard}, sp);
+    try {
+        h.call_framed(m, 0x36b130, {0, node, 0x4bd178, 0x64}, sp);
+    } catch (...) {
+        h.call_framed(m, 0x12f530, {guard, 0xffffffffU}, sp);
+        throw;
+    }
+    h.call_framed(m, 0x12f530, {guard, 0xffffffffU}, sp);
+}
+
+std::uint32_t queued_message_tree_node_allocator_003caa00(std::uint32_t self) {
+    return object_registry_node_allocator_0040d2b0(self);
+}
+
+void queued_message_tree_destroy_pair_003caa10(LevelLoadMemory& m, LevelLoadHost& h,
+                                              std::uint32_t, std::uint32_t pair, std::uint32_t stack) {
+    if (pair) h.call_framed(m, 0x3ca4d0, {pair + 4, 0xffffffffU}, stack - 0x10);
+}
+
+std::uint32_t queued_message_tree_value_allocator_003caa40(std::uint32_t self) {
+    return object_registry_value_allocator_0040d2d0(self);
+}
+
+void queued_message_release(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t message, std::uint32_t line) {
+    w32(m, message + 8, 0);
+    heap_enter(m, host);
+    try {
+        host.call(m, r32(m, r32(m, message) + 8), {message, 0xffffffffU});
+        host.call(m, 0x36b130, {0, message, 0x4bd118, line});
+    } catch (...) {
+        heap_leave(m, host);
+        throw;
+    }
+    heap_leave(m, host);
+}
+
+namespace {
+std::uint32_t queued_message_node(const LevelLoadMemory& m, std::uint32_t list, std::uint32_t index) {
+    auto node = r32(m, list + 8);
+    for (std::uint32_t i = 0; i < index; ++i) node = r32(m, node + 4);
+    return node;
+}
+void queued_message_erase_all(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t list,
+                              std::uint32_t out, std::uint32_t first, std::uint32_t last) {
+    w32(m, last, list + 4);
+    w32(m, first, r32(m, list + 8));
+    host.call(m, 0x3c9ea0, {out, list, first, last});
+}
+}
+
+void message_clear_003c8c70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack) {
+    const auto sp = stack - 0x50;
+    const auto count = s32(r32(m, 0x5435c0));
+    for (std::int32_t i = 0; i < count; ++i)
+        queued_message_release(m, host, r32(m, queued_message_node(m, 0x5435c0, i) + 0xc), 0x1c2);
+    queued_message_erase_all(m, host, 0x5435c0, sp + 0x48, sp + 0x44, sp + 0x40);
+}
+
+std::uint32_t message_pump_003c8de0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack) {
+    const auto sp = stack - 0xd0;
+    const auto pending = s32(r32(m, 0x5435c0));
+    for (std::int32_t i = 0; i < pending; ++i) {
+        const auto message = r32(m, queued_message_node(m, 0x5435c0, i) + 0xc);
+        const auto target = r32(m, queued_message_node(m, 0x5435c0, i) + 0x10);
+        const auto clone = host.call(m, r32(m, r32(m, message) + 0xc), {message});
+        w32(m, sp + 0x90, r32(m, queued_message_node(m, 0x5435c0, i) + 8));
+        w32(m, sp + 0x94, clone);
+        w32(m, sp + 0x98, target);
+        w32(m, sp + 0xc0, 0x5435e4);
+        host.call(m, 0x3ca0e0, {sp + 0xc4, 0x5435e0, sp + 0xc0, sp + 0x90});
+        queued_message_release(m, host, message, 0x183);
+    }
+    queued_message_erase_all(m, host, 0x5435c0, sp + 0xbc, sp + 0xb8, sp + 0xb4);
+    const auto active = s32(r32(m, 0x5435e0));
+    for (std::int32_t i = 0; i < active; ++i) {
+        const auto node = queued_message_node(m, 0x5435e0, i);
+        const auto target = r32(m, node + 0x10);
+        const auto message = r32(m, node + 0xc);
+        bool deliver = false;
+        if (r8(m, kNetworkGame)) {
+            if (r32(m, message + 8) == 0xbebaafdeU && target && r32(m, target + 4) == 0xbebaafdeU)
+                deliver = !r8(m, kHostRole) || !host.call(m, r32(m, r32(m, target) + 0x38), {target, message});
+        } else if (r32(m, target + 4) == 0xbebaafdeU) {
+            deliver = !host.call(m, r32(m, r32(m, target) + 0x38), {target, message});
+        }
+        if (deliver) host.call(m, r32(m, r32(m, target) + 0xc), {target, message});
+        queued_message_release(m, host, message, 0x1ae);
+    }
+    queued_message_erase_all(m, host, 0x5435e0, sp + 0xb0, sp + 0xac, sp + 0xa8);
+    return 1;
+}
+
+std::uint32_t object_message_filter_003cc850(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t object, std::uint32_t message) {
+    return host.call(m, 0x3e1aa0, {0x555070, object, message});
+}
+
+std::uint32_t script_message_filter_003e1aa0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t manager,
+                                            std::uint32_t object, std::uint32_t message, std::uint32_t stack) {
+    if (!r8(m, 0x4938d0)) return 0;
+    const auto scratch = stack - 0x90 + 0x50;
+    const auto first = host.call(m, r32(m, r32(m, object) + 0x14), {object});
+    const auto result = host.call(m, 0x3e0510, {manager, first, message, scratch, 2, 0}) & 0xffU;
+    const auto second = host.call(m, r32(m, r32(m, object) + 0x14), {object});
+    return host.call(m, 0x3e0510, {manager, second, message, scratch, 2, 1}) ? 1U : result;
+}
+
+std::uint32_t human_script_projection_0015c060(const LevelLoadMemory& m, std::uint32_t human) {
+    const auto controller = r32(m, human + 0x58);
+    return controller ? controller : human;
+}
 
 std::uint32_t message_construct_003c9e30(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t type) {
     w32(m, msg, kMessageBase);
@@ -3678,15 +5902,21 @@ std::uint32_t generator_message_serialise(LevelLoadMemory& m, LevelLoadHost& hos
     return 0xc;
 }
 std::uint32_t generator_message_receive(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf, std::uint32_t slot) {
-    busy_enter(m);
+    NetReceiveGuard guard(m);
     if (r8(m, kInLevel)) {
         if (const auto entry = host.call(m, 0x3fbb10, {r32(m, buf + 4)})) {
             const auto object = r32(m, entry);
             host.call(m, r32(m, r32(m, object) + slot), {object, r32(m, buf + 8)});
         }
     }
-    w8(m, kBusy, 0);
     return 0xc;
+}
+std::uint32_t human_toggle_player(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t client) {
+    if (s32(client) >= 0 && host_or_solo(m))
+        for (std::uint32_t i = 0; i < 4; ++i)
+            if (const auto player = host.call(m, 0x3fb8d0, {i}))
+                if (host.call(m, 0x3fb340, {r32(m, player + 0xc)}) == client) return player;
+    return 0;
 }
 }  // namespace
 
@@ -3718,12 +5948,143 @@ std::uint32_t disable_message_receive_003ff5d0(LevelLoadMemory& m, LevelLoadHost
 std::uint32_t enable_message_receive_003ff8b0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf) {
     return generator_message_receive(m, host, buf, 0x28);
 }
+void human_net_enable_001b3a60(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t object, std::uint32_t client) {
+    const auto player = human_toggle_player(m, host, client);
+    const auto human = r32(m, r32(m, object + 0x58) + 0x30);
+    host.call(m, r32(m, r32(m, human) + 0x64), {human, 0xffffffffU});
+    if (player && host_or_solo(m)) host.call(m, 0x157800, {r32(m, object + 0x58), player});
+}
+void human_net_disable_001b3960(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t object, std::uint32_t client) {
+    if (s32(client) < 0) host.call(m, r32(m, r32(m, object) + 0x60), {object, 1});
+    else if (const auto player = human_toggle_player(m, host, client))
+        if (host_or_solo(m)) host.call(m, 0x1573d0, {r32(m, object + 0x58), player});
+}
+std::uint32_t activate_message_receive_00428ef0(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t buf, std::uint32_t stack) {
+    NetReceiveGuard guard(m);
+    if (r8(m, kInLevel)) {
+        const auto entry = host.call(m, 0x3fbb10, {r32(m, buf + 4)});
+        std::uint32_t object;
+        if (entry) object = r32(m, entry);
+        else {
+            const auto key = stack - 8;
+            w32(m, key, r32(m, buf + 4));
+            object = host.call(m, 0x40c540, {key});
+        }
+        if (object) {
+            const bool transfer = std::bit_cast<std::int32_t>(r32(m, buf + 8)) >= 0;
+            host.call(m, r32(m, r32(m, object) + 0x20), {object});
+            if (transfer) {
+                host.call(m, 0x3fb4b0, {r32(m, object + 0x10), r32(m, buf + 8)});
+                w8(m, object + 0x14, 0);
+            }
+        }
+    }
+    return 0x10;
+}
+
+std::uint32_t deactivate_message_receive_00429190(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf) {
+    NetReceiveGuard guard(m);
+    if (r8(m, kInLevel)) {
+        if (const auto entry = host.call(m, 0x3fbb10, {r32(m, buf + 4)})) {
+            const auto object = r32(m, entry);
+            host.call(m, r32(m, r32(m, object) + 0x24), {object});
+        }
+    }
+    return 8;
+}
+
 void disable_message_send_003ff650(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t key,
                                    std::uint32_t a2) {
     if (r8(m, kNetworkGame)) host.call(m, 0x3fb020, {key, msg, 0xffffffffU, a2});
 }
 void enable_message_send_003ff930(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t key) {
     if (r8(m, kNetworkGame)) host.call(m, 0x3fb020, {key, msg, 0xffffffffU, 0xffffffffU});
+}
+
+// ---- cNetPathMsg (004de510) ----
+namespace {
+constexpr std::uint32_t kNetPathMessage=0x4de510, kNetPathType=0x51f0c0, kNetPathSerialType=0x51f0c8;
+}
+
+std::uint32_t net_path_message_destroy_001606c0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                std::uint32_t flag) {
+    return generator_message_destroy(m,host,msg,flag,kNetPathMessage);
+}
+
+std::uint32_t net_path_message_clone_002d7780(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg) {
+    heap_enter(m,host);
+    const auto copy=host.call(m,0x36b180,{0,0x44,0x4ad740,0x28});
+    heap_leave(m,host);
+    if(copy){
+        w32(m,copy,kMessageBase);
+        for(std::uint32_t off=4;off<0x20;off+=4)w32(m,copy+off,r32(m,msg+off));
+        w8(m,copy+0x20,r8(m,msg+0x20));
+        w32(m,copy,kNetPathMessage);
+        for(std::uint32_t off=0x24;off<=0x30;off+=4)w32(m,copy+off,r32(m,msg+off));
+        w8(m,copy+0x34,r8(m,msg+0x34));
+        for(std::uint32_t off=0x38;off<=0x40;off+=4)w32(m,copy+off,r32(m,msg+off));
+    }
+    return copy;
+}
+
+void net_path_message_destination_002d79a0(LevelLoadMemory& m, std::uint32_t msg, std::uint32_t out) {
+    for(std::uint32_t off=0;off<12;off+=4)w32(m,out+off,r32(m,msg+0x38+off));
+    w32(m,out+12,0x3f800000);
+}
+
+std::uint32_t net_path_message_serialise_002d79d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                  std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap,
+                                                  std::uint32_t buf) {
+    if(cap<0x20||!buf)return 0xffffffffU;
+    message_header_003c9ca0(m,host,msg,key,cap,buf);
+    w32(m,buf+8,r32(m,msg+0x2c));
+    w32(m,buf+0xc,r32(m,msg+0x30));
+    w8(m,buf+0x10,r8(m,msg+0x34));
+    for(std::uint32_t off=0;off<12;off+=4)w32(m,buf+0x14+off,r32(m,msg+0x38+off));
+    w32(m,msg+0x1c,0x40);
+    if(!typeptr)return 0xffffffffU;
+    w32(m,typeptr,r32(m,kNetPathSerialType));
+    return 0x20;
+}
+
+std::uint32_t net_path_message_receive_002d7a80(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf,
+                                                std::uint32_t stack) {
+    const auto sp=stack-0xa0, msg=sp+0x40;
+    NetReceiveGuard guard(m);
+    if(r8(m,kInLevel)){
+        message_construct_received_003c9db0(m,host,msg,kNetPathType,buf);
+        w32(m,msg,kNetPathMessage);
+        for(std::uint32_t off=0x38;off<=0x40;off+=4)w32(m,msg+off,0xbf800000);
+        w32(m,msg+0x2c,0xffffffffU);w32(m,msg+0x30,0xffffffffU);
+        for(std::uint32_t off=0;off<12;off+=4)w32(m,msg+0x38+off,r32(m,buf+0x14+off));
+        w8(m,msg+0x34,r8(m,buf+0x10));
+        w32(m,msg+0x2c,r32(m,buf+8));w32(m,msg+0x30,r32(m,buf+0xc));
+        w32(m,sp+0x98,r32(m,buf+4));
+        const auto node=rb_map_find(m,kNetMap,r32(m,sp+0x98));
+        w32(m,sp+0x90,node);w32(m,sp+0x8c,kNetMap+4);w32(m,sp+0x94,kNetMap+4);
+        try {
+            if(node!=kNetMap+4)host.call(m,0x3c9350,{msg,r32(m,node+0x10),0,0});
+        }catch(...){
+            w32(m,msg,kNetPathMessage);
+            host.call(m,0x3c9d60,{msg,0});
+            throw;
+        }
+        w32(m,msg,kNetPathMessage);
+        host.call(m,0x3c9d60,{msg,0});
+    }
+    return 0x20;
+}
+
+void net_path_message_send_002d7be0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                    std::uint32_t key, std::uint32_t route) {
+    const auto count=r32(m,route+0x28);
+    const auto nodes=r32(m,route+0x20);
+    w32(m,msg+0x2c,count?r32(m,nodes+4*(count-1)):0xffffffffU);
+    w32(m,msg+0x30,count?r32(m,nodes):0xffffffffU);
+    for(std::uint32_t off=0;off<12;off+=4)w32(m,msg+0x38+off,r32(m,route+off));
+    w8(m,msg+0x34,s32(r32(m,route+0x10))<0?1:0);
+    host.call(m,0x3fb020,{key,msg,0xffffffffU,0xffffffffU});
 }
 
 // ---- cNetNPCMsgs (134lt6): the NPC command channel 002d7290 (key 0x0051f0a8, vtable 0x004de4d0, type *0x0051f0a0) ----
@@ -3923,21 +6284,166 @@ std::uint32_t despawn_message_receive_002d1810(LevelLoadMemory& m, LevelLoadHost
 // ---- the NPC copy message cNetCopyMsg (vtable 0x004de110; 134lt11; NET_INLEVEL.md "The NPC ownership transfer") --
 namespace {
 constexpr std::uint32_t kCopyMessage = 0x4de110, kCopyType = 0x51ee58, kCopySerialType = 0x51ee50;
-// cNetCopyMsg_Pack's members after the header: {message offset, wire offset, bytes}. The member-wise copies
-// (cNpcTransfer, cAiTargetTransfer, cPathNavigatorTransfer, cPathTransfer, cTargetAwareness opAssign) are taken
-// whole here (PORT-ONLY: their padding bytes travel too; no receiver reads them).
-constexpr std::array<std::array<std::uint32_t, 3>, 11> kCopyFields{{{0x30, 0x10, 0xf0},
-                                                                     {0x120, 0x100, 0x10},
-                                                                     {0x130, 0x110, 4},
-                                                                     {0x140, 0x120, 0x30},
-                                                                     {0x170, 0x150, 0x70},
-                                                                     {0x1e0, 0x1c0, 0x20},
-                                                                     {0x200, 0x1e0, 4},
-                                                                     {0x210, 0x1f0, 0x40},
-                                                                     {0x250, 0x230, 0x40},
-                                                                     {0x290, 0x270, 0x40},
-                                                                     {0x2d0, 0x2b0, 0x40}}};
+void transfer_words(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from,
+                    std::uint32_t begin, std::uint32_t end) {
+    for (auto o = begin; o < end; o += 4) w32(m, to + o, r32(m, from + o));
+}
+
+void transfer_bytes(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from,
+                    std::uint32_t begin, std::uint32_t end) {
+    for (auto o = begin; o < end; ++o) w8(m, to + o, r8(m, from + o));
+}
+
+void transfer_quad(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from) {
+    const std::array<std::uint32_t, 4> q{r32(m, from), r32(m, from + 4), r32(m, from + 8), r32(m, from + 12)};
+    for (std::uint32_t i = 0; i < q.size(); ++i) w32(m, to + 4 * i, q[i]);
+}
+
+void transfer_awareness_tail(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from) {
+    transfer_quad(m, to + 0x10, from + 0x10);
+    w8(m, to + 0x20, r8(m, from + 0x20));
+    transfer_words(m, to, from, 0x24, 0x38);
+    transfer_bytes(m, to, from, 0x38, 0x3d);
+}
+
+void transfer_wire_members(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t to, std::uint32_t from) {
+    host.call(m, 0x2c5f20, {to, from});
+    // Both wire directions load all four float words before storing any; the clone instead copies +fc as a byte.
+    transfer_quad(m, to + 0xf0, from + 0xf0);
+    w32(m, to + 0x100, r32(m, from + 0x100));
+    host.call(m, 0x2c5ee0, {to + 0x110, from + 0x110});
+    host.call(m, 0x2c5e50, {to + 0x140, from + 0x140});
+    host.call(m, 0x2c5e20, {to + 0x1b0, from + 0x1b0});
+    w32(m, to + 0x1d0, r32(m, from + 0x1d0));
+    for (std::uint32_t o = 0x1e0; o < 0x2e0; o += 0x40)
+        host.call(m, 0x2c5d90, {to + o, from + o});
+}
 }  // namespace
+
+std::uint32_t transfer_vector_copy_00132020(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from) {
+    transfer_quad(m, to, from);
+    return to;
+}
+
+std::uint32_t transfer_state_copy_002c5a70(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from) {
+    w32(m, to, r32(m, from));
+    return to;
+}
+
+std::uint32_t transfer_regions_copy_002c5a80(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from) {
+    transfer_words(m, to, from, 0, 0x24);
+    return to;
+}
+
+std::uint32_t npc_transfer_assign_002c5f20(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from) {
+    transfer_words(m, to, from, 0, 0x98);
+    transfer_quad(m, to + 0xa0, from + 0xa0);
+    transfer_words(m, to, from, 0xb0, 0xdc);
+    transfer_bytes(m, to, from, 0xdc, 0xe2);
+    w32(m, to + 0xe4, r32(m, from + 0xe4));
+    return to;
+}
+
+std::uint32_t ai_target_transfer_assign_002c5ee0(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from) {
+    transfer_quad(m, to, from);
+    transfer_words(m, to, from, 0x10, 0x20);
+    transfer_bytes(m, to, from, 0x20, 0x22);
+    return to;
+}
+
+std::uint32_t path_navigator_transfer_assign_002c5e50(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from) {
+    for (std::uint32_t o = 0; o < 0x40; o += 0x10) transfer_quad(m, to + o, from + o);
+    transfer_words(m, to, from, 0x40, 0x60);
+    w8(m, to + 0x60, r8(m, from + 0x60));
+    return to;
+}
+
+std::uint32_t path_transfer_assign_002c5e20(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from) {
+    transfer_quad(m, to, from);
+    transfer_words(m, to, from, 0x10, 0x1c);
+    return to;
+}
+
+std::uint32_t target_awareness_assign_002c5d90(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from) {
+    const auto x = r32(m, from), y = r32(m, from + 4);
+    w32(m, to, x);
+    w32(m, to + 4, y);
+    w32(m, to + 8, r32(m, from + 8));
+    transfer_awareness_tail(m, to, from);
+    return to;
+}
+
+std::uint32_t state_machine_change_0016e170(LevelLoadMemory& m, std::uint32_t self, std::uint32_t value,
+                                           std::uint32_t priority) {
+    if (s32(priority) < s32(r32(m, self + 8))) return 0;
+    w32(m, self + 4, value);
+    w8(m, self + 0xc, 1);
+    w32(m, self + 8, priority);
+    return 1;
+}
+
+std::uint32_t npc_transfer_construct_0015ad10(LevelLoadMemory& m, std::uint32_t self) {
+    for (std::uint32_t o = 0x5c; o < 0x80; o += 4) w32(m, self + o, 0);
+    return self;
+}
+
+std::uint32_t ai_transfer_construct_0015acd0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self) {
+    w32(m, self, 0);
+    w32(m, self + 8, 0);
+    host.call(m, 0x16e170, {self, 0, 0});
+    return self;
+}
+
+std::uint32_t ai_target_transfer_construct_0015acc0(std::uint32_t self) { return self; }
+std::uint32_t path_navigator_transfer_construct_0015acb0(std::uint32_t self) { return self; }
+std::uint32_t path_transfer_construct_0015aca0(std::uint32_t self) { return self; }
+
+std::uint32_t transfer_object_id_construct_0015ac90(LevelLoadMemory& m, std::uint32_t self, std::uint32_t value) {
+    w32(m, self, value);
+    return self;
+}
+
+std::uint32_t target_awareness_construct_0015ac70(LevelLoadMemory& m, std::uint32_t self) {
+    w32(m, self + 4, 0xfffffffeU);
+    w32(m, self, 0);
+    w32(m, self + 8, 0xffffffffU);
+    return self;
+}
+
+std::uint32_t network_transfer_construct_001584b0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self) {
+    npc_transfer_construct_0015ad10(m, self);
+    ai_transfer_construct_0015acd0(m, host, self + 0xf0);
+    transfer_object_id_construct_0015ac90(m, self + 0x1d0, 0xffffffffU);
+    for (std::uint32_t o = 0x1e0; o < 0x2e0; o += 0x40) target_awareness_construct_0015ac70(m, self + o);
+    return self;
+}
+
+std::uint32_t network_transfer_copy_002c5590(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t to,
+                                            std::uint32_t from) {
+    transfer_words(m, to, from, 0, 0x5c);
+    host.call(m, 0x2c5a80, {to + 0x5c, from + 0x5c});
+    transfer_words(m, to, from, 0x80, 0x98);
+    host.call(m, 0x132020, {to + 0xa0, from + 0xa0});
+    host.call(m, 0x2c5a70, {to + 0xb0, from + 0xb0});
+    transfer_words(m, to, from, 0xb4, 0xdc);
+    transfer_bytes(m, to, from, 0xdc, 0xe2);
+    w32(m, to + 0xe4, r32(m, from + 0xe4));
+    transfer_words(m, to, from, 0xf0, 0xfc);
+    w8(m, to + 0xfc, r8(m, from + 0xfc));
+    w32(m, to + 0x100, r32(m, from + 0x100));
+    ai_target_transfer_assign_002c5ee0(m, to + 0x110, from + 0x110);
+    for (std::uint32_t o = 0x140; o < 0x180; o += 0x10)
+        host.call(m, 0x132020, {to + o, from + o});
+    transfer_words(m, to, from, 0x180, 0x1a0);
+    w8(m, to + 0x1a0, r8(m, from + 0x1a0));
+    path_transfer_assign_002c5e20(m, to + 0x1b0, from + 0x1b0);
+    w32(m, to + 0x1d0, r32(m, from + 0x1d0));
+    for (std::uint32_t o = 0x1e0; o < 0x2e0; o += 0x40) {
+        transfer_words(m, to + o, from + o, 0, 0xc);
+        transfer_awareness_tail(m, to + o, from + o);
+    }
+    return to;
+}
 
 std::uint32_t copy_message_destroy_002c5460(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag) {
     if (!msg) return msg;
@@ -3957,7 +6463,7 @@ std::uint32_t copy_message_clone_002c54c0(LevelLoadMemory& m, LevelLoadHost& hos
         w8(m, copy + 0x20, r8(m, msg + 0x20));
         w32(m, copy, kCopyMessage);
         w32(m, copy + 0x24, r32(m, msg + 0x24));
-        for (std::uint32_t o = 0x30; o < 0x310; o += 4) w32(m, copy + o, r32(m, msg + o));   // 002c5590
+        host.call(m, 0x2c5590, {copy + 0x30, msg + 0x30});
     }
     return copy;
 }
@@ -3967,39 +6473,39 @@ std::uint32_t copy_message_serialise_002c5c80(LevelLoadMemory& m, LevelLoadHost&
     if (cap < 0x2f0 || !buf) return 0xffffffffU;
     message_header_003c9ca0(m, host, msg, key, cap, buf);
     w32(m, buf + 8, r32(m, msg + 0x24));
-    for (const auto& [from, to, n] : kCopyFields)
-        for (std::uint32_t o = 0; o < n; o += 4) w32(m, buf + to + o, r32(m, msg + from + o));
+    transfer_wire_members(m, host, buf + 0x10, msg + 0x30);
     if (!typeptr) return 0xffffffffU;
     w32(m, typeptr, r32(m, kCopySerialType));
     return 0x2f0;
 }
 
-void copy_message_build_002c60f0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t buf) {
+std::uint32_t copy_message_build_002c60f0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t buf) {
     host.call(m, 0x3c9e30, {msg, kCopyType});
     w32(m, msg, kCopyMessage);
-    for (std::uint32_t o = 0x30; o < 0x310; o += 4) w32(m, msg + o, 0);         // PORT-ONLY: the stack's bytes
-    // The member constructors (001584b0's): +f0 / +f8 0, +1d0 -1, each awareness +0 0, +4 -2, +8 -1.
-    w32(m, msg + 0x30 + 0x1d0, 0xffffffffU);
-    for (std::uint32_t a = 0x30 + 0x1e0; a < 0x30 + 0x2e0; a += 0x40) {
-        w32(m, a, 0);
-        w32(m, a + 4, 0xfffffffeU);
-        w32(m, a + 8, 0xffffffffU);
-    }
+    const auto payload = msg + 0x30;
+    host.call(m, 0x15ad10, {payload});
+    host.call(m, 0x15acd0, {payload + 0xf0});
+    host.call(m, 0x15acc0, {payload + 0x110});
+    host.call(m, 0x15acb0, {payload + 0x140});
+    host.call(m, 0x15aca0, {payload + 0x1b0});
+    host.call(m, 0x15ac90, {payload + 0x1d0, 0xffffffffU});
+    for (std::uint32_t o = 0x1e0; o < 0x2e0; o += 0x40) host.call(m, 0x15ac70, {payload + o});
     w32(m, msg + 0x24, r32(m, buf + 8));
-    for (const auto& [from, to, n] : kCopyFields)
-        for (std::uint32_t o = 0; o < n; o += 4) w32(m, msg + from + o, r32(m, buf + to + o));
+    transfer_wire_members(m, host, payload, buf + 0x10);
+    return msg;
 }
 
 std::uint32_t copy_message_receive_002c5b80(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf, std::uint32_t stack) {
-    const auto sp = stack - 0x360, msg = sp + 0x20, id = sp + 0x340;
+    const auto sp = stack - 0x340, msg = sp + 0x20, id = sp + 0x338;
     busy_enter(m);
     if (r8(m, kInLevel)) {
         w32(m, id, r32(m, buf + 8));
-        copy_message_build_002c60f0(m, host, msg, buf);
+        host.call(m, 0x2c60f0, {msg, buf});
         const auto object = host.call(m, 0x40c540, {id});
-        const auto ctl = object ? r32(m, object + 0x58) : 0U;
-        if (ctl && host.call(m, r32(m, r32(m, ctl) + 0x44), {ctl}) && (host.call(m, r32(m, r32(m, ctl) + 0x88), {ctl}) & 0xffU) == 2)
-            host.call(m, 0x2d5ee0, {ctl, msg + 0x30});                       // cNetNPC_ConvertToNpc
+        const auto ctl = [&] { return r32(m, object + 0x58); };
+        if (object && ctl() && host.call(m, r32(m, r32(m, ctl()) + 0x44), {ctl()}) &&
+            (host.call(m, r32(m, r32(m, ctl()) + 0x88), {ctl()}) & 0xffU) == 2)
+            host.call(m, 0x2d5ee0, {ctl(), msg + 0x30});                    // cNetNPC_ConvertToNpc
         host.call(m, 0x42ce10, {id});
         w32(m, msg, kCopyMessage);
         host.call(m, 0x3c9d60, {msg, 0});
@@ -4045,21 +6551,20 @@ void net_add_copy_msg_0042d310(LevelLoadMemory& m, LevelLoadHost& host, std::uin
 
 void net_transfer_request_0042d360(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t idp, std::uint32_t peer,
                                    std::uint32_t stack) {
-    const auto sp = stack - 0x90;
-    const auto id = r32(m, idp);
+    const auto sp = stack - 0x80;
     const auto object = host.call(m, 0x40c540, {idp});
     const auto ctl = [&] { return r32(m, object + 0x58); };
     const auto virt = [&](std::uint32_t self, std::uint32_t slot) { return r32(m, r32(m, self) + slot); };
     if (object && ctl() && host.call(m, virt(ctl(), 0x58), {ctl()})) {
-        const auto node = transfer_map_find(m, kPendingCopies, id);
+        const auto node = transfer_map_find(m, kPendingCopies, r32(m, idp));
         if (node != kPendingCopies + 4) {
             const auto msg = r32(m, node + 0x10);
-            host.call(m, 0x3fb020, {id, msg, 0, short_peer(peer)});
+            host.call(m, 0x3fb020, {r32(m, idp), msg, 0, short_peer(peer)});
             release_transfer_message(m, host, msg, 0x202, 0x42d360);
             rb_map_erase(m, host, kPendingCopies, node, 0x4bfba8);   // 0042f2c0
         } else if (host.call(m, virt(ctl(), 0x58), {ctl()}) && host.call(m, virt(ctl(), 0x44), {ctl()})) {
             const auto msg = host.call(m, virt(ctl(), 0x90), {ctl()});
-            if (msg) host.call(m, 0x3fb020, {id, msg, 0, short_peer(peer)});
+            if (msg) host.call(m, 0x3fb020, {r32(m, idp), msg, 0, short_peer(peer)});
             release_transfer_message(m, host, msg, 0x211, 0x42d360);
         }
         if (r8(m, object + 0x2d) && r8(m, object + 0x2c) && !r8(m, object + 0x2e)) {
@@ -4077,11 +6582,31 @@ void net_transfer_request_0042d360(LevelLoadMemory& m, LevelLoadHost& host, std:
         const auto msg = host.call(m, virt(ctl(), 0x90), {ctl()});
         if (msg) {
             if (!(peer & 0xffffU)) host.call(m, virt(ctl(), 0x9c), {ctl(), msg});
-            else host.call(m, 0x3fb020, {id, msg, 0, short_peer(peer)});
+            else host.call(m, 0x3fb020, {r32(m, idp), msg, 0, short_peer(peer)});
         }
         release_transfer_message(m, host, msg, 0x22f, 0x42d360);
     }
     host.call(m, 0x436ba0, {sp + 0x7c, 0xffffffffU});
+}
+
+std::uint32_t switch_controllers_message_destroy_0015ac10(LevelLoadMemory& m, LevelLoadHost& host,
+                                                          std::uint32_t msg, std::uint32_t flag) {
+    return generator_message_destroy(m, host, msg, flag, 0x4d9300);
+}
+
+std::uint32_t switch_controllers_message_clone_0015b470(LevelLoadMemory& m, LevelLoadHost& host,
+                                                        std::uint32_t msg) {
+    heap_enter(m, host);
+    const auto copy = host.call(m, 0x36b180, {0, 0x28, 0x49c050, 0xe});
+    heap_leave(m, host);
+    if (copy) {
+        w32(m, copy, kMessageBase);
+        for (std::uint32_t o = 4; o < 0x20; o += 4) w32(m, copy + o, r32(m, msg + o));
+        w8(m, copy + 0x20, r8(m, msg + 0x20));
+        w32(m, copy, 0x4d9300);
+        w8(m, copy + 0x24, r8(m, msg + 0x24));
+    }
+    return copy;
 }
 
 void net_remove_transfer_timer_0042d110(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t idp) {
@@ -4097,7 +6622,7 @@ void net_transfer_received_0042ce10(LevelLoadMemory& m, LevelLoadHost& host, std
         host.call(m, 0x42d300, {idp});
         return;
     }
-    const auto msg = stack - 0x60 + 0x20;
+    const auto msg = stack - 0x50 + 0x20;
     host.call(m, 0x3c9e30, {msg, kTransferRecvType});
     w32(m, msg, kTransferRecvMessage);
     w32(m, msg + 0x24, r32(m, idp));
@@ -4138,9 +6663,38 @@ std::uint32_t transfer_recv_message_serialise_00440160(LevelLoadMemory& m, Level
     return 0xc;
 }
 
+std::uint32_t net_level_info_send_00440450(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t key,
+                                           std::uint32_t typeptr, std::uint32_t cap, std::uint32_t buf) {
+    std::uint32_t r = 0xffffffffU;
+    if (cap >= 12 && buf) {
+        message_header_003c9ca0(m, host, msg, key, cap, buf);
+        w32(m, buf + 8, r32(m, msg + 0x24));
+        if (typeptr) {
+            r = 12;
+            w32(m, typeptr, r32(m, 0x583998));
+        }
+    }
+    host.call(m, 0x127358, {0x4c0330});  // "\n\n*** cNetLevelInfoMsg: sending\n"
+    return r;
+}
+
+NetLevelInfoCanvasMessage net_level_info_message_00440370(std::int32_t received_level, std::int32_t local_level) {
+    if (received_level == local_level) return {1, 0};
+    return {0, kNetLevelInfoFToConnect};
+}
+
+std::uint32_t net_level_info_receive_00440370(LevelLoadMemory& m, std::uint32_t buf,
+                                              const std::function<void(const NetLevelInfoCanvasMessage&)>& canvas) {
+    busy_enter(m);  // ReentGuard: set when clear, cleared on exit
+    const auto message = net_level_info_message_00440370(s32(r32(m, buf + 8)), s32(r32(m, 0x494198)));
+    if (canvas) canvas(message);
+    w8(m, kBusy, 0);
+    return 12;
+}
+
 std::uint32_t transfer_recv_message_receive_00440100(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf,
                                                      std::uint32_t stack) {
-    const auto sp = stack - 0x30;
+    const auto sp = stack - 0x20;
     busy_enter(m);
     if (r8(m, kInLevel)) {
         w32(m, sp + 0x18, r32(m, buf + 8));
@@ -4163,7 +6717,9 @@ std::uint32_t npc_enabled_find_or_add(LevelLoadMemory& m, LevelLoadHost& host, s
     const auto item = host.call(m, 0x36b180, {0, 0xc, 0x49b670, line});
     heap_leave(m, host);
     if (item) {
-        w32(m, item, r32(m, actor + 0xc));
+        const auto current_actor = r32(m, controller + 0x30);
+        w32(m, item, 0xffffffffU);
+        w32(m, item, r32(m, current_actor + 0xc));
         w32(m, item + 4, 0);
         w32(m, item + 8, 0);
     }
@@ -4179,7 +6735,7 @@ void npc_set_enabled_0015b220(LevelLoadMemory& m, LevelLoadHost& host, std::uint
                               std::uint32_t set) {
     const auto item = npc_enabled_find_or_add(m, host, controller, 0xd7);
     auto mask = r32(m, item + 4);
-    if (set & 0xffU) mask = s32(bit) >= 0 ? mask | (1U << (bit & 31U)) : 0xffU;
+    if (set) mask = s32(bit) >= 0 ? mask | (1U << (bit & 31U)) : 0xffU;
     else mask = s32(bit) >= 0 ? mask & ~(1U << (bit & 31U)) : 0U;
     w32(m, item + 4, mask);
 }
@@ -4196,19 +6752,54 @@ void npc_activate_00157940(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_
     if (!was) host.call(m, 0x42e180, {r32(m, controller + 0x30), v});
 }
 
-void npc_activate_00157800(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t controller, std::uint32_t gobj) {
-    if (!r8(m, kNetworkGame))
-        throw std::runtime_error("00157800: the single-player branch (+30's controller +5c(1)) is the play's");
-    if (!host.call(m, r32(m, r32(m, controller) + 0x44), {controller})) return;
-    std::uint32_t v = 0xffffffffU;
+bool npc_wants_to_be_active_00157a40(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t controller) {
+    const auto actor = r32(m, controller + 0x30);
+    const auto life = host.call(m, r32(m, r32(m, actor) + 0x108), {actor}) & 0xffU;
+    if (life != 2 && life != 3) return true;
+    return host.call(m, r32(m, r32(m, controller) + 0x164), {controller}) == 0;
+}
+
+namespace {
+std::uint32_t npc_target_client(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t gobj, std::uint32_t stack) {
+    std::uint32_t client = 0xffffffffU;
     if (gobj) {
-        const auto sub = r32(m, gobj + 0x58);
-        const bool generator_like = sub && (host.call(m, r32(m, r32(m, sub) + 0x58), {sub}) ||
-                                            host.call(m, r32(m, r32(m, sub) + 0x5c), {sub}));
-        if (generator_like) throw std::runtime_error("00157800: the NPC info owner of a generator-like object (00434440)");
-        v = ((r32(m, gobj + 0xc) & 0x7f000000U) >> 24) - 1;
+        const auto predicate = [&](std::uint32_t slot) {
+            const auto sub = r32(m, gobj + 0x58);
+            return sub && host.call(m, r32(m, r32(m, sub) + slot), {sub});
+        };
+        if (predicate(0x58) || predicate(0x5c)) {
+            const auto info = stack - 0x50 + 0x4c;
+            host.call(m, 0x436c00, {info});
+            client = host.call(m, 0x434440, {info, gobj + 0xc});
+            host.call(m, 0x436ba0, {info, 0xffffffffU});
+        } else client = ((r32(m, gobj + 0xc) & 0x7f000000U) >> 24) - 1;
     }
-    host.call(m, r32(m, r32(m, controller) + 0xc8), {controller, v});   // 00157940
+    return client;
+}
+}
+
+void npc_activate_00157800(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t controller,
+                            std::uint32_t gobj, std::uint32_t stack) {
+    if (!r8(m, kNetworkGame)) {
+        const auto body = r32(m, controller + 0x30);
+        host.call(m, r32(m, r32(m, body) + 0x5c), {body, 1});
+        return;
+    }
+    if (!host.call(m, r32(m, r32(m, controller) + 0x44), {controller})) return;
+    const auto client = npc_target_client(m, host, gobj, stack);
+    host.call(m, r32(m, r32(m, controller) + 0xc8), {controller, client});
+}
+
+void npc_deactivate_gobj_001573d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t controller,
+                                  std::uint32_t gobj, std::uint32_t stack) {
+    if (r8(m, controller + 0x141) & 0x80U) return;
+    if (!r8(m, kNetworkGame)) {
+        const auto body = r32(m, controller + 0x30);
+        host.call(m, r32(m, r32(m, body) + 0x60), {body, 1});
+        return;
+    }
+    const auto client = npc_target_client(m, host, gobj, stack);
+    host.call(m, r32(m, r32(m, controller) + 0xc4), {controller, client});
 }
 
 bool npc_deactivate_local_001577b0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t controller, std::uint32_t a) {
@@ -4237,9 +6828,31 @@ void npc_critical_net_0015a440(LevelLoadMemory& m, LevelLoadHost& host, std::uin
         const auto rec = s32(slot) >= 0 ? npc_enabled_item(m, r32(m, objid)) : 0U;
         if (rec && r8(m, controller + 0x169)) {
             if (slot == 0) {
-                if (!r8(m, obj + 0x14))
-                    throw std::runtime_error("0015a440: the host's takeover of a dropped owner's NPC (001584b0 / 00148b50, "
-                                             "cSwitchControllersMsg 0x00582730 kind 1, 00148cd0) is not ported");
+                if (!r8(m, obj + 0x14)) {
+                    // 134lt17: the host takes over a dropped owner's NPC (npc_57.c, slot 0 with +169 set and the human's
+                    // +14 clear): a cNetworkTransferNpc of this controller (001584b0, 00148b50), the 0x00582730 notice
+                    // (vtable 0x004d9300, +24 kind 1) to the human at once (001b3b60: the AI controller again), the new
+                    // controller's human +14 = 1, 00148cd0 on the new controller from the transfer, its +169 = 1, printf
+                    // 0x0049b6d0. PORT-ONLY: the transfer is the one 00158350 builds in a heap cNetCopyMsg (+0x30, the
+                    // same 001584b0 / 00148b50 bytes) instead of the original's stack object; it is released after.
+                    const auto copy = copy_msg();
+                    if (!copy) throw std::runtime_error("0015a440: the takeover's transfer (00158350) answered null");
+                    const auto notice = sp + 0x340;
+                    host.call(m, 0x3c9e30, {notice, 0x582730});
+                    w32(m, notice, 0x4d9300);
+                    w8(m, notice + 0x24, 1);
+                    host.call(m, 0x3c9420, {notice, obj, 1});
+                    w32(m, notice, 0x4d9300);
+                    host.call(m, 0x3c9d60, {notice, 0});
+                    const auto n = r32(m, obj + 0x58);
+                    w8(m, r32(m, n + 0x30) + 0x14, 1);
+                    host.call(m, 0x148cd0, {n, copy + 0x30});
+                    w8(m, n + 0x169, 1);
+                    host.call(m, 0x127358, {0x49b6d0, r32(m, idp)});
+                    release_transfer_message(m, host, copy, 0, 0x15a440);
+                    host.call(m, 0x436ba0, {info, 0xffffffffU});
+                    return;
+                }
                 std::uint32_t who = 0;
                 for (std::uint32_t i = 0; i < 4; ++i)
                     if (player(i) && (r32(m, rec + 4) & (1U << i))) {
@@ -4354,6 +6967,70 @@ std::uint32_t health_message_receive_00431a70(LevelLoadMemory& m, LevelLoadHost&
     return 0x14;
 }
 
+// ---- cNetActivateAndControlMsg (vtable 0x004e0ea0, MSGGAME_NET_ACTIVATEANDCONTROL_REQUEST 0x00582680; 134lt16) ----
+namespace {
+constexpr std::uint32_t kActivateControlMessage = 0x4e0ea0, kActivateControlType = 0x582680;
+constexpr std::uint32_t kActivateControlSerialType = 0x582688;  // 0042cbb0's NetRegisterMessage(&0x00582688, 2, 0042ccc0)
+}  // namespace
+
+std::uint32_t activate_control_message_destroy_0042ca40(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                        std::uint32_t flag) {
+    return generator_message_destroy(m, host, msg, flag, kActivateControlMessage);
+}
+
+std::uint32_t activate_control_message_clone_0042caa0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg) {
+    heap_enter(m, host);
+    const auto copy = host.call(m, 0x36b180, {0, 0x30, 0x4bfa90, 0x1c});  // "NetActivateAndControlMsg.hh"
+    heap_leave(m, host);
+    if (copy) {
+        w32(m, copy, kMessageBase);
+        for (std::uint32_t o = 4; o < 0x20; o += 4) w32(m, copy + o, r32(m, msg + o));
+        w8(m, copy + 0x20, r8(m, msg + 0x20));
+        w32(m, copy, kActivateControlMessage);
+        for (std::uint32_t o = 0x24; o < 0x30; o += 4) w32(m, copy + o, r32(m, msg + o));
+    }
+    return copy;
+}
+
+std::uint32_t activate_control_message_serialise_0042cc40(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                          std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap,
+                                                          std::uint32_t buf) {
+    if (cap < 0xc || !buf) return 0xffffffffU;
+    message_header_003c9ca0(m, host, msg, key, cap, buf);
+    w32(m, buf + 8, r32(m, msg + 0x2c));
+    if (!typeptr) return 0xffffffffU;
+    w32(m, typeptr, r32(m, kActivateControlSerialType));
+    return 0xc;
+}
+
+std::uint32_t activate_control_message_receive_0042ccc0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf,
+                                                        std::uint32_t stack) {
+    const auto sp = stack - 0x90, e = sp + 0x10, e2 = sp + 0x50;
+    busy_enter(m);
+    if (r8(m, kInLevel)) {
+        // The first notice (+2c the packet's +8) is built and destroyed unused, as the original does.
+        host.call(m, 0x3c9e30, {e, kActivateControlType});
+        w32(m, e, kActivateControlMessage);
+        w32(m, e + 0x2c, r32(m, buf + 8));
+        const auto node = rb_map_find(m, kNetMap, r32(m, buf + 4));
+        if (node != kNetMap + 4) {
+            if (const auto object = r32(m, node + 0x10)) {
+                const auto v = r32(m, object + 0xc);
+                host.call(m, 0x3c9e30, {e2, kActivateControlType});
+                w32(m, e2, kActivateControlMessage);
+                w32(m, e2 + 0x1c, 0x40);
+                w32(m, e2 + 0x2c, v);
+                host.call(m, 0x3c9350, {e2, object, 0, 0});
+                w32(m, e2, kActivateControlMessage);
+                host.call(m, 0x3c9d60, {e2, 0});
+            }
+        }
+        w32(m, e, kActivateControlMessage);
+        host.call(m, 0x3c9d60, {e, 0});
+    }
+    w8(m, kBusy, 0);
+    return 0xc;
+}
 // ---- the network game's start NetPlayGameMsg (vtable 0x004e0ec0; checkpoint 134eq1) --------------------------------
 namespace {
 constexpr std::uint32_t kPlayGameMessage = 0x4e0ec0, kPlayGameType = 0x582740, kPlayGameSerialType = 0x582738;
@@ -4651,6 +7328,69 @@ std::uint32_t generator_base_message_receive_0021d6c0(LevelLoadMemory& m, LevelL
     }
     w8(m, kBusy, 0);
     return 0x14;
+}
+
+// ---- nMSGGAME::cGeneratorDataMessage "GeneratorData Message" (vtable 0x004db5e0; 134x3c, NET_INLEVEL.md 4.30) ----
+namespace {
+constexpr std::uint32_t kGeneratorDataMessage = 0x4db5e0, kGeneratorDataType = 0x4a4a78;
+constexpr std::uint32_t kGeneratorDataSerialType = 0x4f56d0;
+}  // namespace
+
+std::uint32_t generator_data_message_destroy_0021c940(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                      std::uint32_t flag) {
+    if (!msg) return msg;
+    w32(m, msg, kGeneratorDataMessage);
+    host.call(m, 0x3c9d60, {msg, 0});
+    if (static_cast<std::int16_t>(flag & 0xffffU) > 0) host.call(m, 0x100740, {msg, 0});  // $a1 still 003c9d60's 0
+    return msg;
+}
+
+std::uint32_t generator_data_message_clone_0021c830(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg) {
+    heap_enter(m, host);
+    const auto copy = host.call(m, 0x36b180, {0, 0x2c, 0x4a4c78, 0xfd});
+    heap_leave(m, host);
+    if (copy) {
+        w32(m, copy, kMessageBase);
+        for (std::uint32_t o = 4; o < 0x20; o += 4) w32(m, copy + o, r32(m, msg + o));
+        w8(m, copy + 0x20, r8(m, msg + 0x20));
+        w32(m, copy, kGeneratorDataMessage);
+        w32(m, copy + 0x24, r32(m, msg + 0x24));
+        w8(m, copy + 0x28, r8(m, msg + 0x28));
+    }
+    return copy;
+}
+
+std::uint32_t generator_data_message_serialise_0021d110(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                        std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap,
+                                                        std::uint32_t buf) {
+    if (cap < 0x10 || !buf) return 0xffffffffU;
+    message_header_003c9ca0(m, host, msg, key, cap, buf);
+    w32(m, buf + 0xc, r32(m, msg + 0x24));
+    w8(m, buf + 8, r8(m, msg + 0x28));
+    if (!typeptr) return 0xffffffffU;
+    w32(m, typeptr, r32(m, kGeneratorDataSerialType));
+    return 0x10;
+}
+
+std::uint32_t generator_data_message_receive_0021d240(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf,
+                                                      std::uint32_t stack) {
+    const auto sp = stack - 0x70, msg = sp + 0x30;
+    busy_enter(m);
+    if (r8(m, kInLevel)) {
+        w32(m, sp + 0x68, r32(m, buf + 4));
+        const auto node = rb_map_find(m, kNetMap, r32(m, sp + 0x68));  // 001bb080; 0021d360 / 0021d350: the end
+        if (node != kNetMap + 4) {
+            host.call(m, 0x3c9e30, {msg, kGeneratorDataType});
+            w32(m, msg, kGeneratorDataMessage);
+            w8(m, msg + 0x28, r8(m, buf + 8));    // lb / sb
+            w32(m, msg + 0x24, r32(m, buf + 0xc));
+            host.call(m, 0x3c9350, {msg, r32(m, node + 0x10), 0, 0});
+            w32(m, msg, kGeneratorDataMessage);
+            host.call(m, 0x3c9d60, {msg, 0});
+        }
+    }
+    w8(m, kBusy, 0);
+    return 0x10;
 }
 
 // ---- an actor's NetMap registration and its NPC info owner (checkpoint 132ln5h12; NET_INLEVEL.md 4.22) ---------

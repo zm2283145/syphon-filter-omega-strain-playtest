@@ -159,6 +159,15 @@ std::optional<ProjectileLosHit> projectile_world_los(const SoloCollisionWorld& w
 inline constexpr std::uint64_t takedown_camera_object=0x004ffc24ULL;
 
 struct CombatThrowConfig {
+    // Original generic IDs 20/21. The live play supplies NetMap keys and
+    // carries these only after the corresponding local action succeeds.
+    std::function<void(std::size_t owner,std::uint8_t mode,std::uint64_t target,bool aim_view,
+                       std::int32_t subtarget,const RootVector& point)> net_taser;
+    std::function<void(std::size_t owner,std::uint32_t target_id,const RootVector& point,float arc)> net_grenade;
+    std::function<void(std::size_t owner,std::uint32_t target_id,const RootVector& point)> net_star;
+    std::function<void(std::size_t owner,std::uint32_t target_id,bool takedown)> net_melee;
+    // 00184ce0: cNetShockMsg to the shocked human on its first stun.
+    std::function<void(std::size_t actor,std::uint8_t lethal,float duration,float value)> net_shock;
     // One per actor; nullopt: the actor's playback throws when it installs a motion.
     std::vector<std::optional<SecondaryMotionRegistry>> registries;
     // *004f7fe0 / *004f7fe8: 0 in the boot snapshot, no writer found (open). Explicit.
@@ -184,6 +193,7 @@ struct CombatThrowConfig {
     // Session-local identities of the projectiles and area objects (their handles and +c).
     std::uint64_t first_object{0xd0000000ULL};
     std::int32_t first_id{0x70000000};
+    std::function<void(float seconds,std::function<void()> release)> schedule_projectile_delete;
     // Checkpoint 132fx3 (port-only presentation bridge): the particle instances (cParticle, 0x70 bytes) of the
     // effect objects' emitters (00235f60: "FireHuman", "FireHumanSmoke", "Tazer_Shock1") and of the air taser
     // ("Tazer_Line_glo1": the dart glow +c0 and the wire sparks), on the host's particle system, and the air
@@ -297,7 +307,8 @@ struct CombatThrowSession {
     CombatWorld* combat{};
     const WeaponDatabase* database{};
     const std::vector<TargetHandle>* registered{};                         // 004f78dc (0022c650)
-    std::vector<std::int32_t> object_ids;                                  // actor +c
+    std::vector<std::int32_t> object_ids;                                  // roster/animation fallback identity
+    std::function<std::int32_t(std::size_t actor)> actor_gobj_id;          // live actor +c (role-3 create key)
     std::function<std::uint64_t(std::int32_t id)> find;                    // 0040c540 (0: none)
     std::function<void(std::size_t actor,std::uint64_t target,bool flag)> fire_notice;   // AI controller +cc
     AgentStatistics* statistics{};                                         // 00333f10's agent (null: not hosted)
@@ -353,6 +364,8 @@ public:
     // notify 1, 0.5, 10000.0), whose end deals the lethal type-4 damage.
     // Returns whether the stun started.
     bool shock_to_death(std::size_t actor);
+    // 00184f90 -> 00184ce0 with notify=0; a receipt must not replicate.
+    void receive_shock(std::size_t actor,std::uint8_t lethal,float duration,float value);
     // Checkpoint 132ia1c: the air taser (hold class 5, air_taser.hpp) on
     // actor's inventory object +0: the entry 00266200 (from the discharge),
     // the dispatcher 00262d90 (from the inventory update) and the release
@@ -361,6 +374,13 @@ public:
     bool air_taser_fire(std::size_t actor,std::uint64_t target,bool aim_view,std::int32_t subtarget);
     void air_taser_update(std::size_t actor,float dt);
     void air_taser_release(std::size_t actor);
+    // 0027bb70 / 0027c070: network receivers use the vector overloads and
+    // the ordinary throw one-shot, with outbound hooks disabled for this call.
+    void receive_taser(std::size_t owner,std::uint8_t mode,std::uint64_t target,
+                       bool aim_view,std::int32_t subtarget,const RootVector& point);
+    void receive_grenade(std::size_t owner,std::uint32_t target_id,const RootVector& point,float arc);
+    void receive_star(std::size_t owner,std::uint32_t target_id,const RootVector& point);
+    void receive_melee(std::size_t owner,std::uint64_t target,bool takedown);
     // Checkpoint 132fx1: 00199590(actor, ir), the IR switch (actor_goggles.hpp switch_actor_ir), with its events in
     // the frame's goggles list: the pickup menu's goggles put back (0025200c, ir 0).
     void switch_ir(std::size_t actor,std::uint8_t ir);

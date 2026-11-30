@@ -2,4 +2,6 @@
 *
 !src/port/online/
 !src/port/app/omega_server_main.cpp
+!src/port/app/omega_server_load.cpp
+!tools/deploy/build_omega_server.sh
 !tools/deploy/omega_server.example.cfg

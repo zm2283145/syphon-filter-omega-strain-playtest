@@ -16,6 +16,7 @@
 // lan_random_session_id.
 #include "lan_discovery.hpp"
 #include "lan_transport.hpp"
+#include "original_transport.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -84,6 +85,17 @@ public:
     // A retained room's host publishes its next mission without replacing the
     // transport or session id. The connected clients remain members.
     bool continue_hosted_mission(std::int32_t mission);
+    // Checkpoint 134x2 (research/ORIGINAL_P2P_WIRE.md section 7): host() opens the game socket on the ORIGINAL wire
+    // (OriginalLanTransport: rt_udp + rt_p2p) instead of LanTransport, so original clients (PS2 / PCSX2) can join; the
+    // online create sets it when the server negotiated cap::OriginalWire. LAN keeps LanTransport.
+    void set_original_wire(bool on) { original_wire_ = on; }
+    bool original_wire() const { return original_wire_; }
+    // The IPv4 the original wire's ClientConnects names for the local client (dotted bytes; zero: unknown).
+    void set_local_ip(std::uint32_t ip) { local_ip_ = ip; }
+    // Checkpoint 134x2: join a game on the original wire (omega_server's ConnectInfo Type 2: an original host, or a port
+    // host on the original wire): rt_p2p_connect to the host's internal and external address. False (nothing opened)
+    // while hosting or joining.
+    bool join_original(const LanAddress& internal, const LanAddress& external);
     // Checkpoint 132on2e (online create): the port the next host() binds (0: an ephemeral port).
     void set_game_port(std::uint16_t port) { config_.game_port = port; }
     std::uint16_t game_port() const { return config_.game_port; }
@@ -125,16 +137,22 @@ public:
     std::string join_detail() const { return transport_ ? transport_->join_detail() : std::string{}; }
     void cancel_join();
     bool joining() const { return transport_ != nullptr && !hosting_; }
+    // Checkpoint 134x3: on the original wire (OriginalLanTransport), one game message taken out of the payloads the
+    // front end's pump() held (OriginalLanTransport::take_held); nullopt on LanTransport or when none is there.
+    std::optional<OriginalLanTransport::HeldMessage> take_original_game_message(std::uint8_t category, std::uint8_t id,
+                                                                                 std::size_t size);
     std::uint64_t clock_ms() const { return config_.clock(); }
 
     const LanAdvert& advert() const { return advert_; }
-    LanTransport* transport() { return transport_.get(); }
+    LanGameTransport* transport() { return transport_.get(); }
     LanDiscoveryHost* discovery() { return discovery_.get(); }
     std::uint64_t session_id() const { return advert_.session_id; }
 
 private:
     LanSessionConfig config_;
-    std::unique_ptr<LanTransport> transport_;
+    std::unique_ptr<LanGameTransport> transport_;
+    bool original_wire_ = false;
+    std::uint32_t local_ip_ = 0;
     std::unique_ptr<LanDiscoveryHost> discovery_;
     std::unique_ptr<LanDiscoveryBrowser> browser_;
     LanAdvert advert_;

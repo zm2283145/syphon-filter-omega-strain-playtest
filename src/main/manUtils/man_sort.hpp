@@ -56,6 +56,12 @@ struct ManSortOrder {
 struct ManSortPair { ManSortKey mesh{}, texture{}; };
 ManSortOrder sort_man_parts(std::span<const ManSortPair> pairs, std::span<const ManSortRecord> records);
 
+// 00390570 on an actor model's +40 packing: physically permute complete 0x20-byte
+// pairs, including their known-byte state. The returned order maps indices in the
+// pre-sort packing to positions in the now-sorted packing. Call only on a model's
+// own state; registry and front-end agent packings are separate source data.
+ManSortOrder sort_appearance_packing(AppearancePacking& state, std::span<const ManSortRecord> records);
+
 // The pairs 00390570 reads from a model's packing (model +40.. = packing +0; pair i at +40 + 20 i / +50 + 20 i),
 // up to and including the first zero mesh key. A byte the sort compares (mesh 0..13, texture 1..4) or a mesh key
 // whose zero test depends on an unwritten byte throws (unwritten state is unknown).

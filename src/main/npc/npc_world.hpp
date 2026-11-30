@@ -1,4 +1,7 @@
 #pragma once
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+#include "npc_startup_diagnostics.hpp"
+#endif
 // The native AI component (npc_ai.hpp) as the +58 component of an actor in an
 // ActorWorld (actor_world.hpp): component virtual +3c is the radius check
 // 0015a440, +40 the update 00159590 (patrol subset), +48 Activate 00157df0.
@@ -268,7 +271,9 @@ public:
     // nothing, +7c is 002d4640 (throws) and +84 answers 1.
     void set_remote_link(NpcRemoteLink link){remote_link_=std::move(link);}
     void set_remote(SoloActorSimulation& actor);
-    void make_fresh_ai(SoloActorSimulation& actor);
+    // 134lt18: `activate` false for cNetNPC_ConvertToNpc 002d5ee0, whose cHuman_CreateGobjController(a, 2, ..) (001ae450)
+    // only constructs and attaches the cNPC (cGOBJ_AttachController 003cce30 -> +8c 002300d0: the scriptlet, no +48).
+    void make_fresh_ai(SoloActorSimulation& actor,bool activate=true);
     bool is_remote() const{return remote_.has_value();}
     // 134lt6: cNetNPC_Sound 002d4680, the remote controller's Hear (+d0): only while +154 <= 0, which it then sets to
     // 2.0 (002d5160 never counts +154 down); true: the caller sends cNetNPCMsgs 0x3b to the owner.
@@ -276,6 +281,18 @@ public:
     // 134lt6: cNetNPC_IsNodeInActiveTerrain 002d2ab0 (controller +94, asked by 0042eb20): the remote controller's node
     // +1e8 and its association object (+60) present (+2d, +2c, !+2e); false without a node or outside remote mode.
     bool remote_node_in_active_terrain(SoloActorSimulation& actor);
+    // 134lt18: cNetNPC_NodeReachedByLocalNpc 002d3ff0 (NetNPC_13.c), from DoNPCMethod 002d63e0's second switch, type
+    // 0x2d (the owner's 00151d30 send for path ids 5 / 6): +208 = id, +1e8 = cAIPathData_GetNode(id). The first switch
+    // (an AI controller) has no 0x2d: false (nothing done) outside remote mode.
+    bool remote_node_reached_002d3ff0(std::int32_t id);
+    // 002d63e0's remote 0x07: defer teleport until the remote controller tick.
+    // Negative handles are a port boundary: original GetNode indexes its
+    // pointer table without a negative check, which this graph cannot model.
+    bool receive_remote_teleport_002d3640(std::int32_t node);
+    // 134x3d: cAIDestinationReachedMsg / cAIWaypointReachedMsg's receives 0026fa90 / 0026fd50 (AIMsgs.c): on a receiver
+    // whose controller's virtual +5c answers 1 (the cNetNPC's 002d2b20; the AI's 001535d0 answers 0: false, nothing),
+    // +210 = 0 (Destination: node -1) or cAIPathData_GetNode(the second node) (Waypoint, an id >= 0).
+    bool remote_node_210_0026fa90(std::int32_t node);
     // 134lt7: cNetNPC_NetFollow 002d2ca0 (NetNPC.c), from DoNPCMethod 002d63e0's second switch, type 0x32 (the owner's
     // 001488f0 broadcast): with a target, cNPC_Follow 001488f0 on this controller (its virtual +88 answers 2: no send;
     // +f4 / +100 / +104 / +108 / +10c and mode 9 at priority 100, npc_follow), then cNPC_Follow(cMessage) 00153870 with
@@ -372,8 +389,13 @@ public:
     // The actor was created by a generator (001b7b00), not the level load:
     // an unwritten route buffer's point then throws (NpcAiHost::level_loaded).
     void set_generator_spawned(){level_loaded_=false;}
+    // Original00158550: generator cleanup at old-controller destruction, including role swaps.
+    void set_generator_controller_cleanup(std::function<void()> cleanup){generator_controller_cleanup_=std::move(cleanup);}
     // The owner's +3598 (its virtual +7c, 00184cd0), which ResetNpc 00148600 tests first.
     bool generator_spawned() const{return !level_loaded_;}
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+    void debug_observe_startup_motion(SoloActorSimulation& actor);
+#endif
     bool perception_hosted() const{return static_cast<bool>(perception_link_.sense);}
     NpcPerception& perception(){return perception_;}
     // Checkpoint 132fx1: the AI Sound System's listener virtual +d0 (00152fd0), and its
@@ -452,6 +474,9 @@ public:
     // Port-only (checkpoint 132ob11): npc_port_drop_path_segment.
     void port_drop_path_segment();
     void script_set_mode_at_node(SoloActorSimulation& actor,std::uint32_t mode,std::int32_t node);
+    // 0015c120(node) returns the node object; +c is its GOBJ identity while
+    // +78 is its path-table index. The cNetNPC 0x03 sender needs the former.
+    std::uint32_t script_node_gobj_id(std::int32_t node) const;
     // AddWeapon (00149970 -> component +1b8 = 0014b890: 00143df0(+3524, item,
     // 1, -, 0, 0), ammunition without preload) and DrawWeapon (00149a10 ->
     // +1ac = 0014bae0, npc_select_item) on the combat link's inventory;
@@ -509,6 +534,15 @@ public:
     // the byte the dead drop 001a3520 tests; false without the combat link's
     // inventory, then deferred).
     void script_resume_movement(SoloActorSimulation& actor);
+    // Base cNPC virtuals used by the active 002d63e0 switch and by a local
+    // cNetNPC wrapper. Raw words retain native signed priorities and the
+    // numeric unsigned duration conversion of selector 15.
+    bool apply_base_motion_method_002d63e0(SoloActorSimulation& actor,std::uint8_t selector,
+        std::uint32_t a,std::uint32_t b=0);
+    // Active 0e/0f and local cNetNPC wrappers: the target's GOBJ +c and
+    // priority are supplied raw, unlike script wrappers' fixed priority 100.
+    bool apply_base_look_method_002d63e0(std::uint8_t selector,std::uint64_t object,
+        std::int32_t gobj_id,float duration,std::int32_t priority);
     void script_restrict_to_node_group(std::int32_t node);
     bool script_dont_drop_weapons();
     // Checkpoint 132zf7 (TORONTO3 MALL): AddGroupToPathRegion (001494c0 ->
@@ -533,6 +567,12 @@ public:
     // SetHasDisguise 001491f0 calls it with (arg != 0, 1); the pickup menu's
     // kind-4 take 00252298 with (0, 1). Goldens: tests/ai_disguise_goldens.hpp.
     static void script_set_disguise(SoloActorSimulation& actor,std::uint32_t a1);
+    // 002d63e0's received cNetNPCMsgs state effects. Both the AI (+58 =
+    // IsNPC) and remote-controller switch call these setters with quiet
+    // arguments: 0x21/+1d4(a!=0,0), 0x39/+1d8(a!=0,0),
+    // 0x2e/+1e8(a!=0,1). 0x18 writes +141 bit 2 directly, unlike 0x21.
+    // This applies live state only; the caller handles packet routing.
+    void receive_npc_state_effect_002d63e0(SoloActorSimulation& actor,std::uint8_t selector,std::uint32_t a);
     // game::ActivateBodyToss (00476740: 003cc820(object), message key
     // 00588038 with +24 = flag != 0, 003c9420 transport 0) sent to an NPC
     // actor: its receiver (001b3bf0..001b3ca8) hands it to the controller's
@@ -562,12 +602,33 @@ public:
     bool radius_controlled() const override{return (component_.flags_141&0x80U)!=0;}
     void snapshot() override;
     void pump(SoloActorSimulation& actor) override;
+    // 00148600 -> human destructor: release the existing AI/remote
+    // component without constructing a replacement or drawing RNG.
+    void destroy_for_reset(SoloActorSimulation& actor);
+    // Generator-spawned deferred destruction:0042df20 occurs inside the
+    // controller destructor, before its route/path storage is released.
+    void destroy_for_delete(SoloActorSimulation& actor,const std::function<void()>& generator_cleanup);
     const NpcAiComponent& component() const{return component_;}
     NpcAiComponent& component(){return component_;}
     float aggressiveness() const{return aggressiveness_6c_;}
     // ActivateByRadius (0014ad30); the squared eye distance of 003ce850
     // must then be supplied (the +c0 eye positions are not native).
     void activate_by_radius(float radius,std::function<std::optional<float>()> closest_player_distance_squared);
+    // 002d63e0's remote 0x33/0x34: quiet state updates. The wire carries an
+    // unsigned integer radius, not float bits. Keep an installed distance
+    // provider for a later ownership transfer to the AI controller.
+    bool receive_remote_radius_on_002d63e0(std::uint32_t word,
+        std::function<std::optional<float>()> closest_player_distance_squared = {});
+    bool receive_remote_radius_off_002d63e0();
+    struct OwnerMethodRequest {std::uint8_t selector{},routing_flags{8};std::uint32_t a{},b{},c{};};
+    // Active 002d63e0 selectors 0x08..0x0d apply the base cNPC effect quietly.
+    // The corresponding cNetNPC script wrappers apply that same effect on the
+    // session host, then always send a mode-8 request to the owner. The caller
+    // sends a returned request with its live NPC network key; receipt never
+    // returns one and therefore cannot echo.
+    bool receive_active_owner_method_002d63e0(std::uint8_t selector,std::uint32_t a,std::uint32_t b=0);
+    std::optional<OwnerMethodRequest> script_owner_method_002d63e0(std::uint8_t selector,
+        std::uint32_t a,std::uint32_t b,bool session_host);
     // The record of the frame being stepped (cleared by the pump).
     const NpcAiControllerFrame& frame() const{return frame_;}
     const std::vector<NpcAiControllerFrame>& history() const{return history_;}
@@ -578,6 +639,11 @@ public:
     std::uint8_t not_gasable_346b() const{return not_gasable_346b_;}
     void set_not_gasable(bool value){not_gasable_346b_=value?1:0;}
 private:
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+    NpcStartupDiagnostics debug_startup_;
+    std::uint64_t debug_startup_us_{};
+    void debug_startup_event(SoloActorSimulation& actor, const char* phase);
+#endif
     NpcAiHost host(SoloActorSimulation& actor);
     std::int32_t radius_half(SoloActorSimulation& actor);   // 0015a440's radius half (check_npc_activation_radius): act
     void script_weapon(const char* what,const std::function<void(WeaponInventoryOps&)>& body);
@@ -588,7 +654,7 @@ private:
     void remote_dead(SoloActorSimulation& actor,NpcAiHost& h);               // 002d5b58
     void remote_relocate(NpcAiHost& h);                                      // 0015ffd0(pf, +208)
     void fresh_component();                                                  // 00158740 / 00158bc0's fields and draw
-    void destroy_component(SoloActorSimulation& actor);                      // 00158550
+    void destroy_component(SoloActorSimulation& actor,const std::function<void()>& generator_cleanup = {});                      // 00158550
     std::function<void()> generator_release();                               // NpcAiDeactivationHost::generator_release
     std::int32_t start_node_{-1};
     std::optional<NpcRemoteState> remote_;
@@ -602,6 +668,7 @@ private:
     std::uint32_t actor_id_;
     std::uint64_t* random_state_;   // the game RNG state (00127dd0) when the combat link has none
     bool level_loaded_{true};
+    std::function<void()> generator_controller_cleanup_;
     std::shared_ptr<NpcRouteClient> route_client_;
     SoloActorSimulation* route_actor_{};
     std::optional<std::uint8_t> port_route_event_;

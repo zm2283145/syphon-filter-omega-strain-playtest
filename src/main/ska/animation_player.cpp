@@ -144,13 +144,18 @@ RootVector scaled(RootVector value,float weight) {
 // 003ae8b8..003ae8d8 and the RSQRT at 003ae91c / 003aeb64 (vu_normalized).
 RootVector normalized(RootVector q) { return vu_normalized(q); }
 }
-void update_animation_player(AnimationPlayerState& state,const AnimationGraph& graph,
+namespace {
+template<bool staged>
+void update_player_frame(AnimationPlayerState& state,const AnimationGraph& graph,
     const SkeletonDefinition& skeleton,const AnimationClipBank& clips,
     std::span<const AnimationRootRequest> roots,float dt,const RootMotionConstraint& constraint,
     const AnimationAfterGraph& after_graph) {
     if(check(dt)<0||roots.size()>256||state.groups.size()>4096)
         throw std::runtime_error("Animation player frame extent or time");
-    auto next=state;
+    auto&& next=[&]()->decltype(auto){
+        if constexpr(staged)return (state);
+        else return AnimationPlayerState(state);
+    }();
     graph.advance_selectors(next.graph,dt);
     for(auto& anchor:next.anchors)anchor.weight=0;
     std::vector<std::uint64_t> hosts;
@@ -277,6 +282,19 @@ void update_animation_player(AnimationPlayerState& state,const AnimationGraph& g
     for(const auto& bone:next.pose.bones) locals.push_back(bone.local);
     next.world=skeleton_world_pose(skeleton,locals);
     graph.finish_selector_frame(next.graph);
-    state=std::move(next);
+    if constexpr(!staged)state=std::move(next);
+}
+}
+void update_animation_player(AnimationPlayerState& state,const AnimationGraph& graph,
+    const SkeletonDefinition& skeleton,const AnimationClipBank& clips,
+    std::span<const AnimationRootRequest> roots,float dt,const RootMotionConstraint& constraint,
+    const AnimationAfterGraph& after_graph) {
+    update_player_frame<false>(state,graph,skeleton,clips,roots,dt,constraint,after_graph);
+}
+void detail::update_animation_player_staged(AnimationPlayerState& state,const AnimationGraph& graph,
+    const SkeletonDefinition& skeleton,const AnimationClipBank& clips,
+    std::span<const AnimationRootRequest> roots,float dt,const RootMotionConstraint& constraint,
+    const AnimationAfterGraph& after_graph) {
+    update_player_frame<true>(state,graph,skeleton,clips,roots,dt,constraint,after_graph);
 }
 }

@@ -106,6 +106,7 @@ public:
     // Keeps a valid record (false: not version 0xb, ignored).
     bool update(std::uint32_t account, std::span<const std::uint8_t> blob, std::uint64_t now);
     const AccountStatsRecord* find(std::uint32_t account) const;
+    void forget(std::uint32_t account);
     void add_result(GameResult result);  // counts a game for each player; keeps the newest max_results
     const std::vector<GameResult>& results() const { return results_; }
     const std::map<std::uint32_t, AccountStatsRecord>& records() const { return records_; }

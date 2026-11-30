@@ -11,7 +11,12 @@
 #include "water_effects.hpp"
 #include "world_los.hpp"
 #include <algorithm>
+#include <bit>
 #include <stdexcept>
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+#include "zone_profile.hpp"
+#include <iostream>
+#endif
 
 namespace omega {
 NpcNodeGraph make_npc_node_graph(const Population& population){
@@ -164,6 +169,12 @@ NpcAiHost NpcAiController::host(SoloActorSimulation& actor){
     // N5a: the route manager and this actor's request handle; a path event
     // the manager sends (transport 1) reaches the dispatcher at once.
     h.routes=system_.routes;
+    // 134lt18: 00151d30's network branch of path ids 5 / 6 (g_IsMultiplayer, virtual +88, cNetNPCMsgs 45).
+    h.network_game=system_.network_game;h.controller_88=controller_88();
+    if(system_.network_node_reached)
+        h.network_node_reached=[this](std::int32_t node){system_.network_node_reached(actor_id_,node);};
+    if(system_.network_carrier_slot)
+        h.network_carrier_slot=[this]{return system_.network_carrier_slot(actor_id_);};
     h.unwritten_route_reads=system_.unwritten_route_reads;h.value_free_route_reads=system_.value_free_route_reads;
     h.spawned_route_policy_reads=system_.spawned_route_policy_reads;
     h.node_association_eligible=system_.node_association_eligible;
@@ -528,8 +539,36 @@ void NpcAiController::update(SoloActorSimulation& actor,float dt){
     if(remote_){remote_update(actor,dt);return;}                               // 002d5160 (132ln5h13)
     auto h=host(actor);
     const auto f=update_npc_ai(component_,dt,system_,h);
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+    const auto& controls=actor.controls();
+    const auto& navigation=actor.navigation_target();
+    const unsigned events=debug_startup_.logic(f.think,controls.desired,controls.speed,
+        navigation.enabled_30ac&&!navigation.arrived_30ad&&navigation.speed_30e0!=0.0F);
+    if(events&NpcStartupDiagnostics::first_update){
+        OMEGA_CPU_MARK("npc.start.first_update",actor_id_);
+        debug_startup_event(actor,"first_update");
+    }
+    if(events&NpcStartupDiagnostics::first_think){
+        OMEGA_CPU_MARK("npc.start.first_think",actor_id_);
+        debug_startup_event(actor,"first_think");
+    }
+    if(events&NpcStartupDiagnostics::first_move_request){
+        OMEGA_CPU_MARK("npc.start.first_move_request",actor_id_);
+        debug_startup_event(actor,"first_move_request");
+    }
+#endif
     frame_.think=f.think;
     frame_.skipped.insert(frame_.skipped.end(),f.skipped.begin(),f.skipped.end());
+}
+void NpcAiController::destroy_for_reset(SoloActorSimulation& actor){
+    if(actor.eligible())throw std::runtime_error("00148600: reset component teardown requires the deactivated actor");
+    destroy_component(actor);
+}
+void NpcAiController::destroy_for_delete(SoloActorSimulation& actor,const std::function<void()>& generator_cleanup){
+    if(actor.eligible())throw std::runtime_error("001b57c0: spawned controller teardown requires the deactivated actor");
+    if(!generator_spawned())throw std::runtime_error("00158550: spawned delete requires actor +3598");
+    if(!generator_cleanup)throw std::runtime_error("00158550: spawned delete lacks 0042df20 service");
+    destroy_component(actor,generator_cleanup);
 }
 void NpcAiController::activated(SoloActorSimulation& actor){
     if(remote_){remote_activate(actor);return;}                                // 002d40a0 (132ln5h13)
@@ -554,10 +593,35 @@ void NpcAiController::activated(SoloActorSimulation& actor){
     act.random=combat_.random;
     act.network_peers=network_hooks_.activated;                              // 134lt8
     const auto skipped=activate_npc_ai(component_,system_,h,act);
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+    if(generator_spawned()&&!component_.inactive_159&&debug_startup_.activate(actor.published_position())){
+        debug_startup_us_=zone::now_ns()/1000;
+        OMEGA_CPU_MARK("npc.start.activated",actor_id_);
+        debug_startup_event(actor,"activated");
+    }
+#endif
     if(ops&&combat_.inventory_changed)combat_.inventory_changed();
     frame_.inventory_events.insert(frame_.inventory_events.end(),inventory_events.begin(),inventory_events.end());
     frame_.skipped.insert(frame_.skipped.end(),skipped.begin(),skipped.end());
 }
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+void NpcAiController::debug_startup_event(SoloActorSimulation& actor,const char* phase){
+    const auto& controls=actor.controls();
+    const auto position=actor.published_position();
+    std::cout<<"NPC startup: actor "<<actor_id_<<" "<<phase<<" at world frame "<<actor.frame_counter()
+        <<", since activation "<<(zone::now_ns()/1000-debug_startup_us_)<<" us, mode "<<component_.mode_44
+        <<", target "<<perception_.target_id_44<<", registered thinkers "<<system_.think_list.size()
+        <<", speed "<<controls.speed<<", navigation "<<actor.navigation_target().enabled_30ac
+        <<" at "<<actor.navigation_target().speed_30e0<<", desired ("<<controls.desired[0]<<", "<<controls.desired[1]
+        <<"), position ("<<position[0]<<", "<<position[1]<<", "<<position[2]<<"), life "<<int(actor.life_state())<<"\n";
+}
+void NpcAiController::debug_observe_startup_motion(SoloActorSimulation& actor){
+    if(debug_startup_.motion(actor.published_position())){
+        OMEGA_CPU_MARK("npc.start.first_planar_motion",actor_id_);
+        debug_startup_event(actor,"first_planar_motion");
+    }
+}
+#endif
 void NpcAiController::deactivated(SoloActorSimulation& actor){
     if(remote_){remote_deactivate(actor,false);return;}                       // 002d4460 (132ln5h13)
     auto h=host(actor);
@@ -602,7 +666,7 @@ std::uint8_t NpcAiController::death_code_84(SoloActorSimulation& actor,std::uint
 }
 NpcCorpseView NpcAiController::corpse_view(SoloActorSimulation& actor) const{
     NpcCorpseView v;
-    v.life_108=actor.life_state();v.flags_141=component_.flags_141;v.root={1,actor.byte_2d(),0};
+    v.life_108=actor.life_state();v.flags_141=component_.flags_141;v.root=actor.root_bytes();
     v.pickupable_3468=actor.pickupable_3468();v.held_354c=false;v.action_114=component_.action_114;
     v.flags_3204=actor.state_words().current_3204;v.word_38=combat_.word_38?combat_.word_38():0x80U;
     v.eye_c0=combat_.eye_c0;
@@ -781,6 +845,57 @@ void NpcAiController::activate_by_radius(float radius,std::function<std::optiona
     activate_npc_by_radius(component_,radius);
     player_distance_=std::move(closest_player_distance_squared);
 }
+bool NpcAiController::receive_remote_radius_on_002d63e0(std::uint32_t word,
+    std::function<std::optional<float>()> closest_player_distance_squared){
+    if(!remote_)return false;
+    activate_npc_by_radius(component_,static_cast<float>(word)); // 002d63e0: (float)(unsigned int)a
+    if(closest_player_distance_squared)player_distance_=std::move(closest_player_distance_squared);
+    return true;
+}
+bool NpcAiController::receive_remote_radius_off_002d63e0(){
+    if(!remote_)return false;
+    deactivate_npc_by_radius(component_);
+    return true;
+}
+bool NpcAiController::receive_active_owner_method_002d63e0(std::uint8_t selector,std::uint32_t a,std::uint32_t b){
+    if(remote_||port_remote_controlled_)return false;
+    if(!npc_apply_owner_method_002d63e0(component_,selector,a,b))return false;
+    if(selector==0x08)aggressiveness_6c_=component_.aggressiveness_6c;
+    return true;
+}
+std::optional<NpcAiController::OwnerMethodRequest> NpcAiController::script_owner_method_002d63e0(
+    std::uint8_t selector,std::uint32_t a,std::uint32_t b,bool session_host){
+    if(port_remote_controlled_)throw std::runtime_error("002d63e0: cNetPlayer has no NPC owner method");
+    if(selector<0x08||selector>0x0d)throw std::runtime_error("002d63e0: owner method selector outside 0x08..0x0d");
+    // The cNetNPC wrapper arguments have already passed through their C++
+    // parameter types before cNetNPCMsgs_SendMessage promotes them to words.
+    switch(selector){
+    case 0x08:b=0;break;                                      // float bits
+    case 0x09:a=static_cast<std::uint8_t>(a);b=0;break;       // unsigned char
+    case 0x0a:a=static_cast<std::uint32_t>(static_cast<std::int32_t>(
+                  std::bit_cast<std::int8_t>(static_cast<std::uint8_t>(a))));b=0;break; // signed char
+    case 0x0b:case 0x0d:a=0;b=0;break;                        // no parameters
+    case 0x0c:a=static_cast<std::uint8_t>(a);break;           // unsigned char, signed int priority
+    default:break;
+    }
+    if(!remote_||session_host){
+        (void)npc_apply_owner_method_002d63e0(component_,selector,a,b);
+        if(selector==0x08)aggressiveness_6c_=component_.aggressiveness_6c;
+    }
+    if(!remote_)return std::nullopt;  // cNPC base method has no network send
+    return OwnerMethodRequest{selector,8,a,b,0}; // cNetNPC wrapper: +20=8, a/b raw, c=0
+}
+bool NpcAiController::receive_remote_teleport_002d3640(std::int32_t node){
+    if(!remote_)return false;
+    // 0015ddb0 indexes the node table even for negative handles. The port's
+    // graph cannot model the table's out-of-bounds address: reject it before
+    // mutating the deferred state instead of inventing a null node.
+    graph_.node(node);
+    remote_->node_208=node;
+    remote_->node_1e8=node;
+    remote_->flags_214=static_cast<std::uint8_t>(remote_->flags_214|0x04U);
+    return true;
+}
 }
 namespace omega {
 namespace {
@@ -931,6 +1046,29 @@ void NpcAiController::script_resume_movement(SoloActorSimulation& actor){
     auto h=host(actor);
     resume_npc_movement(component_,h);                                           // 00149c70 -> +158 = 0014d470
 }
+bool NpcAiController::apply_base_motion_method_002d63e0(SoloActorSimulation& actor,
+    std::uint8_t selector,std::uint32_t a,std::uint32_t b){
+    if(port_remote_controlled_)return false;
+    switch(selector){
+    case 0x10:{auto h=host(actor);npc_look_around(component_,std::bit_cast<std::int32_t>(a),h);return true;}
+    case 0x11:npc_resume_look_at(component_,std::bit_cast<std::int32_t>(a));return true;
+    case 0x12:set_npc_travel_speed(component_,std::bit_cast<float>(a));return true;
+    case 0x14:{auto h=host(actor);npc_request_action(component_,static_cast<std::uint8_t>(a),
+                  std::bit_cast<std::int32_t>(b),0.0F,h);return true;}
+    case 0x15:{auto h=host(actor);npc_stop_movement(component_,std::bit_cast<std::int32_t>(b),
+                  static_cast<float>(a),h);return true;}
+    case 0x16:{auto h=host(actor);resume_npc_movement(component_,h);return true;}
+    case 0x1a:set_npc_firing_threshold(component_,std::bit_cast<float>(a));return true;
+    default:return false;
+    }
+}
+bool NpcAiController::apply_base_look_method_002d63e0(std::uint8_t selector,std::uint64_t object,
+    std::int32_t gobj_id,float duration,std::int32_t priority){
+    if(port_remote_controlled_)return false;
+    if(selector==0x0e){npc_request_look_at(component_,object,gobj_id,priority,duration);return true;}
+    if(selector==0x0f){npc_request_facial_look(component_,object,gobj_id,priority,duration);return true;}
+    return false;
+}
 void NpcAiController::script_restrict_to_node_group(std::int32_t node){
     graph_.node(node);                                                           // 0015c120 (identity)
     npc_clear_allowed_regions(component_,graph_,node);                           // 00149500 -> +1f4 = 0014bea0
@@ -952,6 +1090,31 @@ void NpcAiController::script_activate_body_toss(bool flag){
 }
 void NpcAiController::script_set_disguise(SoloActorSimulation& actor,std::uint32_t a1){
     actor.set_disguise_3469(npc_disguise_store(actor.eligible(),actor.disguise_3469(),a1));
+}
+void NpcAiController::receive_npc_state_effect_002d63e0(SoloActorSimulation& actor,
+    std::uint8_t selector,std::uint32_t a){
+    // A LAN remote human uses a cNetPlayer controller in retail. Its vtable
+    // D_004DE530 ends at +9c; none of these NPC method slots exists on it.
+    if(port_remote_controlled_)
+        throw std::runtime_error("NPC AI: received NPC state selector on a remote-player stand-in");
+    // NetNPCMsgs 002d63e0 passes nonzero(a), not the low byte or float bits.
+    // Its virtual calls supply send=0 / silent=1 on both controller roles.
+    switch(selector){
+    case 0x18:
+        component_.flags_141=static_cast<std::uint8_t>((component_.flags_141&~0x04U)|(a?0x04U:0U));
+        return;
+    case 0x21:
+        script_set_pickupable(actor,a!=0);   // 0014a890 / 002d2f90: +3468, +141, dead/think lists
+        return;
+    case 0x39:
+        script_set_disguise(actor,a!=0);     // 0014ac90: present-actor +3469 comparison
+        return;
+    case 0x2e:
+        actor.set_invulnerable_33a4(a!=0);   // 0014a810 -> 001b8740, silent
+        return;
+    default:
+        throw std::runtime_error("NPC AI: unhosted received NPC state selector");
+    }
 }
 std::uint8_t npc_disguise_store(bool present,std::uint8_t byte_3469,std::uint32_t a1){
     const std::uint8_t cur=present?(byte_3469!=0?1:0):0;                         // 0014ac9c..0014acd8
@@ -1026,5 +1189,8 @@ void NpcAiController::script_set_mode_at_node(SoloActorSimulation& actor,std::ui
     graph_.node(node);
     auto h=host(actor);
     npc_set_mode_at_node(component_,mode,node,h);                                // 0014a4a0 -> +dc = 0014bcf0
+}
+std::uint32_t NpcAiController::script_node_gobj_id(std::int32_t node) const{
+    return graph_.node(node).id;
 }
 }

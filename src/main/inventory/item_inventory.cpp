@@ -46,25 +46,33 @@ ItemStack* ItemInventory::find(std::int32_t index) {
     return nullptr;
 }
 
-void ItemInventory::add(std::int32_t index, std::int32_t count) {
+void ItemInventory::add(std::int32_t index, std::int32_t count, bool silent) {
     if (index < 0) return;
     if (auto* stack = find(index)) {
         stack->count = wrap(static_cast<std::int64_t>(stack->count) + count);
         return;
     }
     stacks_.push_back({index, count});
+    if (!silent && network_send_)
+        network_send_(static_cast<std::int16_t>(index), static_cast<std::uint8_t>(count), true);
 }
 
-std::int32_t ItemInventory::remove(std::int32_t index, std::int32_t count) {
+std::int32_t ItemInventory::remove(std::int32_t index, std::int32_t count, bool silent) {
     if (index < 0) return 0;
     auto* stack = find(index);
     if (!stack) return 0;
+    const auto send = [&] {
+        if (!silent && network_send_)
+            network_send_(static_cast<std::int16_t>(index), static_cast<std::uint8_t>(count), false);
+    };
     if (count < stack->count) {
         stack->count = wrap(static_cast<std::int64_t>(stack->count) - count);
+        send();
         return count;
     }
     const auto held = stack->count;
     stack->count = 0;
+    send();
     return held;
 }
 

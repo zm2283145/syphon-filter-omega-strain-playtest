@@ -197,8 +197,42 @@ struct LanTransportStats {
                   stale_unreliable_dropped = 0, relayed = 0, rejected_datagrams = 0;
 };
 
+// PORT-ONLY (checkpoint 134x2): the in-level game transport the layer above (LanSession, LanDme, LanNetCore) holds.
+// Two implementations: LanTransport (below; the port-only wire of LAN_PLAY.md option M) and OriginalLanTransport
+// (original_transport.hpp: the original's rt_udp + rt_p2p wire, research/ORIGINAL_P2P_WIRE.md). One wire per game:
+// LAN games and games of port clients without the original-wire capability use LanTransport; online games hosted by a
+// port client that announced cap::OriginalWire, and every game an original client hosts, use the original wire
+// (ORIGINAL_P2P_WIRE.md section 7).
+class LanGameTransport {
+public:
+    virtual ~LanGameTransport() = default;
+    virtual void close() = 0;
+    virtual LanSendResult send(std::uint16_t recipient, std::span<const std::uint8_t> bytes, std::uint8_t flags) = 0;
+    virtual void poll(const LanTransportHandlers& handlers) = 0;
+    virtual void set_accepting_joins(bool accepting) = 0;
+    virtual void set_join_admission(std::function<bool()> admit) = 0;
+    virtual LanTransportState state() const = 0;
+    virtual bool is_host() const = 0;
+    virtual std::uint16_t local_index() const = 0;
+    virtual LanJoinError join_error() const = 0;
+    virtual const std::string& join_detail() const = 0;
+    virtual std::uint16_t local_port() const = 0;
+    virtual std::vector<std::uint16_t> clients() const = 0;
+    virtual std::string client_name(std::uint16_t client) const = 0;
+    virtual std::uint64_t session_id() const = 0;
+    virtual std::int64_t host_clock_offset_ms() const = 0;
+    // The original wire: the payloads are DME message lists {class, id, body} (LanDme then speaks the DME's class-0
+    // messages instead of its control frames); false: LanDme's own frames.
+    virtual bool original_wire() const { return false; }
+    // rt_p2p_receive_broadcasts 0x00303858 (NetISetMyClientReceiveBroadcast 0x002e1470); the port-only wire delivers
+    // every broadcast and ignores it.
+    virtual void set_receive_broadcasts(std::uint8_t) {}
+    // The original wire has no JOIN_ACK clock: AcceptClient's clock (NetResetTime 0x002dd2d8) sets the offset.
+    virtual void set_host_clock_offset_ms(std::int64_t) {}
+};
+
 // PORT-ONLY: see the file comment.
-class LanTransport {
+class LanTransport final : public LanGameTransport {
 public:
     explicit LanTransport(LanTransportConfig config);
     ~LanTransport();
@@ -208,31 +242,31 @@ public:
     bool host(std::uint16_t port);  // 0 = an ephemeral port (tests); see local_port()
     bool connect(const LanAddress& host_address);
     bool connect(std::uint32_t ip, std::uint16_t port) { return connect(LanAddress{ip, port}); }
-    void close();  // BYE to every link; no on_leave for the local side
+    void close() override;  // BYE to every link; no on_leave for the local side
 
-    LanSendResult send(std::uint16_t recipient, std::span<const std::uint8_t> bytes, std::uint8_t flags);
-    void poll(const LanTransportHandlers& handlers);
+    LanSendResult send(std::uint16_t recipient, std::span<const std::uint8_t> bytes, std::uint8_t flags) override;
+    void poll(const LanTransportHandlers& handlers) override;
 
     // Host: whether new joins are accepted (false -> JOIN_NAK InProgress).
-    void set_accepting_joins(bool accepting) { accepting_joins_ = accepting; }
+    void set_accepting_joins(bool accepting) override { accepting_joins_ = accepting; }
     // Host (134eq1 batch 2): the game's own answer to a join that passed the other checks, as the original's host
     // answers the Medius server's join (Callback_ServerJoinGame 004451b0 -> 0042b5d0): false -> JOIN_NAK InProgress.
     // Unset (no level running: the front end's lobby) admits.
-    void set_join_admission(std::function<bool()> admit) { join_admission_ = std::move(admit); }
+    void set_join_admission(std::function<bool()> admit) override { join_admission_ = std::move(admit); }
 
-    LanTransportState state() const { return state_; }
-    bool is_host() const { return state_ == LanTransportState::Hosting; }
-    std::uint16_t local_index() const { return local_index_; }
-    LanJoinError join_error() const { return join_error_; }
-    const std::string& join_detail() const { return join_detail_; }  // a JOIN_NAK Refused's text (132md5)
-    std::uint16_t local_port() const;
-    std::vector<std::uint16_t> clients() const;  // connected client indices other than the local one
-    std::string client_name(std::uint16_t client) const;
+    LanTransportState state() const override { return state_; }
+    bool is_host() const override { return state_ == LanTransportState::Hosting; }
+    std::uint16_t local_index() const override { return local_index_; }
+    LanJoinError join_error() const override { return join_error_; }
+    const std::string& join_detail() const override { return join_detail_; }  // a JOIN_NAK Refused's text (132md5)
+    std::uint16_t local_port() const override;
+    std::vector<std::uint16_t> clients() const override;  // connected client indices other than the local one
+    std::string client_name(std::uint16_t client) const override;
     // Host (132md5): the join extension a connected client sent in its JOIN_REQ (empty: none).
     std::vector<std::uint8_t> client_extension(std::uint16_t client) const;
-    std::uint64_t session_id() const { return session_id_; }
+    std::uint64_t session_id() const override { return session_id_; }
     // Client: the host clock minus the local clock at JOIN_ACK (the shared session clock of §6 item 4).
-    std::int64_t host_clock_offset_ms() const { return host_clock_offset_ms_; }
+    std::int64_t host_clock_offset_ms() const override { return host_clock_offset_ms_; }
     const LanTransportStats& stats() const { return stats_; }
 
 private:

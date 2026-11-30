@@ -3,6 +3,7 @@
 #include "water_effects.hpp"
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace omega {
 namespace {
@@ -29,7 +30,7 @@ constexpr float shock_speed=150.0F;         // 0048a9b0
 constexpr float milliseconds=1000.0F;       // 0021a600 (lui 0x447a)
 }
 
-BlastResult prepare_blast(const BlastRequest& r,std::span<const BlastObject> registry){
+BlastResult prepare_blast(const BlastRequest& r,std::span<const BlastObject> registry,bool dead_ok){
     check(r.strength);check(r.inner);check(r.outer);
     BlastResult result;
     RootVector P{0.0F,0.0F,0.0F,1.0F};                                       // 0021a300..0021a30c
@@ -48,9 +49,10 @@ BlastResult prepare_blast(const BlastRequest& r,std::span<const BlastObject> reg
         if(!(o.byte_2d&&o.byte_2c&&!o.byte_2e))continue;                     // 0021a410..0021a450
         const bool owned=o.controller_player_54.value_or(false)?o.byte_14:source_owned;   // 0021a458..0021a4a0
         if(!owned)continue;
-        if(trunc_word(o.health_40)<=0)continue;                              // 0021a4a8 (solo: 005721c8 clear)
+        if(trunc_word(o.health_40)<=0&&dead_ok)continue;                      // 0021a4c0..0021a4dc (solo or host)
+        const auto position=o.read_position_e4?o.read_position_e4():o.position_e4; // +e4 only past all gates
         RootVector v{};
-        for(std::size_t i=0;i<4;++i)v[i]=sub(o.position_e4[i],P[i]);          // vsub.xyzw
+        for(std::size_t i=0;i<4;++i)v[i]=sub(position[i],P[i]);               // vsub.xyzw
         // vmul.xyz, then ACC = x (vf0.w * x), + y, + z; VU SQRT.
         const float squared=add(add(mul(v[0],v[0]),mul(v[1],v[1])),mul(v[2],v[2]));
         const float d=check(vu::sqrt(squared));
@@ -106,9 +108,18 @@ ActorDamageInput blast_actor_damage_input(const ExplosionDamageCall& call,std::u
 
 ExplosionWorld::ExplosionWorld(BlastObjects& objects,ScriptScheduler& events):objects_(objects),events_(events){}
 
-BlastResult ExplosionWorld::blast(const BlastRequest& request){
+void ExplosionWorld::set_network_send(bool multiplayer,std::function<void(const BlastRequest&)> send){
+    multiplayer_=multiplayer;network_send_=std::move(send);
+}
+
+BlastResult ExplosionWorld::blast(const BlastRequest& request,bool quiet){
+    if(multiplayer_&&!quiet&&!request.quiet){
+        if(!request.source)throw std::runtime_error("0021a200: network blast without a source GOBJ");
+        if(!network_send_)throw std::runtime_error("0021a200: network blast sender is not hosted");
+        network_send_(request);                                               // 0021a218..0021a2f8, before flash
+    }
     const auto registry=objects_.registry();
-    auto result=prepare_blast(request,registry);
+    auto result=prepare_blast(request,registry,!multiplayer_||session_host_);
     flashes_.push_back(result.flash);
     for(const auto& e:result.events)                                         // 003ea1d0 (0055a2f8 is 0: queued)
         events_.enqueue(e.delay_ms_0,[this,e]{

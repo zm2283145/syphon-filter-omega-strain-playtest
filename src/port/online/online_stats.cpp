@@ -222,6 +222,20 @@ void StatsStore::load() {
     }
 }
 
+void StatsStore::forget(std::uint32_t id) {
+    records_.erase(id);
+    const auto clear_host = [id](StatsBlob& blob) {
+        if (u32(blob, 0xec) == id) std::fill_n(blob.begin() + 0xec, 4, 0);
+    };
+    for (auto& [account, record] : records_) clear_host(record.blob);
+    for (auto& result : results_) {
+        if (result.host == id) result.host = 0;
+        std::erase_if(result.players, [id](const GameResultPlayer& p) { return p.account == id; });
+        for (auto& p : result.players) { clear_host(p.entry); clear_host(p.final); }
+    }
+    std::erase_if(results_, [](const GameResult& r) { return r.players.empty(); });
+}
+
 void StatsStore::save() const {
     if (file_.empty()) return;
     std::ostringstream out;

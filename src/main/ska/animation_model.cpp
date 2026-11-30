@@ -110,22 +110,25 @@ void AnimationModel::write_node_locals(const SkeletonDefinition& skeleton,std::s
     ModelOperation guard(operation_active_,stepping_);
     if(player_.pose.bones.size()+1!=skeleton.bones.size()||rows.size()>skeleton.bones.size())
         throw std::runtime_error("Node local write outside the model's skeleton");
-    auto next=player_;
+    std::vector<std::array<float,16>> locals;
+    locals.reserve(skeleton.bones.size());
+    locals.push_back(player_.root_local);
+    for(const auto& bone:player_.pose.bones)locals.push_back(bone.local);
     for(std::size_t k=0;k<rows.size();++k){
         if(!rows[k])continue;
         for(const float f:*rows[k])if(!::omega::float_bits::finite(f))throw std::runtime_error("Nonfinite node local rows");
-        if(k&&next.pose.bones[k-1].bone_index!=k)throw std::runtime_error("Node local write: pose bone order differs from the skeleton");
-        auto& local=k?next.pose.bones[k-1].local:next.root_local;
-        std::copy(rows[k]->begin(),rows[k]->end(),local.begin());
+        if(k&&player_.pose.bones[k-1].bone_index!=k)throw std::runtime_error("Node local write: pose bone order differs from the skeleton");
+        std::copy(rows[k]->begin(),rows[k]->end(),locals[k].begin());
     }
     if(root_translation){
         for(const float f:*root_translation)if(!::omega::float_bits::finite(f))throw std::runtime_error("Nonfinite node 0 translation");
-        std::copy(root_translation->begin(),root_translation->end(),next.root_local.begin()+12);
+        std::copy(root_translation->begin(),root_translation->end(),locals[0].begin()+12);
     }
-    std::vector<std::array<float,16>> locals{next.root_local};
-    for(const auto& bone:next.pose.bones)locals.push_back(bone.local);
-    next.world=skeleton_world_pose(skeleton,locals);
-    player_=std::move(next);
+    auto world=skeleton_world_pose(skeleton,locals);
+    // Nothing below can reject; unrelated animation state needs no transaction copy.
+    player_.root_local=locals[0];
+    for(std::size_t k=1;k<locals.size();++k)player_.pose.bones[k-1].local=locals[k];
+    player_.world.swap(world);
 }
 void AnimationModel::clear() {
     ModelOperation guard(operation_active_,stepping_);
@@ -260,13 +263,38 @@ void AnimationModel::update_actor_curves(AnimationRotationCurveState& heading,Ac
 }
 void AnimationModel::step(const AnimationGraph& graph,const SkeletonDefinition& skeleton,
     const AnimationClipBank& clips,float elapsed,const RootMotionConstraint& constraint) {
+    step_frame<false>(graph,skeleton,clips,elapsed,constraint);
+}
+void AnimationModel::step_staged(const AnimationGraph& graph,const SkeletonDefinition& skeleton,
+    const AnimationClipBank& clips,float elapsed,const RootMotionConstraint& constraint) {
+    step_frame<true>(graph,skeleton,clips,elapsed,constraint);
+}
+template<bool staged>
+void AnimationModel::step_frame(const AnimationGraph& graph,const SkeletonDefinition& skeleton,
+    const AnimationClipBank& clips,float elapsed,const RootMotionConstraint& constraint) {
     ModelOperation guard(operation_active_,stepping_,true);
     if(!::omega::float_bits::finite(elapsed)||elapsed<=0) throw std::runtime_error("Animation model elapsed time must be finite and positive");
-    std::vector<AnimationChannel> draft_channels;
-    draft_channels.reserve(channels_.size());
-    for(const auto& channel:channels_) draft_channels.push_back(channel.clone_for_transaction());
-    auto draft_player=player_;auto draft_controller=controller_;
-    std::vector<std::size_t> completed;
+    auto&& draft_channels=[&]()->decltype(auto){
+        if constexpr(staged)return (channels_);
+        else {
+            std::vector<AnimationChannel> channels;channels.reserve(channels_.size());
+            for(const auto& channel:channels_)channels.push_back(channel.clone_for_transaction());
+            return channels;
+        }
+    }();
+    auto&& draft_player=[&]()->decltype(auto){
+        if constexpr(staged)return (player_);
+        else return AnimationPlayerState(player_);
+    }();
+    auto&& draft_controller=[&]()->decltype(auto){
+        if constexpr(staged)return (controller_);
+        else return AnimationController(controller_);
+    }();
+    auto&& completed=[&]()->decltype(auto){
+        if constexpr(staged)return (completed_);
+        else return std::vector<std::size_t>{};
+    }();
+    completed.clear();
     for(std::size_t i=0;i<draft_channels.size();++i) {
         if(draft_channels[i].step(elapsed)) completed.push_back(i);
         draft_player.graph.channels[i]=draft_channels[i].state().current;
@@ -286,8 +314,10 @@ void AnimationModel::step(const AnimationGraph& graph,const SkeletonDefinition& 
         };
     };
     const MotionDeliveryHooks delivery{wrap(delivery_.immediate),wrap(delivery_.enqueue)};
-    update_animation_controller(draft_controller,draft_player,graph,skeleton,clips,elapsed,constraint,delivery);
-    channels_=std::move(draft_channels);player_=std::move(draft_player);
-    controller_=std::move(draft_controller);completed_=std::move(completed);
+    detail::update_animation_controller_staged(draft_controller,draft_player,graph,skeleton,clips,elapsed,constraint,delivery);
+    if constexpr(!staged){
+        channels_=std::move(draft_channels);player_=std::move(draft_player);
+        controller_=std::move(draft_controller);completed_=std::move(completed);
+    }
 }
 }

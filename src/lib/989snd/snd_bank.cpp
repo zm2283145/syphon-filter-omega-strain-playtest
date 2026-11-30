@@ -1769,6 +1769,17 @@ std::uint32_t BankEngine::effect_find(std::uint32_t h, std::uint32_t m) const { 
     return e;
 }
 
+bool BankEngine::effect_available() const {
+    for(std::uint32_t i=0;i<0x40;++i)if(!(r32(effects+i*0x24)&1))return true;
+    return false;
+}
+std::uint32_t BankEngine::lease_effect() { return effect_alloc(); }
+void BankEngine::release_effect_lease(std::uint32_t record) {
+    if(record<effects||record>=effects+0x40*0x24||(record-effects)%0x24)
+        throw std::runtime_error("989snd: invalid host effect lease");
+    w32(record,r32(record)&~1U); // ea8c: release occupancy, retain record bytes
+}
+
 std::uint32_t BankEngine::effect_alloc() {  // e9fc
     for (std::uint32_t i = 0; i < 0x40; ++i) {
         const auto e = effects + i * 0x24;

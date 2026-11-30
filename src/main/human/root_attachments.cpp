@@ -72,29 +72,45 @@ RootAttachmentWorld RootAttachments::snapshot(RootAttachmentId id){
     return {base,n.cached.motion,n.cached.pose};
 }
 RootAttachmentWorld RootAttachments::world(RootAttachmentId id){
-    (void)node(id);auto next=*this;const auto result=next.snapshot(id);*this=std::move(next);return result;
+    // Unparented getters do not write caches; no transaction copy is needed.
+    if(!node(id).parent)return snapshot(id);
+    auto next=*this;const auto result=next.snapshot(id);*this=std::move(next);return result;
 }
 RootParentTransform RootAttachments::world_placement(RootAttachmentId id){
-    (void)node(id);auto next=*this;const auto result=next.placement(id);*this=std::move(next);return result;
+    const auto& selected=node(id);
+    if(!selected.parent)return base(selected);
+    if(!selected.local.dirty_transform)return selected.cached.placement;
+    auto next=*this;const auto result=next.placement(id);*this=std::move(next);return result;
 }
 RootParentTransform RootAttachments::world_pose(RootAttachmentId id){
-    (void)node(id);auto next=*this;auto& selected=next.nodes_[id];
+    const auto& selected=node(id);
     if(!selected.parent&&selected.external)return pose_world(selected.local,*selected.external);
     if(!selected.parent)return {selected.local.pose_orientation,selected.local.pose_position};
-    if(selected.local.dirty_pose){
-        const auto parent=next.placement(*selected.parent);
-        selected.cached.pose=pose_world(selected.local,parent);
-        selected.local.dirty_pose=false;
-    }
-    const auto result=selected.cached.pose;*this=std::move(next);return result;
+    if(!selected.local.dirty_pose)return selected.cached.pose;
+    auto next=*this;auto& candidate=next.nodes_[id];
+    const auto parent=next.placement(*candidate.parent);
+    candidate.cached.pose=pose_world(candidate.local,parent);
+    candidate.local.dirty_pose=false;
+    const auto result=candidate.cached.pose;*this=std::move(next);return result;
 }
 void RootAttachments::set_local(RootAttachmentId id,const RootAnimationState& local){
-    (void)node(id);validate(local);auto next=*this;next.nodes_[id].local=local;
+    (void)node(id);validate(local);
+    if(nodes_[id].children.empty()){
+        auto& state=nodes_[id].local;state=local;
+        state.dirty_transform=state.dirty_motion=state.dirty_pose=true;return;
+    }
+    auto next=*this;next.nodes_[id].local=local;
     auto& state=next.nodes_[id].local;state.dirty_transform=state.dirty_motion=state.dirty_pose=true;
     next.invalidate_children(id);*this=std::move(next);
 }
 void RootAttachments::set_world_position(RootAttachmentId id,const RootVector& position){
-    (void)node(id);auto next=*this;auto& selected=next.nodes_[id];
+    const auto& original=node(id);
+    if(!original.parent&&original.children.empty()){
+        auto local=original.local;
+        set_root_world_position(local,position,original.external?&*original.external:nullptr);
+        validate(local);nodes_[id].local=local;return;
+    }
+    auto next=*this;auto& selected=next.nodes_[id];
     const auto parent=selected.parent?std::optional<RootParentTransform>{next.placement(*selected.parent)}:selected.external;
     set_root_world_position(selected.local,position,parent?&*parent:nullptr);
     validate(selected.local);next.invalidate_children(id);*this=std::move(next);
@@ -110,7 +126,14 @@ void RootAttachments::set_children_offset(RootAttachmentId parent,const RootPare
     *this=std::move(next);
 }
 void RootAttachments::set_world_placement(RootAttachmentId id,const RootParentTransform& placement_value,bool reset_counter){
-    (void)node(id);auto next=*this;auto& selected=next.nodes_[id];
+    const auto& original=node(id);
+    if(!original.parent&&original.children.empty()){
+        auto local=original.local;
+        set_root_world_placement(local,placement_value,original.external?&*original.external:nullptr);
+        validate(local);if(reset_counter)local.normalization_counter=0;
+        nodes_[id].local=local;return;
+    }
+    auto next=*this;auto& selected=next.nodes_[id];
     const auto parent=selected.parent?std::optional<RootParentTransform>{next.placement(*selected.parent)}:selected.external;
     set_root_world_placement(selected.local,placement_value,parent?&*parent:nullptr);
     validate(selected.local);next.invalidate_children(id);
@@ -118,7 +141,14 @@ void RootAttachments::set_world_placement(RootAttachmentId id,const RootParentTr
     *this=std::move(next);
 }
 void RootAttachments::set_world_orientation(RootAttachmentId id,const RootVector& orientation,bool reset_counter){
-    (void)node(id);auto next=*this;auto& selected=next.nodes_[id];
+    const auto& original=node(id);
+    if(!original.parent&&original.children.empty()){
+        auto local=original.local;
+        set_root_world_orientation(local,orientation,original.external?&*original.external:nullptr);
+        validate(local);if(reset_counter)local.normalization_counter=0;
+        nodes_[id].local=local;return;
+    }
+    auto next=*this;auto& selected=next.nodes_[id];
     const auto parent=selected.parent?std::optional<RootParentTransform>{next.placement(*selected.parent)}:selected.external;
     set_root_world_orientation(selected.local,orientation,parent?&*parent:nullptr);
     validate(selected.local);next.invalidate_children(id);

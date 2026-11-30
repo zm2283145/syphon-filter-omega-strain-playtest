@@ -7,6 +7,7 @@
 #include "gamepad_device.hpp"
 #include "vita_file.hpp"
 #include "vita_pad_map.hpp"
+#include "cpu_capture.hpp"
 
 #include <psp2/ctrl.h>
 #include <psp2/touch.h>
@@ -66,8 +67,10 @@ GamepadDevice::~GamepadDevice() = default;
 std::optional<GamepadDevice::Reading> GamepadDevice::read() {
     SceCtrlData ctrl{};
     if (sceCtrlPeekBufferPositive(0, &ctrl, 1) < 1) return std::nullopt;
+    const bool capture_chord = cpu_capture::input_frame(ctrl.buttons);
     VitaPadInput in;
     in.buttons = ctrl.buttons;
+    if (capture_chord) in.buttons &= ~(SCE_CTRL_LTRIGGER | SCE_CTRL_SELECT);
     in.lx = ctrl.lx;
     in.ly = ctrl.ly;
     in.rx = ctrl.rx;

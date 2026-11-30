@@ -123,6 +123,26 @@ WeaponReticleList build_weapon_reticles(WeaponDatabase& db){
     return list;
 }
 
+void resolve_weapon_particle_resources(WeaponDatabase& db,
+    const std::function<std::int32_t(const std::string&)>& request){
+    const auto name_at=[](const WeaponRecord& record,std::size_t offset){
+        std::string name;
+        for(;offset<record.bytes.size();++offset){
+            if(record.bytes[offset]==0)return name;
+            name.push_back(static_cast<char>(record.bytes[offset]));
+        }
+        throw std::runtime_error("Weapon particle resource name runs past the record");
+    };
+    for(std::size_t i=0;i<db.size();++i){
+        auto& record=db.mutable_record(static_cast<std::int32_t>(i));
+        const auto model=name_at(record,0x120);
+        if(!model.empty()&&model.find(".skl")==std::string::npos&&model.find(".SKL")==std::string::npos)
+            record.set_word(0x134,request(model));
+        const auto impact=name_at(record,0xe0);
+        record.set_word(0xd8,same_reticle(impact,"na")?-1:request(impact));
+    }
+}
+
 std::uint8_t weapon_slot_of_class(std::uint8_t weapon_class){
     static constexpr std::array<std::uint8_t,10> table{0,1,2,0,1,3,6,7,4,5};   // 00489d60
     if(weapon_class>=table.size())throw std::runtime_error("Weapon class outside the 00489d60 slot table");

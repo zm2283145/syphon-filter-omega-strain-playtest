@@ -71,6 +71,7 @@ struct NpcPathFollower {
     RootVector target_00{};          // current target point
     RootVector direction_10{};       // unit segment direction (w kept from the difference)
     RootVector saved_20{};           // saved point (hold node position)
+    RootVector save_destination_30{};
     float remaining_40{},segment_44{};
     std::int32_t index_48{};         // route index (counts down; not written by the constructor)
     std::int32_t hold_4c{-1},current_50{-1},previous_54{-1},field_58{-1},destination_5c{-1};
@@ -78,6 +79,7 @@ struct NpcPathFollower {
     // (written by the locomotion producer), 3 path ended, 4 arrival edge, 5
     // arrival latch, 6 not yet started; bit 7 is kept.
     std::uint8_t flags_60{};
+    std::array<std::uint8_t,15> transfer_padding_61{};
     // +74: the route buffer (npc_route.hpp), null until 00160f60 allocates it.
     std::shared_ptr<NpcRouteBuffer> route_74;
     std::int32_t capacity_78{};      // the constructor's 100 (route buffer size)

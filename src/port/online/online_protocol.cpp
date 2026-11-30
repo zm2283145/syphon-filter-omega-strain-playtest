@@ -48,11 +48,11 @@ std::optional<Platform> parse_platform(std::string_view name) {
 }
 
 Platform this_platform() {
-#if defined(OMEGA_PLATFORM_VITA)
+#if defined(__vita__) || defined(OMEGA_PLATFORM_VITA)
     return Platform::Vita;
 #elif defined(OMEGA_PLATFORM_PS4)
     return Platform::Ps4;
-#elif defined(OMEGA_PLATFORM_PS5)
+#elif defined(OMEGA_PS5) || defined(OMEGA_PLATFORM_PS5)
     return Platform::Ps5;
 #elif defined(OMEGA_PLATFORM_SWITCH)
     return Platform::Switch;
@@ -166,8 +166,52 @@ std::string ExtReader::str() {
     return out;
 }
 
+std::string_view this_platform_os() {
+#if defined(__vita__)
+    return "vita";
+#elif defined(OMEGA_PS5)
+    return "ps5";
+#elif defined(_WIN32)
+    return "windows";
+#elif defined(__linux__)
+    return "linux";
+#elif defined(__APPLE__)
+    return "macos";
+#else
+    return "";
+#endif
+}
+
+namespace {
+bool valid_hello_os(std::string_view os) {
+    if (os.empty() || os.size() > kMaxHelloOs) return false;
+    for (const unsigned char ch : os)
+        if (!(std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.')) return false;
+    return true;
+}
+}  // namespace
+
 std::vector<std::uint8_t> encode_hello(const HelloInfo& h) {
-    return ExtWriter().u32(kHelloMagic).u16(h.protocol).u8(static_cast<std::uint8_t>(h.platform)).u32(h.build).u32(h.caps).bytes();
+    ExtWriter w;
+    w.u32(kHelloMagic).u16(h.protocol).u8(static_cast<std::uint8_t>(h.platform)).u32(h.build).u32(h.caps);
+    if (valid_hello_os(h.os)) w.str(h.os);  // 134web1: absent when empty (the older body, byte for byte)
+    return w.bytes();
+}
+
+std::string platform_label(ClientKind kind, bool helloed, Platform platform, std::string_view os) {
+    if (kind == ClientKind::Original) return "PS2 (original disc)";
+    if (!helloed || os.empty()) return "port (unknown)";
+    if (os == "windows") return "PC (Windows)";
+    if (os == "linux") return "PC (Linux)";
+    if (os == "macos") return "PC (macOS)";
+    if (os == "vita") return "PS Vita";
+    if (os == "ps5") return "PS5";
+    switch (platform) {
+    case Platform::Pc: return "PC (" + std::string(os) + ")";
+    case Platform::Ps4: return "PS4";
+    case Platform::Switch: return "Switch";
+    default: return "port (" + std::string(os) + ")";
+    }
 }
 
 std::optional<HelloInfo> decode_hello(std::span<const std::uint8_t> body) {
@@ -179,6 +223,10 @@ std::optional<HelloInfo> decode_hello(std::span<const std::uint8_t> body) {
     h.build = r.u32();
     h.caps = r.u32();
     if (!r.ok()) return std::nullopt;
+    if (!r.at_end()) {  // 134web1: the optional os text; a malformed one is dropped, the hello still counts
+        std::string os = r.str();
+        if (r.ok() && valid_hello_os(os)) h.os = std::move(os);
+    }
     return h;
 }
 

@@ -109,6 +109,7 @@ inline constexpr std::uint32_t npc_script_waypoint_reached=0x004ff288,npc_script
 
 struct NpcAiComponent {
     std::int32_t mode_44{},requested_48{},priority_4c{};std::uint8_t pending_50{1};   // 0016e170
+    std::array<std::uint8_t,3> transfer_padding_51{};
     float skill_38{1.0F};                                     // +38 (0022f2d0, SetSkill)
     std::int32_t team_54{4};                                  // +54 (0016f5b0: 4 when the actor has no player component; SetTeam)
     std::uint8_t quiet_5c{};                                  // +5c: no Activated notification (0016f1c0)
@@ -138,6 +139,7 @@ struct NpcAiComponent {
     // MoveToNode 0014be50). The constructor does not write it; both requests
     // of mode 7 do before it can be entered (natively -1).
     std::int32_t object_f4{-1};
+    std::array<std::uint8_t,8> transfer_padding_f8{};
     // +f0: the carry-body node index (0014bd60, CarryBodyToNode; Checkpoint
     // 132zf9). Written with +f4 before mode 8 (00153150) can be entered.
     std::int32_t carry_node_f0{-1};
@@ -161,6 +163,9 @@ struct NpcAiComponent {
     // sets bits 2, 4 and 5 and clears 6 and 7 (0x34); bits 0, 1 and 3 keep
     // the allocated block's previous content (NpcAiController takes 0).
     std::uint8_t flags_141{};
+    std::array<std::uint8_t,2> transfer_padding_142{};
+    float report_to_hit_threshold_144{2.0F};                 // 00158bc0; transferred with controller +60..+14f
+    std::array<std::uint8_t,8> transfer_padding_148{};
     float timer_154{};
     std::uint8_t contact_158{},inactive_159{1};
     std::uint8_t occupied_hotbox_1b4{};                       // +1b4 non-null
@@ -350,6 +355,14 @@ struct NpcAiSystem {
     // SetMaxActiveNpcCount (00149450 -> 0014b340) stores it and ignores its
     // receiver.
     std::int32_t max_active_npc_count{4};
+    // 134lt18: g_IsMultiplayer (005721c8) as 00151d30's path ids 5 / 6 read it, and their cNetNPCMsgs_SendMessage(npc
+    // gobj, 45, 4, node) 002d7290 (len 4: every peer; PORT-ONLY boundary: the play's LanNetCore sends it for the actor's
+    // key). Unset outside a network game.
+    bool network_game{};
+    std::function<void(std::uint32_t actor_id,std::int32_t node)> network_node_reached;
+    // 134lt18: 0014bff0's carried body in a network game: the first player slot i (cNetObj_GetPlayer(i), i = 0..3, the
+    // client index) whose transport +3478 is this actor (nullopt: none). PORT-ONLY boundary: the play answers.
+    std::function<std::optional<std::int32_t>(std::uint32_t actor_id)> network_carrier_slot;
     // The dead list 004ea370: components appended by the death notice
     // 0014f680 (0014ab90) when their actor is present.
     std::vector<NpcDeadListEntry> dead_list;
@@ -417,6 +430,14 @@ struct NpcAiHost {
     // 134lt15: the path follower's cNetPathMsg send (NpcPathHost::network_path), set for an NPC of this console
     // (+14) in a network game.
     std::function<void(const NpcRouteBuffer&)> network_path;
+    // 134lt18: 00151d30's network game branch of path ids 5 / 6: g_IsMultiplayer (NpcAiSystem::network_game), the
+    // controller's IsLocalControlled (virtual +88: 001489c0 answers 1 on the AI controller, 002d2a80 2 on the remote
+    // one, whose 002d4ff0 passes path messages on to 00151d30) and the cNetNPCMsgs 45 send of the node's index.
+    bool network_game{};
+    std::uint8_t controller_88{1};
+    std::function<void(std::int32_t node)> network_node_reached;
+    // 134lt18: 0014bff0's carried body: NpcAiSystem::network_carrier_slot for this actor.
+    std::function<std::optional<std::int32_t>()> network_carrier_slot;
     // 132ln5h13: the remote NPC controller 0x004de2a0 (002d6030; npc_remote.hpp) answers 0014bff0's virtual calls
     // on the controller from its own fields: +d8 002d3480 the speed +200, +a4 002d2bd0 (1 while +200 > 1e-6), +a8
     // 002d2b50 (0: no look entry 2), +b4 002d3ff0 / +ac 002d4030 (the cNetHuman linked and its +0x20) and +b0
@@ -425,6 +446,9 @@ struct NpcAiHost {
         float speed_200{};
         bool aiming_20{};
         RootVector aim_point_10{};
+        // 134sw1: 0014bff0's movement mode 0 for an NPC that is not local in a network game (decomp cNPC_UpdateMovement:
+        // !g_IsMultiplayer || IsLocal() false): the yaw is its cNetHuman's rotZ (+3584 +40; 0 without the block).
+        float heading_40{};
     };
     std::optional<RemoteVirtuals> remote;
     // N5a (npc_route.hpp): the route manager 004ed9b0 and this actor's
@@ -579,6 +603,12 @@ void npc_remove_weapon(NpcAiComponent& c,std::int32_t item,WeaponInventoryOps& i
 // ResumeAITravelSpeed 00149d70 -> +144 = 00149da0: +64 = 0.
 void npc_resume_ai_aiming(NpcAiComponent& c);
 void npc_set_aim_subtarget(NpcAiComponent& c,std::int8_t subtarget);
+// 002d63e0's active IsNPC switch, selectors 0x08..0x0d. Payload words are
+// still raw packet words; 0x08 bit-casts float, 0x09/0x0c narrow to U8,
+// 0x0a narrows to S8, and 0x0c takes b as a signed priority.
+// This is only the base cNPC effect; it sends no cNetNPCMsgs packet.
+bool npc_apply_owner_method_002d63e0(NpcAiComponent& c,std::uint8_t selector,
+    std::uint32_t a,std::uint32_t b=0);
 void npc_resume_ai_travel_speed(NpcAiComponent& c);
 // 00149d50: travel speed of eTravelSpeed (table 00489dd0: Stand 0, Walk 0.1, Jog 0.5, Run 0.9).
 float npc_travel_speed(std::uint8_t speed_enum);

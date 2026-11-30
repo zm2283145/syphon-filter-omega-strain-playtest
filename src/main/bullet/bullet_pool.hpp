@@ -19,7 +19,7 @@
 // weapons (record +c4 > 0: 00277388..002774dc, the effect 00232460, the blast
 // 0021a200 at 002774a4 and the scorch decal 002797c0) and the hold block's
 // effect 00232460 (record +d8 != -1) run. A nonnegative tracer-particle
-// resource still throws because no retail image writer produces one.
+// resource is resolved by the weapon level loader and hosted below.
 #include "bullet_hit.hpp"
 #include "bullet_impact.hpp"
 #include "explosion.hpp"
@@ -125,7 +125,19 @@ struct BulletBlastCall {
     bool operator==(const BulletBlastCall&) const=default;
 };
 
+struct BulletTracerScale {float minimum{0.4F},maximum{3.0F};std::int32_t power{2};};
+struct BulletTracerHost {
+    std::function<std::uint64_t(std::int32_t,const ShotFrame&,float)> create;
+    std::function<void(std::uint64_t,float)> scale;
+    std::function<void(std::uint64_t,const ShotFrame&,float)> update;
+    std::function<void(std::uint64_t)> stop;
+    std::function<bool(std::uint64_t)> busy;
+    std::function<void(std::uint64_t)> destroy;
+    std::function<BulletTracerScale()> scale_parameters;
+};
+
 struct BulletPoolHost {
+    BulletTracerHost tracer;
     // 00148290(LOS, out, query, start, displacement, excluded object, 0, 0,
     // 0x10, 0x80, 00504030, 1): required mask 0, excluded mask 0x10, then a
     // second pass over 0x80 (water) surfaces (003c4a80) that is not native: a
@@ -169,6 +181,7 @@ struct BulletRecord {
     std::int32_t tracer_texture_11c{-1};         // *00236f20(0x1a), stored by 00277cf8..00277d2c
     std::uint8_t tracer_phase_140{};             // cBullet::sUvSets qword: 0,4,8,12
     std::int32_t item_148{};
+    std::uint64_t tracer_110{};
 };
 
 class BulletPool {

@@ -23,7 +23,7 @@
 #include <iostream>
 #include <stdexcept>
 
-extern "C" unsigned int _newlib_heap_size_user __attribute__((weak));   // vita_main.cpp's 192 MB
+extern "C" unsigned int _newlib_heap_size_user __attribute__((weak));
 
 namespace omega {
 

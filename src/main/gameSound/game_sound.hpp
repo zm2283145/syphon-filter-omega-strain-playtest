@@ -45,7 +45,7 @@ struct GameSoundResource {
     std::string name_4;       // 128 bytes (0036e1b0's strncpy); untouched by 0036e5d0
     std::uint32_t word_88{}, word_8c{}, word_90{}; // zeroed by 0036e5d0 (0003ebef0)
     std::uint8_t loaded_94{}; // set when the asynchronous load (003eae60) completes
-    std::int32_t hog_98{};    // the HOG (GameSoundManager id, 1-based; 0 none)
+    std::int32_t hog_98{};    // host HOG identity (GameSoundManager: 1-based id; 0 none)
 };
 
 // The 001ca210 request record (the message payload at +30) and a slot's
@@ -126,6 +126,8 @@ public:
     virtual bool multiplayer_5721c8() = 0;
     virtual bool authority_5721c0() { return true; }
     virtual bool local_player_14(std::uint32_t) { return true; }
+    // 003c9420: flag-4 network clone before the local queued delivery.
+    virtual void broadcast_sound(const GameSoundMessage&) {}
     virtual void send_player_music(std::uint32_t owner, std::string_view name, bool stop);
     virtual std::uint32_t output_mode_4ffd2c_14() = 0;               // *(*(004ffd2c) + 14)
     virtual GameSoundHog open_hog_3f96e0(const std::string& path) = 0;
@@ -156,6 +158,14 @@ public:
     // The cNetObj receiver callbacks 0020edd0 / 0020e8b0 queue the reconstructed
     // message with +20 = 1 on the addressed console.
     void receive_player_music(std::string_view name, bool stop);
+    // 134x3d: any record another console sent (the receives 0020edd0 / 0020e8b0, DEFINE_QUEUE_TWO_MEMBER_MSG): the stack
+    // message built by func_0020F060 (PLAY, class *004f53c8: the record's type and name, the owner nGobjManager_LookupGOBJ
+    // of the record's +24 when nonzero (its +c, else -1), +180 the priority, +186 the record's +28) or by
+    // cStopSoundMsg_ctor_netStopSoundMsgR 0020eab0 (STOP, class *004f53d8: type, name, no owner, +180 the priority,
+    // +186 0; the record's +24 byte goes to the message's +1c0), the position zero, queued to g_Game (003c9350) for
+    // cGameSound_HandleMessage 001c9d00 -> PlaySound / StopSound. owner: the looked-up object (0: none).
+    void receive_net_sound(bool stop, std::int32_t type, std::string_view name, std::int32_t priority, std::uint32_t owner,
+                           std::uint8_t flags);
     // 001c6d00(type, name, owner): PlaySnd's worker (type 4: a quip message, else a play message).
     void play_sound(std::int8_t type, std::string_view name, std::uint32_t owner);
     // 001c6ea0(type, name): PlaySnd(type, name)'s worker (001c7310; checkpoint 132sx12). It builds the message twice
@@ -183,7 +193,7 @@ public:
     // wait for the next pump.
     void pump();
     void deliver(const GameSoundMessage& message);
-    void post(GameSoundMessage message) { queue_.push_back(std::move(message)); }
+    void post(GameSoundMessage message);
     const std::vector<GameSoundMessage>& queue() const { return queue_; }
     void discard_queue() { queue_.clear(); }
 
@@ -208,6 +218,7 @@ public:
     // 001c9540(mgr, channel, volume): channel 0 (sfx) the 989snd groups 0 and 3, 1 (music) group 1,
     // 2 (voices) groups 2 and 0xe, each 003a81d0(group, volume); another channel does nothing.
     void set_volume(std::uint8_t channel, std::int32_t volume);
+    std::int32_t get_volume(std::uint8_t channel); // 001c94d0: groups 0..2, otherwise zero
     void set_mode(std::int32_t mode);  // 001c9670: 003a80f0(mode)
     // 001c95d0(mgr, name): the first slot whose record is a quip (type 4) of that name (00128e80): its
     // +44 state != 0; false when no slot matches (the debrief's voice wait, 00462270).

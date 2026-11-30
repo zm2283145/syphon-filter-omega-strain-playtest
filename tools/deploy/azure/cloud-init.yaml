@@ -1,0 +1,29 @@
+#cloud-config
+# omega_server on an Azure Ubuntu LTS VM for real PS2s (134az1; research/ONLINE_DEPLOY.md "Cloud VM (Azure)").
+# A TEMPLATE: deploy.ps1 replaces the __...__ tokens (the VM's public IP, its private IP, the DNAS address, the
+# optional source repository) and inlines omega-server-install.sh as base64. Nothing secret is in it: the admin token
+# is generated on the VM, and the RT key (ONLINE_DEPLOY.md 10.1 a) is copied by the operator if wanted.
+package_update: true
+packages:
+  - g++
+  - git
+  - ca-certificates
+write_files:
+  - path: /etc/omega_server/deploy.env
+    permissions: "0644"
+    content: |
+      OMEGA_PUBLIC_IP=__PUBLIC_IP__
+      OMEGA_BIND_IP=__PRIVATE_IP__
+      OMEGA_DNAS_IP=__DNAS_IP__
+      OMEGA_SOURCE_REPO=__SOURCE_REPO__
+      OMEGA_SOURCE_REF=__SOURCE_REF__
+  - path: /usr/local/sbin/omega-server-install
+    permissions: "0755"
+    encoding: b64
+    content: __INSTALL_SCRIPT_B64__
+runcmd:
+  - [/usr/local/sbin/omega-server-install, --prepare]
+  # With a source repository the server is built and started now; without one the operator copies a source
+  # tarball (deploy.ps1 prints the scp / ssh lines) and runs: sudo omega-server-install --tarball FILE
+  - [sh, -c, '. /etc/omega_server/deploy.env; if [ -n "$OMEGA_SOURCE_REPO" ]; then /usr/local/sbin/omega-server-install --git "$OMEGA_SOURCE_REPO" "$OMEGA_SOURCE_REF"; else echo "omega_server: waiting for a source tarball (omega-server-install --tarball)"; fi']
+final_message: "omega_server cloud-init finished after $UPTIME s"

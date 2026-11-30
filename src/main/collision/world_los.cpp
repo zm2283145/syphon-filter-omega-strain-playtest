@@ -1,9 +1,11 @@
 #include "world_los.hpp"
+#include "npc_los_service.hpp"
 #include "los_query.hpp"
 #include <algorithm>
 #include <cmath>
 #include <functional>
 #include <stdexcept>
+#include <utility>
 
 namespace omega {
 namespace {
@@ -57,11 +59,32 @@ std::optional<WorldLosHit> trace_world_los(const SoloCollisionWorld& world,const
 
 LosServiceResult answer_los_request(const SoloCollisionWorld& world,const LosServiceRequest& request){
     if(request.mode_5c!=0)throw std::runtime_error("World LOS: queued requests (+5c nonzero) are not hosted");
-    const auto hit=trace_world_los(world,{request.origin_30,request.displacement_40,0,static_cast<std::uint8_t>(request.mask_58&0xffU),
-        {request.object_50,request.object_54}});
+    NpcLosRequest message;
+    message.origin_30=request.origin_30;message.displacement_40=request.displacement_40;
+    message.object_50=request.object_50;message.object_54=request.object_54;message.mask_58=request.mask_58;
+    NpcLosResult stored;message.result_2c=&stored;
+    answer_immediate_los_request(message,[&](const NpcLosQuery& query){return answer_npc_los_query_detailed(world,query);});
     LosServiceResult result;
-    if(hit){result.hit=true;result.point=hit->point;result.object=hit->source.geometry;}
+    result.hit=stored.hit_30!=0;
+    if(stored.point_40)result.point=*stored.point_40;
+    result.object=stored.blocking_object;result.blocking_face=std::move(stored.blocking_face_50);
     return result;
+}
+
+std::optional<NpcLosTraceHit> answer_npc_los_query_detailed(const SoloCollisionWorld& world,const NpcLosQuery& query){
+    if(query.object_count>query.objects.size())throw std::runtime_error("NPC LOS exclusion count exceeds provider capacity");
+    std::array<std::uint64_t,2> excluded{};
+    for(std::size_t i=0;i<query.object_count;++i)excluded[i]=query.objects[i];
+    const auto hit=trace_world_los(world,{query.origin,query.displacement,0,query.excluded_mask,excluded});
+    if(!hit)return std::nullopt;
+    // 003c26d0 reconstructs through 001e60c0, not the probe's flipped normal.
+    const auto owner=world.game_object(hit->source.geometry);
+    return NpcLosTraceHit{hit->point,world.refresh(hit->source),owner?owner:hit->source.object};
+}
+
+std::optional<RootVector> answer_npc_los_query(const SoloCollisionWorld& world,const NpcLosQuery& query){
+    const auto hit=answer_npc_los_query_detailed(world,query);
+    return hit?std::optional<RootVector>(hit->point):std::nullopt;
 }
 
 std::optional<BulletStaticHit> bullet_static_los(const SoloCollisionWorld& world,const RootVector& start,const RootVector& displacement,

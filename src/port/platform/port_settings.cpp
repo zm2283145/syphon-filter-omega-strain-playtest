@@ -374,6 +374,25 @@ std::string partner_loadout_setting(const PortSettings& s) {
     return mode;
 }
 
+const PlayAsCharacter* play_as_character(std::string_view value) {
+    if (value == "off") return nullptr;
+    for (const auto& c : play_as_characters)
+        if (value == c.key) return &c;
+    std::string known = "off";
+    for (const auto& c : play_as_characters) known += std::string(", ") + c.key;
+    throw std::runtime_error("Port settings: play_as must be one of " + known + ", not " + std::string(value));
+}
+
+std::string play_as_setting(const PortSettings& s) {
+    std::string v = "off";
+    for (const auto& [key, value] : s.other)
+        if (key == "play_as") {
+            (void)play_as_character(value);
+            v = value;
+        }
+    return v;
+}
+
 bool partner_pickups_setting(const PortSettings& s) {
     bool on = true;
     for (const auto& [key, value] : s.other)

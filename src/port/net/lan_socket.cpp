@@ -29,6 +29,7 @@
 #ifndef __vita__
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <sys/select.h>
 #endif
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -93,12 +94,83 @@ bool winsock_ready() {
 }
 
 void close_native(NativeSocket socket) { closesocket(socket); }
+int last_error() { return WSAGetLastError(); }
+// True when the socket is now non-blocking; `how` describes the call (the trace).
+bool set_nonblocking_native(NativeSocket socket, std::string& how) {
+    u_long nonblocking = 1;
+    const int r = ioctlsocket(socket, FIONBIO, &nonblocking);
+    how = "ioctlsocket(FIONBIO) " + std::to_string(r) + (r != 0 ? " (error " + std::to_string(last_error()) + ")" : "");
+    return r == 0;
+}
 #else
 using NativeSocket = int;
 constexpr NativeSocket kInvalidSocket = -1;
 bool winsock_ready() { return true; }
 void close_native(NativeSocket socket) { ::close(socket); }
+int last_error() { return errno; }
+// True when F_GETFL reads O_NONBLOCK back after F_SETFL (as online_tcp's, 134p5n1). The PS5 runtime refuses the
+// F_SETFL (hw, build 134p5n1: "F_GETFL 0x2, F_SETFL O_NONBLOCK -1 (errno 13), F_GETFL 0x6").
+bool set_nonblocking_native(NativeSocket socket, std::string& how) {
+    errno = 0;
+    const int before = fcntl(socket, F_GETFL, 0);
+    const int get_errno = errno;
+    errno = 0;
+    const int set = fcntl(socket, F_SETFL, (before < 0 ? 0 : before) | O_NONBLOCK);
+    const int set_errno = errno;
+    const int after = fcntl(socket, F_GETFL, 0);
+    char text[160];
+    std::snprintf(text, sizeof text, "fcntl F_GETFL 0x%x (errno %d), F_SETFL O_NONBLOCK %d (errno %d), F_GETFL 0x%x",
+                  static_cast<unsigned>(before), get_errno, set, set_errno, static_cast<unsigned>(after));
+    how = text;
+    return set == 0 && after >= 0 && (after & O_NONBLOCK) != 0;
+}
 #endif
+
+// PORT-ONLY (134p5n2): as online_tcp (134p5n1), MSG_DONTWAIT asks each call itself not to block, whatever the
+// descriptor's O_NONBLOCK says. Winsock has no such flag (its sockets are made non-blocking by FIONBIO).
+#if !defined(_WIN32) && !defined(__vita__) && defined(MSG_DONTWAIT)
+constexpr int kDontWait = MSG_DONTWAIT;
+#else
+constexpr int kDontWait = 0;
+#endif
+
+// PORT-ONLY (134p5n2): the PS5 build never trusts the descriptor's non-blocking state (research/PS5.md); the other
+// targets guard only a socket whose fcntl / ioctlsocket did not take. The Vita keeps the old rule (a socket that
+// cannot be made non-blocking is not opened): its build has no select() guard here.
+#ifdef OMEGA_PS5
+constexpr bool kAlwaysGuard = true;
+#else
+constexpr bool kAlwaysGuard = false;
+#endif
+#ifdef __vita__
+constexpr bool kCanGuard = false;
+#else
+constexpr bool kCanGuard = true;
+#endif
+
+LanSocketTrace g_trace = nullptr;
+bool g_test_blocking = false;
+constexpr unsigned kTracedEvents = 4;    // per socket: the first sends / receives
+constexpr unsigned kTracedFailures = 8;  // per socket: the first failed sends / receives
+
+// select() with no wait: is a recvfrom (read) / sendto (write) ready now? Errors count as ready, so the call that
+// follows reports them.
+bool ready_now(NativeSocket socket, bool write) {
+#ifdef __vita__
+    (void)socket;
+    (void)write;
+    return true;
+#else
+    fd_set set, failed;
+    FD_ZERO(&set);
+    FD_ZERO(&failed);
+    FD_SET(socket, &set);
+    FD_SET(socket, &failed);
+    timeval tv{0, 0};
+    const int n = ::select(static_cast<int>(socket + 1), write ? nullptr : &set, write ? &set : nullptr, &failed, &tv);
+    return n != 0;
+#endif
+}
 
 sockaddr_in to_sockaddr(const LanAddress& address) {
     sockaddr_in out{};
@@ -115,34 +187,52 @@ public:
 
     bool open(std::uint16_t port, const LanSocketOptions& options) override {
         close();
-        if (!winsock_ready()) return false;
+        const std::string what = "UDP socket for " + lan_address_text(LanAddress{bind_ip_, port}) +
+                                 (options.reuse_address ? " (reuse" : " (") + (options.broadcast ? " broadcast)" : ")");
+        if (!winsock_ready()) {
+            lan_trace(what + ": Winsock unavailable");
+            return false;
+        }
         socket_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (socket_ == kInvalidSocket) return false;
-        int on = 1;
-        if (options.reuse_address)
-            setsockopt(socket_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof on);
-        if (options.broadcast)
-            setsockopt(socket_, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof on);
+        if (socket_ == kInvalidSocket) {
+            lan_trace(what + ": socket() failed (error " + std::to_string(last_error()) + ")");
+            return false;
+        }
+        std::string steps;
+        auto option = [&](int name, const char* label) {
+            int on = 1;
+            const int r = setsockopt(socket_, SOL_SOCKET, name, reinterpret_cast<const char*>(&on), sizeof on);
+            steps += std::string(label) + " " + std::to_string(r) +
+                     (r != 0 ? " (error " + std::to_string(last_error()) + ")" : "") + ", ";
+        };
+        if (options.reuse_address) option(SO_REUSEADDR, "SO_REUSEADDR");
+        if (options.broadcast) option(SO_BROADCAST, "SO_BROADCAST");
 #ifdef _WIN32
         // A UDP send that draws an ICMP port-unreachable would otherwise fail the next recvfrom with
         // WSAECONNRESET; the LAN transport treats that peer as silent instead (its 5 s timeout).
         BOOL report = FALSE;
         DWORD returned = 0;
         WSAIoctl(socket_, SIO_UDP_CONNRESET, &report, sizeof report, nullptr, 0, &returned, nullptr, nullptr);
-        u_long nonblocking = 1;
-        if (ioctlsocket(socket_, FIONBIO, &nonblocking) != 0) {
-            close();
-            return false;
-        }
-#else
-        const int flags = fcntl(socket_, F_GETFL, 0);
-        if (flags < 0 || fcntl(socket_, F_SETFL, flags | O_NONBLOCK) != 0) {
-            close();
-            return false;
-        }
 #endif
+        // PORT-ONLY (134p5n2): a socket that stays blocking is no longer an open failure (the PS5 refuses F_SETFL
+        // O_NONBLOCK with EACCES, so no LAN / online game could be hosted: hw, 134p5n1's build, "create game ...
+        // error 50"). Every recvfrom / sendto on it then waits for a zero-timeout select() to report it ready.
+        std::string how;
+        bool nonblocking = false;
+        if (g_test_blocking) how = "left blocking (test)";
+        else nonblocking = set_nonblocking_native(socket_, how);
+        if (!nonblocking && !kCanGuard) {
+            lan_trace(what + ": " + steps + how + ": NOT non-blocking (no select() guard on this target): closed");
+            close();
+            return false;
+        }
+        guard_ = !nonblocking || kAlwaysGuard;
+        steps += how + (nonblocking ? ": non-blocking" : ": NOT non-blocking") +
+                 (guard_ ? ", reads and writes wait for select()" : "") +
+                 (kDontWait ? ", MSG_DONTWAIT on each call" : "") + ", ";
         sockaddr_in local = to_sockaddr(LanAddress{bind_ip_, port});  // INADDR_ANY unless a bind address is given
         if (::bind(socket_, reinterpret_cast<const sockaddr*>(&local), sizeof local) != 0) {
+            lan_trace(what + ": " + steps + "bind failed (error " + std::to_string(last_error()) + ")");
             close();
             return false;
         }
@@ -152,7 +242,11 @@ public:
 #else
         socklen_t length = sizeof bound;
 #endif
-        if (getsockname(socket_, reinterpret_cast<sockaddr*>(&bound), &length) == 0) port_ = ntohs(bound.sin_port);
+        const int named = getsockname(socket_, reinterpret_cast<sockaddr*>(&bound), &length);
+        if (named == 0) port_ = ntohs(bound.sin_port);
+        lan_trace(what + ": " + steps + "bind 0, getsockname " + std::to_string(named) +
+                  (named != 0 ? " (error " + std::to_string(last_error()) + ")" : "") + " -> port " +
+                  std::to_string(port_));
         return true;
     }
 
@@ -160,6 +254,8 @@ public:
         if (socket_ != kInvalidSocket) close_native(socket_);
         socket_ = kInvalidSocket;
         port_ = 0;
+        guard_ = false;
+        sends_traced_ = receives_traced_ = failures_traced_ = 0;
     }
 
     bool is_open() const override { return socket_ != kInvalidSocket; }
@@ -167,20 +263,37 @@ public:
 
     bool send_to(const LanAddress& to, std::span<const std::uint8_t> bytes) override {
         if (!is_open()) return false;
+        // A blocking socket with a full send buffer would wait in sendto: the datagram counts as lost instead.
+        if (guard_ && !ready_now(socket_, true)) {
+            trace_failure("sendto " + lan_address_text(to) + ": select reports the socket not writable (dropped)");
+            return false;
+        }
         const sockaddr_in address = to_sockaddr(to);
 #ifdef _WIN32
         const int sent = ::sendto(socket_, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()),
                                   0, reinterpret_cast<const sockaddr*>(&address), sizeof address);
 #else
-        const ssize_t sent = ::sendto(socket_, bytes.data(), bytes.size(), 0,
+        const ssize_t sent = ::sendto(socket_, bytes.data(), bytes.size(), kDontWait,
                                       reinterpret_cast<const sockaddr*>(&address), sizeof address);
 #endif
-        return sent >= 0 && static_cast<std::size_t>(sent) == bytes.size();
+        const int error = sent < 0 ? last_error() : 0;
+        const bool ok = sent >= 0 && static_cast<std::size_t>(sent) == bytes.size();
+        if (!ok) {
+            trace_failure("sendto " + lan_address_text(to) + " (" + std::to_string(bytes.size()) + " bytes): " +
+                          std::to_string(static_cast<long long>(sent)) + " (error " + std::to_string(error) + ")");
+        } else if (g_trace && sends_traced_ < kTracedEvents) {
+            ++sends_traced_;
+            lan_trace("port " + std::to_string(port_) + ": sent " + std::to_string(bytes.size()) + " bytes to " +
+                      lan_address_text(to));
+        }
+        return ok;
     }
 
     std::optional<std::size_t> receive_from(LanAddress& from, std::span<std::uint8_t> buffer) override {
         if (!is_open()) return std::nullopt;
         for (int attempt = 0; attempt < 64; ++attempt) {
+            // 134p5n2: a socket that may be blocking is read only when select() reports a datagram (or an error).
+            if (guard_ && !ready_now(socket_, false)) return std::nullopt;
             sockaddr_in address{};
 #ifdef _WIN32
             int length = sizeof address;
@@ -195,20 +308,27 @@ public:
                     return buffer.size();
                 }
                 if (error == WSAECONNRESET) continue;
+                if (error != WSAEWOULDBLOCK) trace_failure("recvfrom: error " + std::to_string(error));
                 return std::nullopt;
             }
 #else
             socklen_t length = sizeof address;
-            const ssize_t received = ::recvfrom(socket_, buffer.data(), buffer.size(), 0,
+            const ssize_t received = ::recvfrom(socket_, buffer.data(), buffer.size(), kDontWait,
                                                 reinterpret_cast<sockaddr*>(&address), &length);
             if (received < 0) {
                 // EAGAIN / EWOULDBLOCK: nothing pending. ECONNREFUSED: an earlier send drew an ICMP
                 // port-unreachable; skip it as Windows does with SIO_UDP_CONNRESET off.
                 if (errno == EINTR || errno == ECONNREFUSED) continue;
+                if (errno != EAGAIN && errno != EWOULDBLOCK) trace_failure("recvfrom: errno " + std::to_string(errno));
                 return std::nullopt;
             }
 #endif
             from = LanAddress{ntohl(address.sin_addr.s_addr), ntohs(address.sin_port)};
+            if (g_trace && receives_traced_ < kTracedEvents) {
+                ++receives_traced_;
+                lan_trace("port " + std::to_string(port_) + ": received " + std::to_string(received) + " bytes from " +
+                          lan_address_text(from));
+            }
             return static_cast<std::size_t>(received);
         }
         return std::nullopt;
@@ -261,13 +381,31 @@ public:
         return targets;
     }
 
+    bool guarded() const override { return guard_; }
+
 private:
+    // 134p5n2: the first few failed sends / receives of this socket go to the trace (with the platform error).
+    void trace_failure(const std::string& line) {
+        if (!g_trace || failures_traced_ >= kTracedFailures) return;
+        ++failures_traced_;
+        lan_trace("port " + std::to_string(port_) + ": " + line);
+    }
+
     std::uint32_t bind_ip_ = 0;
     NativeSocket socket_ = kInvalidSocket;
     std::uint16_t port_ = 0;
+    bool guard_ = false;  // 134p5n2: the socket may be blocking: each recvfrom / sendto waits for select() first
+    unsigned sends_traced_ = 0, receives_traced_ = 0, failures_traced_ = 0;
 };
 
 }  // namespace
+
+void set_lan_trace(LanSocketTrace trace) { g_trace = trace; }
+bool lan_tracing() { return g_trace != nullptr; }
+void lan_trace(const std::string& line) {
+    if (g_trace) g_trace(line);
+}
+void set_lan_blocking_sockets_for_test(bool on) { g_test_blocking = on; }
 
 std::unique_ptr<LanSocket> make_udp_socket(std::uint32_t bind_ip) { return std::make_unique<UdpSocket>(bind_ip); }
 

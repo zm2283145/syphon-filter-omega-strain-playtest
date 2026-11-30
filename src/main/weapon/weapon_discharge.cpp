@@ -258,7 +258,7 @@ bool discharge_weapon(WeaponInventory& inv,const WeaponDatabase& db,const Weapon
     if(inv.slots[slot].clip==0){
         inv.burst_bc[hand]=0;
         if(inv.slots[slot].spare!=0){WeaponDischargeEvent e;e.kind=K::reload_action;events.push_back(e);}
-        else if(host.player){WeaponDischargeEvent e;e.kind=K::out_of_ammo;e.value=inv.slots[slot].item;events.push_back(e);}
+        else if(host.player&&!host.multiplayer){WeaponDischargeEvent e;e.kind=K::out_of_ammo;e.value=inv.slots[slot].item;events.push_back(e);}
     }
     {
         WeaponDischargeEvent e;e.kind=K::shot_statistics;e.flag=in.aim_view;events.push_back(e);

@@ -240,6 +240,13 @@ struct NiEventWorldHost {
     std::function<std::optional<NiBeamPlayer>(int slot)> beam_player;
     std::function<std::uint32_t(std::uint64_t actor, const RootVector& origin, const RootVector& direction)> beam_hit;
     std::function<bool(std::uint32_t object, std::uint64_t actor)> beam;
+    // 0023a5a0 kind 2 on a multiplayer joiner: the host receives this
+    // notice, while the joiner does not enqueue it locally.
+    std::function<void(std::uint32_t object,std::uint64_t actor)> beam_to_host;
+    std::function<bool(std::uint32_t object,std::uint64_t target_generation,
+                       std::optional<std::uint32_t> who,std::uint64_t generation)> received_beam;
+    bool session_host{};
+    std::function<bool()> beam_is_host; // 0023af48 samples host role for every hit
     // Checkpoint 132ms2: the kind-5 camera's preupdate 0017e1b0 (asset vt +48, called by 0023a5cc while the
     // switch +dc is on): with the camera present (+2d, mirrored from the NIE by the present walks' asset
     // vt +5c / +60 = 003ce980 / 003ce790; +2c 1 and +2e 0 from 003cf0e0) and +ce4 set, a nonzero countdown
@@ -254,6 +261,18 @@ struct NiEventWorldHost {
     std::function<std::optional<NiCameraPlayer>(int slot)> camera_player;
     std::function<LosServiceResult(const LosServiceRequest&)> camera_los;
     std::function<bool(std::uint32_t object, std::uint64_t actor)> human_seen;
+    std::function<bool(std::uint32_t object,std::uint64_t target_generation,
+                       std::optional<std::uint32_t> who,std::uint64_t generation)> received_human_seen;
+    // 0017e310 sets cHumanSeenMsg +20 to (*005721c8 == 0).
+    // With multiplayer active the kind is zero, so 003c9420 neither
+    // broadcasts nor queues this message to the networked NIE.
+    bool multiplayer{};
+    // 00237780 / 00237650 and synchronous 0023f680: push/remove the
+    // kind-5 +140 asset in the game's camera list. The host maps its ID.
+    std::function<void(std::uint32_t object, bool remove)> camera_action;
+    // Called after a successful local or received action. Install only on
+    // the multiplayer session host: both native paths broadcast.
+    std::function<void(std::uint32_t object, bool remove)> camera_broadcast;
 };
 class NiEventWorld {
 public:
@@ -266,6 +285,20 @@ public:
     void play(std::uint32_t id);
     void stop(std::uint32_t id);
     void reset(std::uint32_t id);
+    // 0023f9a0: missing objects are ignored; a found scene object gets a
+    // queued SHUTTLE with +24 = mode and the constructor's +20 clear.
+    bool receive_net_shuttle(std::uint32_t id, std::int32_t mode);
+    // A script native requires a live NI event. A network receive ignores a
+    // missing ID. Both ignore a non-camera or a missing +140 camera asset.
+    bool camera_action(std::uint32_t id, bool remove, bool received = false);
+    // The kind-5 +140 camera is a distinct GOBJ allocated by 0023c610 and
+    // destroyed with its NI event at 0023fd00. The port uses a stable handle
+    // outside the population-ID domain for that pointer identity.
+    std::optional<std::uint64_t> camera_handle(std::uint32_t id) const;
+    std::optional<std::uint32_t> camera_event_from_handle(std::uint64_t handle) const;
+    // +140 camera's +50 transform written by 0023a2d0; null when its rows
+    // have not been established, as the original read would be undefined.
+    std::optional<NiMatrix> camera_world(std::uint32_t id) const;
     // Checkpoint 132sx12: SetEndState(NIEventOBJ) 00237870 -> virtual +128 = 0023b4c0, at once (no message):
     // +130 = 1, ni_end_state_tracks, then (kind != 3) the local matrix of 0023b618..0023b754 (the
     // 0023b2d0 compose: X +144, Y +164, Z +184 degrees, row 3 +e0), virtual +120, and each child's
@@ -292,6 +325,12 @@ public:
     // the root and 0023c010 sets +2d on the whole tree. False: unknown id.
     bool set_present(std::uint32_t id, bool present);
     bool contains(std::uint32_t id) const;
+    // 0017a080 queues a quiet script message to the resolved NIE. The
+    // caller has already resolved the packet's +24 GOBJ, or supplied null.
+    void queue_received_human_seen(std::uint32_t object,std::uint64_t target_generation,
+                                   std::optional<std::uint32_t> who,std::uint64_t generation);
+    void queue_received_beam(std::uint32_t object,std::uint64_t target_generation,
+                             std::optional<std::uint32_t> who,std::uint64_t generation);
     bool playing(std::uint32_t id) const;
     bool present(std::uint32_t id) const;
     bool switched_on(std::uint32_t id) const;
@@ -395,7 +434,7 @@ private:
         std::int32_t camera_ce0{};
         bool camera_ce4{true};
     };
-    struct Message { int node{}; bool notice{}; int mode{}; bool byte_20{}; std::int32_t value_24{}; bool beam{}; std::uint64_t actor{}; std::uint32_t flags{}; bool human_seen{}; };
+    struct Message { int node{}; bool notice{}; int mode{}; bool byte_20{}; std::int32_t value_24{}; bool beam{}; bool received_beam{}; std::uint64_t actor{}; std::uint32_t flags{}; bool human_seen{}; bool received_human_seen{}; std::optional<std::uint32_t> who{}; std::uint64_t who_generation{},target_generation{}; };
     int find(std::uint32_t id) const;
     int need(std::uint32_t id, const char* what) const;
     void queue_shuttle(int node, int mode, bool byte_20);

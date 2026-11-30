@@ -39,8 +39,12 @@ ActorWorldCombat::ActorWorldCombat(ActorWorld& world,ActorWorldCombatConfig conf
 
 std::size_t ActorWorldCombat::size() const{return world_.size();}
 std::uint64_t ActorWorldCombat::object(std::size_t a) const{return world_.actor(a).handle();}
-std::int32_t ActorWorldCombat::object_id(std::size_t a) const{return config_.object_ids.at(a);}
+std::int32_t ActorWorldCombat::object_id(std::size_t a) const{
+    if(config_.actor_gobj_id)if(const auto id=config_.actor_gobj_id(a))return id;
+    return config_.object_ids.at(a);
+}
 bool ActorWorldCombat::player(std::size_t a) const{return world_.actor(a).player_controller();}
+bool ActorWorldCombat::npc(std::size_t a) const{return world_.actor(a).damage_controller().virtual_58;}
 bool ActorWorldCombat::port_agent_slot(std::size_t a) const{return world_.in_agent_slot(a);}   // port-only (132ob7)
 bool ActorWorldCombat::byte_14(std::size_t a) const{return world_.actor(a).byte_14()!=0;}
 // ActorWorld never frees an actor, so its weak handles keep resolving.

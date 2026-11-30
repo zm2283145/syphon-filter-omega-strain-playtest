@@ -108,4 +108,10 @@ void clear_motions(AnimationController& controller,const MotionDeliveryHooks& de
 void update_animation_controller(AnimationController& controller,AnimationPlayerState& player,
     const AnimationGraph& graph,const SkeletonDefinition& skeleton,const AnimationClipBank& clips,
     float dt,const RootMotionConstraint& constraint={},const MotionDeliveryHooks& delivery={});
+namespace detail {
+// Both arguments belong to the caller's frame transaction and must be discarded on failure.
+void update_animation_controller_staged(AnimationController& controller,AnimationPlayerState& player,
+    const AnimationGraph& graph,const SkeletonDefinition& skeleton,const AnimationClipBank& clips,
+    float dt,const RootMotionConstraint& constraint,const MotionDeliveryHooks& delivery);
+}
 }

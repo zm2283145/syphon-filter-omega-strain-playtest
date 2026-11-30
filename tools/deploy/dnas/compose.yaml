@@ -1,0 +1,15 @@
+# Run from the generated local/deploy/dnas-* folder, never from this source directory.
+services:
+  dnas:
+    build: ./context
+    image: omega-dnasrep:aa05e10c
+    ports:
+      - "${DNAS_BIND_IP:-127.0.0.1}:443:443/tcp"
+    volumes:
+      - ./certs:/etc/dnas:ro
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

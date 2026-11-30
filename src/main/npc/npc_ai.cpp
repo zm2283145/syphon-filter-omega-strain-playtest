@@ -9,6 +9,7 @@
 #include "npc_flee.hpp"
 #include "npc_follow.hpp"
 #include "npc_perception_think.hpp"
+#include "npc_route.hpp"
 #include "npc_script_control.hpp"
 #include "npc_search.hpp"
 #include "vu_float.hpp"
@@ -273,6 +274,19 @@ void npc_resume_ai_aiming(NpcAiComponent& c){
 void npc_set_aim_subtarget(NpcAiComponent& c,std::int8_t subtarget){
     c.subtarget_11c=subtarget;                                               // 0014a180: dsll32 / dsra32 of the lb byte
 }
+bool npc_apply_owner_method_002d63e0(NpcAiComponent& c,std::uint8_t selector,std::uint32_t a,std::uint32_t b){
+    switch(selector){
+    case 0x08:set_npc_aggressiveness(c,std::bit_cast<float>(a));break;          // +110 = 0014b600, +6c
+    case 0x09:request_npc_weapon_draw(c,static_cast<std::uint8_t>(a),100);break; // +114 = 0014fc40 -> +bc(...,100)
+    case 0x0a:npc_set_aim_subtarget(c,std::bit_cast<std::int8_t>(static_cast<std::uint8_t>(a)));break; // +118, lb a
+    case 0x0b:npc_resume_ai_aiming(c);break;                                   // +11c = 0014a130
+    case 0x0c:request_npc_fire_state(c,static_cast<std::uint8_t>(a),
+                  std::bit_cast<std::int32_t>(b));break;                      // +120 = 0014b550, priority b
+    case 0x0d:c.byte_13e=1;c.fire_priority_118=0;break;                       // +124 = 0015b7e0
+    default:return false;
+    }
+    return true;
+}
 void npc_resume_ai_travel_speed(NpcAiComponent& c){
     c.speed_priority_64=0;                                                   // 00149da0: sw zero, +64
 }
@@ -368,10 +382,18 @@ bool dispatch_npc_ai(NpcAiComponent& c,const NpcAiMessage& m,NpcAiHost& host){
     switch(m.event){
     case 5:{
         const auto node2=pf.current_50>=0?pf.current_50:-1;
+        graph.node(m.value);
         if(c.state_13c==0)pf.hold_4c=m.value;
+        // 134lt18: in a network game only a locally controlled NPC (virtual +88 == 1) queues the waypoint message,
+        // sends cNetNPCMsgs 45 (len 4, the node's index) and resets the watchdog +1c0 / +1c4.
+        if(host.network_game&&host.controller_88!=1)return false;
         NpcAiSend s;s.kind=NpcAiSend::Kind::script;s.transport=0;s.key=npc_script_waypoint_reached;
-        graph.node(m.value);s.node=m.value;s.node2=node2;
+        s.node=m.value;s.node2=node2;
         host.send(s);
+        if(host.network_game){
+            if(!host.network_node_reached)throw std::runtime_error("NPC AI: 00151d30's cNetNPCMsgs 45 in a network game without a sender");
+            host.network_node_reached(m.value);                                  // 002d7290(gobj, 45, 4, node index)
+        }
         c.stuck_1c0=999999.0F;c.stuck_1c4=0;
         return false;}
     case 2:                                                                  // 00152108
@@ -436,9 +458,16 @@ bool dispatch_npc_ai(NpcAiComponent& c,const NpcAiMessage& m,NpcAiHost& host){
         c.action_114=0;
         if(c.speed_priority_64<51)c.speed_priority_64=0;
         if(node>=0){pf.hold_4c=node;graph.node(node);}
+        // 134lt18: in a network game only a locally controlled NPC (virtual +88 == 1) queues the destination message
+        // and, for a node, sends cNetNPCMsgs 45 (len 4, its index). No watchdog reset in either branch.
+        if(host.network_game&&host.controller_88!=1)return false;
         NpcAiSend s;s.kind=NpcAiSend::Kind::script;s.transport=0;s.key=npc_script_destination_reached;
         s.node=node>=0?node:-1;s.node2=-1;
         host.send(s);
+        if(host.network_game&&node>=0){
+            if(!host.network_node_reached)throw std::runtime_error("NPC AI: 00151d30's cNetNPCMsgs 45 in a network game without a sender");
+            host.network_node_reached(node);                                     // 002d7290(gobj, 45, 4, node index)
+        }
         return false;}
     case 0:                                                                  // 00152788: the node search's result (N5c)
         if(handled)return false;
@@ -543,13 +572,31 @@ void run_npc_locomotion(NpcAiComponent& c,NpcAiHost& host){
     }
     const float height=npc_path_height(pf,graph,old_contact!=0,s2);         // 0015fce0
     if(bit(a.flags_3210(),22)){
-        // 0014c1a0..0014c2d4, a carried body (action 22): the multiplayer
-        // search for its carrier's slot (5721c8) is skipped in solo, so
-        // 0015fdd0(pf, -1): 00160c40(pf, -1), then +08 = +28 = the +f4 z.
+        // 0014c1a0..0014c2d4, a carried body (action 22): the group is -1, or
+        // in a network game (5721c8) g_NpcRegionTable[i] (004ed9c0) of the
+        // first player slot i whose transport +3478 is this actor (134lt18).
+        // 0015fdd0(pf, group): 00160c40(pf, -1); with group >= 0 and not +5c,
+        // +5c = group and +54 = 0015d510(group, the +f4 position, 0x80, -1)
+        // when that finds a node; then +08 = +28 = the +f4 z.
         // The contact +158 stays 1 only while the actor's region
         // (0014d460 / 0014d450 / 0014d410: *(+2fe0) +50 / +54) has +2d and +2c
         // set and +2e clear.
+        std::int32_t group=-1;
+        if(host.network_game){
+            if(!host.network_carrier_slot)throw std::runtime_error("NPC AI: 0014bff0's carried body in a network game without the players' transports (cNetObj_GetPlayer)");
+            if(const auto slot=host.network_carrier_slot()){
+                if(*slot<0||*slot>=4)throw std::runtime_error("NPC AI: 0014bff0's carrier slot outside g_NpcRegionTable");
+                if(!host.routes)throw std::runtime_error("NPC AI: 0014bff0's carried body reads g_NpcRegionTable without the route manager 004ed9b0");
+                group=host.routes->player_regions_9c0[static_cast<std::size_t>(*slot)];
+            }
+        }
         hold_npc_path_node(pf,graph,-1);
+        if(group>=0&&group!=pf.destination_5c){
+            pf.destination_5c=group;
+            if(!host.routes->regions)throw std::runtime_error("NPC AI: 0015fdd0's 0015d510 without the route manager's regions");
+            const auto nearest=npc_nearest_region_node(*host.routes->regions,graph,group,p,0x80U,-1);
+            if(nearest.node>=0)pf.previous_54=nearest.node;
+        }
         set_npc_path_height(pf,p[2]);
         if(!a.region_2fe0)throw std::runtime_error("NPC AI: 0014bff0 for a carried body reads the actor's region (0014d410, NpcAiActor::region_2fe0)");
         const auto r=a.region_2fe0();
@@ -632,6 +679,13 @@ void run_npc_locomotion(NpcAiComponent& c,NpcAiHost& host){
         tail();return;
     }
     if(state==0){
+        if(remote){
+            // 134sw1, decomp cNPC_UpdateMovement (0014bff0) mode 0: in a network game an NPC whose actor is not local
+            // keeps the facing vector as it stands (not normalized; zero stays zero) and takes the yaw of its
+            // cNetHuman (m_NetHuman->rotZ, +40; 0 without one) instead of atan2f of the facing.
+            send_navigation(host,dir,remote->heading_40,speed);
+            tail();return;
+        }
         if(zero_xyz(dir)){
             dir=a.world_matrix()[1];                                         // +f4 matrix row 1
             // +1d0: a node object facing override when its +7c is the destination +5c.

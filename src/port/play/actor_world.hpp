@@ -72,6 +72,9 @@ public:
     std::size_t size() const;
     SoloActorSimulation& actor(std::size_t index);
     const SoloActorSimulation& actor(std::size_t index) const;
+    // PORT-ONLY receipt binding: a rebuild keeps its actor slot/handle but
+    // increments the existing weak-owner serial.
+    std::uint64_t incarnation(std::size_t index) const;
     const SoloCollisionWorld& collision() const;
     // A COL owner's transform component moved (a pathed object's published
     // matrix, 00216c60 into its +50 component +10): the actors' next gathers
@@ -113,6 +116,8 @@ public:
     // whose removal was requested; the player is never deleted here.
     void destroy(std::size_t index);
     bool destroyed(std::size_t index) const;
+    // Installed once; applies to existing, appended and rebuilt actor slots.
+    void set_human_flag_sink(std::function<void(std::size_t,std::uint8_t,std::uint8_t)> sink){human_flag_sink_=std::move(sink);}
     std::uint32_t frame_counter() const;
     std::uint64_t random_state() const;
     // The shared game RNG state (00127dd0), e.g. for constructors that draw from it.
@@ -172,6 +177,7 @@ private:
     std::vector<std::unique_ptr<SoloActorSimulation>> retired_;
     std::shared_ptr<SoloCollisionWorld> world_;
     std::vector<std::unique_ptr<SoloActorSimulation>> actors_;
+    std::function<void(std::size_t,std::uint8_t,std::uint8_t)> human_flag_sink_;
     // The last set_step_dt (port-only, 132vp1): an actor made after it steps with the same dt (the Vita's measured dt;
     // UKRAINE's first frame appended one with the fixed dt and the traversal's equal-dt check threw).
     std::optional<float> step_dt_;

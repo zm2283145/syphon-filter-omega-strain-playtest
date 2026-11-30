@@ -132,6 +132,14 @@ struct TankHost {
     // 004dcf70; +24 = 0x40-byte payload header, +28 = 4, +44 the tank, +48 its
     // +c) queued to the body with transport 0 (003c9420(msg, body, 0)).
     std::function<void(std::uint32_t body, std::int32_t tank_id)> net_create;
+    // Native cTank update messages use kind 4 (00285590, 00285710,
+    // 002854d0, 00286690). Authority is the level's 005721c0; it is not
+    // the NetMap owner of the tank's target.
+    bool multiplayer{},local_authority{true};
+    std::function<void(std::uint32_t tank_id,std::uint8_t subtype,
+                       std::int32_t object_id,float value)> net_update;
+    // 00283910's cNetMsg_GetGOBJ resolves an optional raw +c ID at receipt.
+    std::function<TankObjectRef(std::int32_t object_id)> net_object;
 };
 
 class Tank {
@@ -153,12 +161,13 @@ public:
     void set_firing_cone(float degrees);                                   // 00282d40
     void set_weapon(std::int32_t id);                                      // 00282dc0
     void move(float speed, TankHost& host);                                // 00282e10
-    void aim_at(const TankObjectRef& enemy);                               // 002830f0 -> 00285590
-    void clear_enemy() { set_enemy({}); }                                  // 00282ff0 -> 00285590(0)
-    void resume_aiming();                                                  // 00283020
-    void stop_firing();                                                    // 00282af0
+    void aim_at(const TankObjectRef& enemy,TankHost* host=nullptr);         // 002830f0 -> 00285590
+    void clear_enemy(TankHost* host=nullptr) { set_enemy({},host); }       // 00282ff0 -> 00285590(0)
+    void resume_aiming(TankHost* host=nullptr);                             // 00283020
+    void stop_firing(TankHost* host=nullptr);                               // 00282af0
     void reset(TankHost& host);                                            // 00282bb0
     void net_create(TankHost& host) const;                                 // 00282c00
+    void receive_net_update(std::uint8_t subtype,std::int32_t object_id,float value,TankHost& host); // 00283910
 
     // 00285810 (vt+48, the traversal 00133420 runs it while +2d / +2c / !+2e).
     void update(float dt, TankHost& host);
@@ -177,7 +186,7 @@ public:
 
     // 00285590(tank, enemy): turret +54 = 0, +5c = enemy, +60 = its +c (-1
     // for null); then +70 = 0 (with or without a turret).
-    void set_enemy(const TankObjectRef& enemy);
+    void set_enemy(const TankObjectRef& enemy,TankHost* host=nullptr);
 
 private:
     std::uint32_t id_{}, body_{};
@@ -202,14 +211,15 @@ bool tank_turret_aim(TankTurret& turret, float dt, TankHost& host);
 std::uint64_t tank_target_search(const TankTurret& turret, TankHost& host);
 // 00286690(turret): +10 = 1 / weapon +a4, +14 += 1, the hitscan request
 // (range 500.0, origin the muzzle NIE's world) and the flash (3.0, Reset, Play).
-void tank_turret_fire(TankTurret& turret, std::uint64_t tank, TankHost& host);
+void tank_turret_fire(TankTurret& turret, std::uint64_t tank, TankHost& host,
+                      std::uint32_t tank_id=0);
 // Checkpoint 132uk6: the tank as the shooter of its bullets (00188780 / 00187360,
-// BulletObjectShooter). +14 = 1: the base 003cb090 (sb 1 at 003cb0e0); the
-// constructor clears it (00284234) only with 005721c8 set (multiplayer). +58 = 0:
+// BulletObjectShooter). +14 = 1 from base 003cb090; TankObj_Init clears it
+// on a multiplayer non-authoritative peer. +58 = 0:
 // 003cf0e0 (003cf164); vt+5c 003ce980 sets no controller. vt+e4 (004dcf90 +e4) is
 // 003cd260, which with +50 null (003cf0e0 003cf15c; the tank never sets it)
 // answers vf0 (003cd3e8): (0, 0, 0, 1).
-BulletObjectShooter tank_bullet_shooter();
+BulletObjectShooter tank_bullet_shooter(bool multiplayer=false,bool local_authority=true);
 // 00287ab0: the tread's records on first use; returns +28.
 bool tank_tread_init(TankTread& tread, TankHost& host);
 // 00287a20 / the inline copy in 00285810: the wheel's +144 delta times 1.0

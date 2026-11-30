@@ -84,8 +84,11 @@ jobs:
         run: |
           cmake -S . -B "${{ matrix.build }}" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
-            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF ${{ matrix.flags }}
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DOMEGA_VITA_DEBUG_PROFILER=OFF ${{ matrix.flags }}
           cmake --build "${{ matrix.build }}" --parallel "$(nproc)" --target omega_vita.vpk
+          python3 tools/vita_profiler.py retail-check \
+            --elf "${{ matrix.build }}/omega_vita" --nm "$VITASDK/bin/arm-vita-eabi-nm" \
+            --cache "${{ matrix.build }}/CMakeCache.txt"
           ls -l "${{ matrix.build }}/omega_vita.vpk"
       - uses: actions/upload-artifact@v4
         with:

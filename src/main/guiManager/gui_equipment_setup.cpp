@@ -2,8 +2,9 @@
 // 002a47e0 over GuiWidget 0041f690 (EQSETUP.GUI), name 002a1ce0, IsType 002a1cf0, input 002a1d20, event 002a2170,
 // render 002a2ec0, update 002a2f00, wake 002a3bb0, init 002a3bf0, dtor 002a45a0; the start level 002a3a10, the
 // group move 002a5470 and the figure callback ES_ManRenderWrapper 002a5460 -> 002a2590 (the play's figure draw).
-// Every function is the decomp's matched C (src/SFOGame/Source/GuiEquipmentSetup_*.c), except the ctor 002a47e0,
-// which is unmatched there and follows the disassembly. GuiEquipmentModify's network paths (002bcd48 / 002bce20,
+// Every function is the decomp's matched C (src/SFOGame/Source/GuiEquipmentSetup_*.c). The ctor 002a47e0 was
+// written from the disassembly; decomp R223 (GuiEquipmentSetup_ctor) has matched it since, and 134sw1 checked it
+// against that C (research/DECOMP_PORT_SWEEP_134sw1.md). GuiEquipmentModify's network paths (002bcd48 / 002bce20,
 // 002c03c0's tail 002c0400, 002c0e2c) are in gui_runtime.cpp.
 //
 // The roster's players are 003fb8d0(i) (the network game's client map) and their status is the network block's
@@ -81,7 +82,7 @@ std::string GuiRuntime::eqs_codename(std::int32_t i) {
     return code;
 }
 
-// 002a47e0 (the disassembly; the decomp has no matched C for it). The display actors, the camera object +58 and the
+// 002a47e0 (GuiEquipmentSetup_ctor, decomp R223; checked by 134sw1). The display actors, the camera object +58 and the
 // figure state (turns +60, camera +70, translations +80..+b0) are Widget::EquipSetup's defaults. Then, past the
 // four actors (+2c71 = 1 each, 00506518[i] = 0, 00506520[i] = 0):
 //   - 0x002a51bc..0x002a5230: the four names of 0048baa0 get bytes 0 / 1 = 22 / 10 and 22 - 22 / 10 (2, 20) and
@@ -388,7 +389,10 @@ void GuiRuntime::eqs_update(Widget* w, float dt) {
         if (host_.scores_agent_b70(i)) {  // 00185c70(p) && +b70
             auto& c = g.es_506520[uk];
             if (c > 10) {
-                text(name, host_.scores_agent_name(i), 0x2a3170);  // 00336170
+                // 00336170; PORT-ONLY (134p5n3): "[PS5] " before it when es_platform_tag names one (off by default)
+                const std::string shown = host_.scores_agent_name(i);
+                const auto tag = host_.es_platform_tag(i);
+                text(name, tag ? "[" + *tag + "] " + shown : shown, 0x2a3170);
                 text(rank, host_.es_agent_rank(i), 0x2a3190);      // 00336110
             } else {
                 text(name, "", 0x2a31b0);

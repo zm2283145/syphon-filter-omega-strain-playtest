@@ -10,10 +10,10 @@
 // geometry), then runs 003c26d0 with the required mask 0, the excluded mask =
 // the low byte of +58, no water list and the stack controls (0, 1) that select
 // the executor 003c37a0; a zero displacement returns without a hit. A nonzero
-// +5c queues the request (not hosted, throws), and a nonzero +24 posts the
-// result to that receiver (not hosted, throws).
+// +5c queues the request in npc_los_service; this synchronous adapter rejects
+// nonzero modes. TargetVisibility delivers the immediate result to its cache.
 //
-// The native host differs from the original in the gathering only: the
+// The native gathering still differs from the original: the
 // candidates are the world's COL triangles whose bounds meet the segment's box
 // (SoloCollisionWorld::expand, load order) instead of the provider's region
 // collection (0x002245f0) and object traversal (0x003c4f00) in their order;
@@ -22,8 +22,9 @@
 // a different triangle. The request's objects +50 / +54 exclude the resources
 // whose game object they are (SoloCollisionWorld::game_objects: a placed
 // object's model COL, GOB +b8 0021bd90); the hit object is the COL geometry
-// handle (index + 1).
+// owner for a named GOB, otherwise the native terrain handle (index + 1).
 #include "bullet_pool.hpp"
+#include "npc_los_service.hpp"
 #include "solo_actor_simulation.hpp"
 #include "target_visibility.hpp"
 #include <functional>
@@ -51,6 +52,10 @@ struct WorldLosHit {
 std::optional<WorldLosHit> trace_world_los(const SoloCollisionWorld& world,const WorldLosQuery& query);
 // 0013a480 for a LosServiceRequest (the visibility cache's request, mask +58 = 4).
 LosServiceResult answer_los_request(const SoloCollisionWorld& world,const LosServiceRequest& request);
+// Deferred NPC/route query, preserving the provider's object exclusions.
+std::optional<NpcLosTraceHit> answer_npc_los_query_detailed(const SoloCollisionWorld& world,const NpcLosQuery& query);
+std::optional<RootVector> answer_npc_los_query(const SoloCollisionWorld& world,const NpcLosQuery& query);
+
 
 // The bullet request's query (00277e20 -> 00148290 -> 003c26d0 with required
 // mask 0, excluded mask 0x10 and the list 00504030 that selects the executor

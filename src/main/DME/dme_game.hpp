@@ -15,6 +15,7 @@
 #include "level_load.hpp"
 
 #include <cstdint>
+#include <functional>
 
 namespace omega {
 
@@ -51,7 +52,13 @@ constexpr std::uint32_t kTimerInterrupt = 0x4292b0;
 // The NetMap (0x0055c7a0, a std::map built by 004d6aa0's static constructor 003fcca0: +0 count, +4 the header
 // node whose +0 is the root, +0xc the leftmost node; empty: +0xc = 0x0055c7a4).
 constexpr std::uint32_t kNetMap = 0x55c7a0;
+constexpr std::uint32_t kNetIdCounter = 0x55c7b0;
 }  // namespace dme
+
+// 003fbba0: increment the process-lifetime counter, then add local client *1000.
+// The lazy local-index call runs after the increment; the counter is reread
+// afterward. Arithmetic wraps as the original ADDIU/SUBU/SLL/ADDU sequence does.
+std::uint32_t net_next_id_003fbba0(LevelLoadMemory& m, LevelLoadHost& host);
 
 // 00429430: the TIM0 setup (mode 0xc00, compare 0x24a, count 0, mode 0x382), AddIntcHandler(9, 004292b0, 0) into
 // 0x00572518 and, when that is not -1, EnableIntc(9). Returns 1 when the handler was installed.
@@ -331,6 +338,9 @@ bool terrain_activation_insert_0042d790(LevelLoadMemory& m, LevelLoadHost& host,
 // 134lt7: cNetObjectMgr_RemoveFromTerrainActivation 0042d910 (NetObjectMgr_3.c): find the object's +c in 0x00582700
 // (find_uintR_2); on a hit free the TransferReference (0036b130, "NetObjectMgr.cc" 0x1a7) and erase the node
 // (erase_tree_4). True on a hit.
+// 0042df20: delete generator-owned transfer entry and, only on that hit,
+// its separately registered terrain reference. Argument is pointer to raw +c.
+void net_object_delete_0042df20(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t idp);
 bool remove_from_terrain_activation_0042d910(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t object);
 // 134lt8: NetObjectMgr_AddTransferTimer 0042d1b0 (NetObjectMgr.c): the debug print 00127358("Adding transfer timer for
 // %.8X"), then the object's timer in 0x00582720 (find_uintR_3): absent, a node {id, deadline} by insert_one_pairR_4
@@ -497,9 +507,211 @@ void remote_actions_002d7ed0(LevelLoadMemory& m, LevelLoadHost& host, std::uint3
 // then 002d7ed0(this, it or 0).
 void remote_controller_update_002d83c0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                        std::uint32_t stack = 0x1f00000);
-// 003cb4b0(this, type): the game object base: +0 = 0x004ddde0, +4 = 0xbebaafde (the live tag), +8 = type, +0xc and
+// 003cb4b0(this, type): the game object base: +0 = 0x004dfde0, +4 = 0xbebaafde (the live tag), +8 = type, +0xc and
 // +0x10 = -1, byte +0x14 = 1, +0x18 = 0. Returns this.
 std::uint32_t object_base_construct_003cb4b0(LevelLoadMemory& m, std::uint32_t self, std::uint32_t type);
+// 003cb330(this, flags): invalidate before releasing +18's data/buffer under nested heap guards;
+// delete this only when (s16)flags > 0. Leaves +18 untouched and returns this, including null.
+std::uint32_t object_base_destroy_003cb330(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                          std::uint32_t mode);
+// 003cb4f0(callback): call 0040bf50 on callback +c only while its target's +4 still holds the live tag.
+void object_delete_callback_003cb4f0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
+// Raw callback kernel, separate from the typed ScriptScheduler. Native calls to
+// 00138ab0 normalize its 64-bit predicate to the meaningful high-word &event.
+std::uint32_t pointer_list_temporary_node_00139060(std::uint32_t self);
+std::uint32_t pointer_list_construct_00139070(LevelLoadMemory&, std::uint32_t self);
+// List destruction owns nodes only, not callback payloads. Both deletion modes
+// use the signed low halfword; the wrapper calls its base nondeleting.
+std::uint32_t pointer_list_destroy_00135c90(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                          std::uint32_t flags, std::uint32_t stack = 0x1f00000);
+std::uint32_t callback_list_destroy_003ea2e0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                           std::uint32_t flags, std::uint32_t stack = 0x1f00000);
+// Explicit process-static construction/registration; not an event flush.
+void callback_static_init_004d6880(LevelLoadMemory&, LevelLoadHost&, std::uint32_t stack = 0x1f00000);
+void object_schedule_delete_003cb230(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, float, std::uint32_t stack = 0x1f00000);
+std::uint32_t object_delete_timer_destroy_003cb530(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t);
+std::uint32_t object_delete_timer_references_003cb590(LevelLoadMemory&, std::uint32_t, std::uint32_t);
+void callback_list_begin_0013b180(LevelLoadMemory&, std::uint32_t, std::uint32_t);
+void callback_list_begin_003e9e10(LevelLoadMemory&, std::uint32_t, std::uint32_t);
+void callback_list_end_003e9df0(LevelLoadMemory&, std::uint32_t, std::uint32_t);
+std::uint32_t callback_iterator_copy_003e9e00(LevelLoadMemory&, std::uint32_t, std::uint32_t);
+std::uint32_t callback_iterator_copy_003e9e20(LevelLoadMemory&, std::uint32_t, std::uint32_t);
+void callback_list_insert_00138ea0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,
+                                  std::uint32_t, std::uint32_t, std::uint32_t stack = 0x1f00000);
+void callback_list_push_back_003ea2b0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,
+                                     std::uint32_t stack = 0x1f00000);
+void callback_list_erase_00138c60(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,
+                                 std::uint32_t, std::uint32_t);
+void callback_list_remove_00138ab0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,
+                                  std::uint32_t stack = 0x1f00000);
+void callback_enqueue_003ea1d0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t stack = 0x1f00000);
+void callback_remove_003ea0e0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t stack = 0x1f00000);
+void callback_process_003e9e30(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,
+                              std::uint32_t stack = 0x1f00000);
+void callback_flush_003e9c20(LevelLoadMemory&, LevelLoadHost&, std::uint32_t stack = 0x1f00000);
+// 0040bf50(object): delete only a pending-removal or no-longer-visible object in the captured root scope.
+// Sets 00571768 while invoking virtual +8(-1) and freeing the object under the heap guard.
+void object_delete_now_0040bf50(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                               std::uint32_t stack = 0x1f00000);
+// Original ID/vector addresses and pending-removal iterators. Find snapshots begin
+// before its second data-address call, then captures end and the searched word.
+std::uint32_t object_id_address_0012f2b0(std::uint32_t self);
+std::uint32_t object_id_vector_data_0040c1e0(std::uint32_t vector);
+std::uint32_t object_id_iterator_ne_0040c0e0(LevelLoadMemory& m, std::uint32_t first, std::uint32_t second);
+void object_id_vector_end_0040c100(LevelLoadMemory& m, std::uint32_t out, std::uint32_t vector);
+void object_id_vector_find_0040c120(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t out,
+                                  std::uint32_t vector, std::uint32_t id);
+// 0040c080(scope, &id): the 0040b6d0 result is visible only when its +1c
+// scope/parent chain reaches the requested non-null scope.
+std::uint32_t object_scope_lookup_0040c080(LevelLoadMemory& m, LevelLoadHost& host,
+                                         std::uint32_t scope, std::uint32_t id);
+// Global GOBJ lookup ignores the supplied scope. Its unsigned tree search
+// returns a node/sentinel through out; lookup returns the node's object value.
+// Raw global registry population is not supplied by the native character bridge.
+void object_registry_find_0040ca40(LevelLoadMemory& m, std::uint32_t out,
+                                  std::uint32_t map, std::uint32_t id);
+std::uint32_t object_registry_lookup_0040b6d0(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t unused_scope, std::uint32_t id,
+                                             std::uint32_t stack = 0x1f00000);
+void object_set_scope_0040c990(LevelLoadMemory& m, std::uint32_t object, std::uint32_t scope);
+std::uint32_t object_root_scope_0040ca20(LevelLoadMemory& m);
+std::uint32_t object_world_scope_0040ca30(LevelLoadMemory& m);
+// Raw manager APIs; the live character mirror is a separate registry.
+void local_player_set_0040bed0(LevelLoadMemory& m, std::uint32_t player);
+std::uint32_t object_manager_lookup_id_0040c540(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t id, std::uint32_t stack = 0x1f00000);
+void object_manager_initialize_0040c2d0(LevelLoadMemory& m, LevelLoadHost& host,
+                                       std::uint32_t stack = 0x1f00000);
+void object_manager_next_id_0040c240(LevelLoadMemory& m, LevelLoadHost& host,
+                                    std::uint32_t out, std::uint32_t category);
+std::uint32_t object_manager_lookup_0040c480(LevelLoadMemory& m, LevelLoadHost& host,
+                                            std::uint32_t category, std::uint32_t index,
+                                            std::uint32_t stack = 0x1f00000);
+std::uint32_t object_id_construct_0040c500(LevelLoadMemory& m, std::uint32_t out,
+                                          std::uint32_t category, std::uint32_t index,
+                                          std::uint32_t kind);
+std::uint32_t object_id_valid_index_0040c520(std::uint32_t index);
+std::uint32_t object_id_valid_category_0040c530(std::uint32_t category);
+std::uint32_t object_scope_parent_0040c460(LevelLoadMemory& m, std::uint32_t scope);
+std::uint32_t object_owning_scope_0040c470(LevelLoadMemory& m, std::uint32_t object);
+std::uint32_t object_scope_deleting_destroy_0040c8e0(LevelLoadMemory& m, LevelLoadHost& host,
+                                                     std::uint32_t scope, std::uint32_t flags,
+                                                     std::uint32_t stack = 0x1f00000);
+void object_manager_add_node_0040c940(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t object);
+std::uint32_t object_manager_add_world_0040c9d0(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t object);
+void object_manager_remove_world_0040c9a0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t object);
+void object_manager_purge_0040c5c0(LevelLoadMemory& m, LevelLoadHost& host);
+void object_manager_remove_all_0040c5d0(LevelLoadMemory& m, LevelLoadHost& host,
+                                       std::uint32_t stack = 0x1f00000);
+std::uint32_t object_scope_vector_001339a0(std::uint32_t scope);
+void object_pointer_vector_end_00133960(LevelLoadMemory& m, std::uint32_t out, std::uint32_t vector);
+void object_pointer_vector_begin_00133990(LevelLoadMemory& m, std::uint32_t out, std::uint32_t vector);
+std::uint32_t object_heap_guard_construct_00136da0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
+std::uint32_t object_heap_guard_destroy_0012f530(LevelLoadMemory& m, LevelLoadHost& host,
+                                                std::uint32_t self, std::uint32_t flags);
+std::uint32_t object_pool_destroy_00134e80(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t self, std::uint32_t flags,
+                                           std::uint32_t stack = 0x1f00000);
+std::uint32_t object_id_vector_begin_0040b6c0(LevelLoadMemory& m, std::uint32_t vector);
+void object_id_iterator_copy_00174000(LevelLoadMemory& m, std::uint32_t out,
+                                      std::uint32_t unused_vector, std::uint32_t pointer);
+std::uint32_t object_id_vector_end_value_00174010(LevelLoadMemory& m, std::uint32_t vector);
+void object_id_vector_clear_00175230(LevelLoadMemory& m, std::uint32_t vector);
+std::uint32_t object_pointer_vector_append_0040b810(LevelLoadMemory& m, LevelLoadHost& host,
+                                                    std::uint32_t vector, std::uint32_t object_pointer);
+void object_pointer_vector_insert_00139200(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t vector, std::uint32_t position,
+                                           std::uint32_t count, std::uint32_t value);
+void object_pointer_vector_reserve_001396d0(LevelLoadMemory& m, LevelLoadHost& host,
+                                            std::uint32_t vector, std::uint32_t capacity);
+void object_pointer_vector_resize_001bac40(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t vector, std::uint32_t count, std::uint32_t value);
+std::uint32_t object_pointer_vector_erase_001bd860(LevelLoadMemory& m, std::uint32_t vector,
+                                                  std::uint32_t first, std::uint32_t last);
+void object_id_vector_insert_00174b60(LevelLoadMemory& m, LevelLoadHost& host,
+                                     std::uint32_t vector, std::uint32_t position,
+                                     std::uint32_t count, std::uint32_t value,
+                                     std::uint32_t stack = 0x1f00000);
+void object_id_vector_swap_00174ff0(LevelLoadMemory& m, std::uint32_t first, std::uint32_t second);
+void object_id_vector_reserve_00175030(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t vector, std::uint32_t capacity,
+                                      std::uint32_t stack = 0x1f00000);
+// 001c29f0 / 0040bca0 / 0040beb0 share the three-word constructor; callers set the ownership byte.
+std::uint32_t object_vector_construct_001c29f0(LevelLoadMemory& m, std::uint32_t vector);
+std::uint32_t object_array_capacity_001361d0(LevelLoadMemory& m, std::uint32_t capacity);
+// 0040bc90 / 0040bea0 tail-call the same original POD reserve.
+void object_pointer_vector_reserve_0040bc90(LevelLoadMemory& m, LevelLoadHost& host,
+                                            std::uint32_t vector, std::uint32_t capacity);
+void object_scope_list_resize_0040bc50(LevelLoadMemory& m, LevelLoadHost& host,
+                                       std::uint32_t vector, std::uint32_t count, std::uint32_t value);
+std::uint32_t object_scope_list_size_0040bc60(LevelLoadMemory& m, std::uint32_t vector);
+std::uint32_t object_scope_list_front_0040bb70(LevelLoadMemory& m, std::uint32_t vector);
+std::uint32_t object_scope_reverse_dereference_0040bb80(LevelLoadMemory& m, std::uint32_t iterator);
+std::uint32_t object_scope_reverse_increment_0040bb90(LevelLoadMemory& m, std::uint32_t iterator);
+std::uint32_t object_scope_reverse_ne_0040bbb0(LevelLoadMemory& m, std::uint32_t first,
+                                              std::uint32_t second);
+void object_scope_reverse_end_0040bbd0(LevelLoadMemory& m, std::uint32_t out, std::uint32_t vector);
+std::uint32_t object_scope_reverse_copy_0040bc00(LevelLoadMemory& m, std::uint32_t out,
+                                                std::uint32_t source);
+void object_scope_reverse_begin_0040bc10(LevelLoadMemory& m, std::uint32_t out, std::uint32_t vector);
+// 0040b920 / 0040bdb0 release the buffer without clearing count or destroying pointed-to objects.
+std::uint32_t object_pointer_vector_destroy_0040b920(LevelLoadMemory& m, LevelLoadHost& host,
+                                                     std::uint32_t vector, std::uint32_t flags);
+std::uint32_t object_id_vector_destroy_00175240(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t vector, std::uint32_t flags);
+std::uint32_t object_scope_list_destroy_0040bd50(LevelLoadMemory& m, LevelLoadHost& host,
+                                                 std::uint32_t vector, std::uint32_t flags,
+                                                 std::uint32_t stack = 0x1f00000);
+std::uint32_t object_scopes_purge_list_0040bcc0(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t stack = 0x1f00000);
+std::uint32_t object_scope_construct_0040ba10(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t scope, std::uint32_t capacity,
+                                             std::uint32_t parent, std::uint32_t stack = 0x1f00000);
+std::uint32_t object_scope_destroy_0040b830(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t scope, std::uint32_t flags,
+                                           std::uint32_t stack = 0x1f00000);
+void object_scopes_purge_removals_0040b4b0(LevelLoadMemory& m, LevelLoadHost& host,
+                                          std::uint32_t stack = 0x1f00000);
+// Original raw scope mutation, not the live character-only typed bridge.
+// Remove queues IDs through ancestors; purge removes pointer entries and
+// only a root scope erases the global tree node. Vector storage has original
+// callees; raw scopes have original lifetime, but world-manager integration remains open.
+std::uint32_t object_scope_add_0040b790(LevelLoadMemory& m, LevelLoadHost& host,
+                                       std::uint32_t scope, std::uint32_t object,
+                                       std::uint32_t stack = 0x1f00000);
+void object_scope_remove_0040b720(LevelLoadMemory& m, LevelLoadHost& host,
+                                 std::uint32_t scope, std::uint32_t object);
+void object_scope_purge_0040b510(LevelLoadMemory& m, LevelLoadHost& host,
+                                std::uint32_t scope, std::uint32_t stack = 0x1f00000);
+void object_registry_insert_unique_0040cc40(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t out, std::uint32_t map, std::uint32_t pair);
+void red_black_iterator_next_0013a2a0(LevelLoadMemory& m, std::uint32_t iterator);
+void red_black_rotate_left_0013cf60(LevelLoadMemory& m, std::uint32_t node, std::uint32_t root_slot);
+void red_black_rotate_right_0013cff0(LevelLoadMemory& m, std::uint32_t node, std::uint32_t root_slot);
+void red_black_balance_insert_0013cd40(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t node, std::uint32_t root, std::uint32_t stack = 0x1f00000);
+void red_black_balance_erase_0013c800(LevelLoadMemory& m, LevelLoadHost& host,
+                                     std::uint32_t node, std::uint32_t root, std::uint32_t stack = 0x1f00000);
+std::uint32_t object_registry_insert_node_0040cff0(LevelLoadMemory& m, LevelLoadHost& host,
+                                                  std::uint32_t map, std::uint32_t parent,
+                                                  std::uint32_t left, std::uint32_t first,
+                                                  std::uint32_t pair, std::uint32_t stack = 0x1f00000);
+void object_registry_erase_0040cb00(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t map,
+                                  std::uint32_t iterator, std::uint32_t stack = 0x1f00000);
+void object_registry_clear_0040cac0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t map,
+                                   std::uint32_t stack = 0x1f00000);
+void object_registry_destroy_subtree_0040cd10(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t map, std::uint32_t node,
+                                             std::uint32_t stack = 0x1f00000);
+void object_registry_guarded_delete_0040d160(LevelLoadMemory& m, LevelLoadHost& host,
+                                            std::uint32_t node, std::uint32_t allocator,
+                                            std::uint32_t unused, std::uint32_t file, std::uint32_t line);
+void object_registry_deallocate_node_0040d210(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t allocator, std::uint32_t node, std::uint32_t count);
+std::uint32_t object_registry_node_allocator_0040d2b0(std::uint32_t map);
+void object_registry_destroy_pair_0040d2c0(std::uint32_t allocator, std::uint32_t pair);
+std::uint32_t object_registry_value_allocator_0040d2d0(std::uint32_t map);
 // 003ea630(this): the aim base: 003cb4b0(this, 0x0055a840), +0 = 0x004e06c0, +0x20..+0x30 = 0 but +0x2c = -1, byte
 // +0x34 = 0. Returns this.
 std::uint32_t aim_base_construct_003ea630(LevelLoadMemory& m, std::uint32_t self);
@@ -547,6 +759,11 @@ void net_human_removed_002d1d50(LevelLoadMemory& m);
 void net_human_send_002d1d80(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t data);
 // 002d2110(data): the ownership release (132ln5h13): 002eb650(+0x24); when the object's owner +4 is the local slot,
 // or -1 on the host (or outside a network game), 002ec460(+0x24); 0 clears +0x28. Frame 0x40.
+// 002d2210: NetGetObject success/non-null, DME owner local or owner -1 on authority.
+bool net_human_owned_002d2210(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t data, std::uint32_t stack);
+// 001b57c0's Find/End/Erase sequence, using original iterator-aware tree erase.
+// Does not release payloads referenced by the erased node.
+bool net_map_erase_system_001be870(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t key);
 void net_human_release_002d2110(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t data, std::uint32_t stack);
 // 0016a580(master, handle): the team data object created: the old block 0x004ee620 (when the game's own, byte
 // 0x004ee628 clear) freed ("ai.hh" 0x1fe); 0x004ee620 = the object's data, 0x004ee628 = 1. Frame 0x40.
@@ -611,6 +828,10 @@ void npc_info_queue_owner_00434d10(LevelLoadMemory& m, LevelLoadHost& host, std:
 // sp+0x40 (handle +0x10) queued (00434d10) and the object flushed (00434920). Frame 0x60.
 void npc_info_set_owner_00434600(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t a0, std::uint32_t idp,
                                  std::uint32_t owner, std::uint32_t stack);
+// 134lt17: cNPCInfoObject::DisconnectOwner 00435d80(a0, idp, v): on the host the entry's old owner's active byte cleared and
+// the owner set to v, the change queued to 0x00582b30 and flushed (00434920). Frame 0x60 below `stack`.
+void npc_info_disconnect_owner_00435d80(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t a0, std::uint32_t idp,
+                                        std::uint32_t v, std::uint32_t stack);
 // 004344a0(a0, key, owner): 00434600(a0, &key, owner) with the key at sp+0x1c. Frame 0x20.
 void npc_info_set_owner_key_004344a0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t a0, std::uint32_t key,
                                      std::uint32_t owner, std::uint32_t stack);
@@ -681,6 +902,144 @@ void npc_info_clear_interest_00433ce0(LevelLoadMemory& m, LevelLoadHost& host, s
 // 003c9e30(msg, type): the message base (vtable 0x004dfd80, +4 type, +0x18 / +0x1c 0, byte +0x20 = 5); in a
 // network game in the level +0xc = the clock 0042b1a0(0).
 std::uint32_t message_construct_003c9e30(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t type);
+std::uint32_t message_base_value_003c8c60(const LevelLoadMemory& m);
+void message_script_construct_003c8c40();
+std::uint32_t message_type_address_003c8c50();
+void message_globals_construct_004d5890(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack);
+// Raw FuncDef constructor: retains unwritten bytes and copies padded name storage.
+std::uint32_t script_member_function_register_003d84f0(LevelLoadMemory&,LevelLoadHost&,
+    std::initializer_list<std::uint32_t> registers,std::uint32_t stack);
+std::uint32_t script_name_with_prefix_003d9280(LevelLoadMemory&,LevelLoadHost&,
+    std::uint32_t path,std::uint32_t stack);
+std::uint32_t script_global_function_register_003d8740(LevelLoadMemory&,LevelLoadHost&,
+    std::initializer_list<std::uint32_t> registers,std::uint32_t stack);
+std::uint32_t script_function_construct_003d6030(LevelLoadMemory& m,LevelLoadHost& host,
+    std::uint32_t self,std::uint32_t name,std::uint32_t function,std::uint32_t flag,std::uint32_t stack);
+void script_game_function_register_003d76d0(LevelLoadMemory& m,LevelLoadHost& host,
+    std::uint32_t name,std::uint32_t function,std::uint32_t result_type,std::uint32_t count,
+    std::uint32_t arguments,std::uint32_t flag,std::uint32_t stack);
+std::uint32_t script_type_register_003d8c50(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t name, std::uint32_t construct,
+                                           std::uint32_t clone, std::uint32_t id, std::uint32_t stack);
+void script_type_append_003d8e10(LevelLoadMemory& m, LevelLoadHost& host,
+                                std::uint32_t types, std::uint32_t value, std::uint32_t stack);
+std::uint32_t script_type_vector_construct_003d8e30(LevelLoadMemory& m, LevelLoadHost& host,
+                                                   std::uint32_t self, std::uint32_t stack);
+std::uint32_t script_type_vector_base_construct_003d8e60(LevelLoadMemory& m, std::uint32_t self);
+std::uint32_t script_type_vector_reserve_construct_003d8e80(LevelLoadMemory& m, LevelLoadHost& host,
+                                                           std::uint32_t self, std::uint32_t capacity,
+                                                           std::uint32_t flag, std::uint32_t stack);
+std::uint32_t script_type_vector_base_construct_003d8ed0(LevelLoadMemory& m, std::uint32_t self);
+std::uint32_t script_type_vector_reserve_construct_003d8ef0(LevelLoadMemory& m, LevelLoadHost& host,
+                                                           std::uint32_t self, std::uint32_t capacity,
+                                                           std::uint32_t flag, std::uint32_t stack);
+std::uint32_t script_type_vector_base_construct_003d8f40(LevelLoadMemory& m, std::uint32_t self);
+std::uint32_t script_type_capacity_temporary_00290bb0(LevelLoadMemory& m, std::uint32_t self, std::uint32_t value);
+std::uint32_t script_type_name_last_character_00129c30(const LevelLoadMemory& m, std::uint32_t name,
+                                                     std::uint32_t character);
+void script_registry_check_init_003d7e90(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack);
+std::uint32_t script_type_table_construct_003d84d0(LevelLoadMemory& m, std::uint32_t self);
+std::uint32_t script_function_table_construct_003d84a0(LevelLoadMemory& m, std::uint32_t self);
+std::uint32_t script_variable_table_construct_003d8380(LevelLoadMemory& m, std::uint32_t self);
+std::uint32_t script_constant_table_construct_003d8350(LevelLoadMemory& m, std::uint32_t self);
+void script_type_table_reserve_003d84c0(LevelLoadMemory& m, LevelLoadHost& host,
+                                       std::uint32_t self, std::uint32_t capacity, std::uint32_t stack);
+void script_function_table_reserve_003d8490(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t self, std::uint32_t capacity, std::uint32_t stack);
+void script_variable_table_reserve_003d8370(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t self, std::uint32_t capacity, std::uint32_t stack);
+void script_constant_table_reserve_003d8340(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t self, std::uint32_t capacity, std::uint32_t stack);
+std::uint32_t script_type_table_destroy_003d7280(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+std::uint32_t script_variable_table_destroy_003d8160(LevelLoadMemory& m, LevelLoadHost& host,
+                                                   std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+std::uint32_t script_constant_table_destroy_003d8250(LevelLoadMemory& m, LevelLoadHost& host,
+                                                   std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+std::uint32_t script_function_table_destroy_003d83a0(LevelLoadMemory& m, LevelLoadHost& host,
+                                                   std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+void script_registry_capture_game_counts_003d7e30(LevelLoadMemory& m);
+void script_registry_clear_symbol_records_003d7960(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack);
+std::uint32_t script_variable_record_destroy_003d5dd0(LevelLoadMemory& m, LevelLoadHost& host,
+                                                      std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+std::uint32_t script_type_record_destroy_003d6f40(LevelLoadMemory& m, LevelLoadHost& host,
+                                                  std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+std::uint32_t script_field_vector_destroy_003d7190(LevelLoadMemory& m, LevelLoadHost& host,
+                                                    std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+std::uint32_t script_field_vector_slot_003d7370(const LevelLoadMemory& m, std::uint32_t self, std::uint32_t index);
+std::uint32_t script_argument_vector_construct_003d6010(LevelLoadMemory& m, std::uint32_t self);
+std::uint32_t script_member_function_construct_003d7380(LevelLoadMemory& m, LevelLoadHost& host,
+    std::uint32_t self, std::uint32_t name, std::uint32_t function, std::uint32_t result_type,
+    std::uint32_t count, std::uint32_t arguments, std::uint32_t stack);
+std::uint32_t script_variable_member_vector_destroy_00397f80(LevelLoadMemory& m, LevelLoadHost& host,
+                                                              std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+std::uint32_t script_type_auxiliary_vector_destroy_0013a040(LevelLoadMemory& m, LevelLoadHost& host,
+                                                             std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+std::uint32_t script_enum_vector_destroy_003d95d0(LevelLoadMemory& m, LevelLoadHost& host,
+                                                   std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+void script_enum_vector_clear_003d96c0(LevelLoadMemory& m, std::uint32_t self);
+void script_field_register_003d88e0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t type,
+                                    std::uint32_t name, std::uint32_t value, std::uint32_t offset,
+                                    std::uint32_t stack);
+void script_field_append_003d8a10(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t fields,
+                                  std::uint32_t value, std::uint32_t stack);
+// Raw queued-message nodes are 20 bytes: previous/next and {transport, owned message, borrowed target}.
+// Erasure destroys nodes only; the pump/clear separately release their payloads.
+std::uint32_t queued_message_iterator_value_003c92d0(const LevelLoadMemory& m, std::uint32_t iterator);
+void queued_message_iterator_advance_003c92e0(LevelLoadMemory& m, std::uint32_t iterator, std::uint32_t distance);
+void queued_message_list_begin_003c9340(LevelLoadMemory& m, std::uint32_t out, std::uint32_t list);
+void queued_message_list_erase_003c9ea0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t out,
+                                       std::uint32_t list, std::uint32_t first, std::uint32_t last);
+void queued_message_list_erase_one_003c9fe0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t out,
+                                           std::uint32_t list, std::uint32_t position);
+// Insert-before writes the node iterator to out and returns zero, not the allocated node.
+std::uint32_t queued_message_list_insert_003ca0e0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t out,
+                                                  std::uint32_t list, std::uint32_t position,
+                                                  std::uint32_t value, std::uint32_t stack);
+std::uint32_t queued_message_list_temporary_node_003ca2b0(std::uint32_t self);
+std::uint32_t queued_message_list_construct_003ca2e0(LevelLoadMemory& m, std::uint32_t list);
+void queued_message_list_end_003ca3e0(LevelLoadMemory& m, std::uint32_t out, std::uint32_t list);
+// List owners destroy nodes only, then optionally free self for positive signed low-halfword flags.
+// Wrapper destructors always call their base in nondeleting mode; payload release remains separate.
+std::uint32_t queued_message_list_destroy_003ca300(LevelLoadMemory& m, LevelLoadHost& host,
+                                                  std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+std::uint32_t queued_message_list_impl_destroy_003ca360(LevelLoadMemory& m, LevelLoadHost& host,
+                                                       std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+std::uint32_t queued_message_list_base_destroy_003ca3f0(LevelLoadMemory& m, LevelLoadHost& host,
+                                                       std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+std::uint32_t queued_message_list_wrapper_destroy_003ca4d0(LevelLoadMemory& m, LevelLoadHost& host,
+                                                          std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+// The target-key tree owns pairs at node+0xc and lists at node+0x10, never their payloads/targets.
+// Destruction leaves the original map count/root/header words unchanged; it is not a reusable clear.
+// Subtree callers must supply a constructed node; the installed native service rejects null.
+std::uint32_t queued_message_tree_construct_003ca2c0(LevelLoadMemory& m, std::uint32_t self, std::uint32_t compare);
+std::uint32_t queued_message_tree_destroy_003ca460(LevelLoadMemory& m, LevelLoadHost& host,
+                                                  std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+void queued_message_tree_destroy_subtree_003ca530(LevelLoadMemory& m, LevelLoadHost& host,
+                                                 std::uint32_t map, std::uint32_t node, std::uint32_t stack);
+void queued_message_tree_guarded_delete_003ca860(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t node, std::uint32_t pool, std::uint32_t destroy,
+                                               std::uint32_t file, std::uint32_t line, std::uint32_t stack);
+std::uint32_t queued_message_pair_destroy_003ca940(LevelLoadMemory& m, LevelLoadHost& host,
+                                                  std::uint32_t self, std::uint32_t flags, std::uint32_t stack);
+void queued_message_tree_deallocate_node_003ca9a0(LevelLoadMemory& m, LevelLoadHost& host,
+                                                std::uint32_t allocator, std::uint32_t node, std::uint32_t count,
+                                                std::uint32_t stack);
+std::uint32_t queued_message_tree_node_allocator_003caa00(std::uint32_t self);
+void queued_message_tree_destroy_pair_003caa10(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t allocator, std::uint32_t pair, std::uint32_t stack);
+std::uint32_t queued_message_tree_value_allocator_003caa40(std::uint32_t self);
+// The original pending/active lists. List helpers and virtual calls dispatch through the host;
+// the live default pending queue remains a distinct typed counterpart.
+std::uint32_t message_pump_003c8de0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack);
+void message_clear_003c8c70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack);
+std::uint32_t object_message_filter_003cc850(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t object, std::uint32_t message);
+std::uint32_t script_message_filter_003e1aa0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t manager,
+                                            std::uint32_t object, std::uint32_t message, std::uint32_t stack);
+std::uint32_t human_script_projection_0015c060(const LevelLoadMemory& m, std::uint32_t human);
+// Shared by the original pump/clear and retained native queues; line identifies the ownership phase.
+void queued_message_release(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t message, std::uint32_t line);
 // 003c9d60(msg, flag): the base destructor (00100740 when (s16)flag > 0).
 std::uint32_t message_destroy_003c9d60(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag);
 // 00429cb0(delay): the latency average (0x005723e8 count, 0x005723e0 total seconds, 0x005723d8 mean) for 0..999 ms.
@@ -689,6 +1048,9 @@ void net_latency_00429cb0(LevelLoadMemory& m, std::uint32_t delay);
 // low 2 bits (the transport), +0x14 = the key buf+4; the latency 00429cb0(clock - +0xc).
 std::uint32_t message_construct_received_003c9db0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
                                                   std::uint32_t type, std::uint32_t buf);
+// Base serialiser: writes the clock/transport and key when the buffer has eight bytes, then always returns -1.
+std::uint32_t message_header_003c9ca0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t key,
+                                      std::uint32_t cap, std::uint32_t buf);
 // 0014d270(msg, flag): the locomotion message's destructor (vtable 0x004e0100 +8).
 std::uint32_t move_message_destroy_0014d270(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag);
 // 003e5d70(msg): its clone (+0xc): 0x60 bytes ("character.cc" 0x40e), the base, action and +0x30..+0x58 words.
@@ -739,6 +1101,21 @@ void human_weapon_sync_001b2d20(LevelLoadMemory& m, LevelLoadHost& host, std::ui
 // message 0x43 kind 1 (payload 0 when bit 0x40 is set) to the human through 003c9420(msg, human, 1).
 void human_network_section_001b1710(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t human, std::uint32_t stack);
 
+// cNetPathMsg (vtable 004de510, name 0051f0c0, network type 0051f0c8).
+// Clone 002d7780 copies members, not padding; Pack 002d79d0 has a 0x20-byte packet.
+// Receive 002d7a80 has a 0xa0 frame and queues transport 0 to its receipt-time NetMap object.
+std::uint32_t net_path_message_destroy_001606c0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                std::uint32_t flag);
+std::uint32_t net_path_message_clone_002d7780(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg);
+void net_path_message_destination_002d79a0(LevelLoadMemory& m, std::uint32_t msg, std::uint32_t out);
+std::uint32_t net_path_message_serialise_002d79d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                  std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap,
+                                                  std::uint32_t buf);
+std::uint32_t net_path_message_receive_002d7a80(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf,
+                                                std::uint32_t stack);
+void net_path_message_send_002d7be0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                    std::uint32_t key, std::uint32_t route);
+
 // ---- the generators' cEnableMsg (vtable 0x004e0880) / cDisableMsg (0x004e0860) (checkpoint 132ln5h11) -----------
 // Destructors (+8): the own vtable, 003c9d60(msg, 0), 00100740 when (s16) flag > 0.
 std::uint32_t disable_message_destroy_0016fc70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag);
@@ -758,6 +1135,14 @@ std::uint32_t enable_message_serialise_003ff850(LevelLoadMemory& m, LevelLoadHos
 // (enable)(object, buf +8); 0xc.
 std::uint32_t disable_message_receive_003ff5d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf);
 std::uint32_t enable_message_receive_003ff8b0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf);
+void human_net_enable_001b3a60(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t object, std::uint32_t client);
+void human_net_disable_001b3960(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t object, std::uint32_t client);
+// 00428ef0 falls back to GOBJ lookup only when the NetMap entry is absent,
+// invokes +20, then transfers ownership for a nonnegative payload. 00429190
+// invokes +24 only through the NetMap. Both clear the receive guard on exit.
+std::uint32_t activate_message_receive_00428ef0(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t buf, std::uint32_t stack);
+std::uint32_t deactivate_message_receive_00429190(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf);
 // 134lt6: cNetNPCMsgs (002d7290's message, vtable 0x004de4d0): the destructor 002d6380, the clone 002d6250 (0x3c bytes)
 // and the serialiser 002d7100 (0x18 bytes: header, s8 type, three words; type *0x0051f0a0).
 std::uint32_t npc_message_destroy_002d6380(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag);
@@ -814,6 +1199,27 @@ std::uint32_t despawn_message_receive_002d1810(LevelLoadMemory& m, LevelLoadHost
                                                std::uint32_t stack);
 
 // ---- the NPC copy message cNetCopyMsg (vtable 0x004de110, type 0x0051ee58, serial type 0x0051ee50; 134lt11) ------
+// Member construction and assignment preserve untouched bytes, including padding.
+std::uint32_t transfer_vector_copy_00132020(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from);
+std::uint32_t transfer_state_copy_002c5a70(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from);
+std::uint32_t transfer_regions_copy_002c5a80(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from);
+std::uint32_t npc_transfer_assign_002c5f20(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from);
+std::uint32_t ai_target_transfer_assign_002c5ee0(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from);
+std::uint32_t path_navigator_transfer_assign_002c5e50(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from);
+std::uint32_t path_transfer_assign_002c5e20(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from);
+std::uint32_t target_awareness_assign_002c5d90(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from);
+std::uint32_t state_machine_change_0016e170(LevelLoadMemory& m, std::uint32_t self, std::uint32_t value,
+                                           std::uint32_t priority);
+std::uint32_t npc_transfer_construct_0015ad10(LevelLoadMemory& m, std::uint32_t self);
+std::uint32_t ai_transfer_construct_0015acd0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
+std::uint32_t ai_target_transfer_construct_0015acc0(std::uint32_t self);
+std::uint32_t path_navigator_transfer_construct_0015acb0(std::uint32_t self);
+std::uint32_t path_transfer_construct_0015aca0(std::uint32_t self);
+std::uint32_t transfer_object_id_construct_0015ac90(LevelLoadMemory& m, std::uint32_t self, std::uint32_t value);
+std::uint32_t target_awareness_construct_0015ac70(LevelLoadMemory& m, std::uint32_t self);
+std::uint32_t network_transfer_construct_001584b0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
+std::uint32_t network_transfer_copy_002c5590(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t to,
+                                            std::uint32_t from);
 // cNPC::GetCopyMsg 00158350 builds it (0x310 bytes; +24 the NPC's ID, +30 the cNetworkTransferNpc payload).
 // 002c5460(msg, flag): the destructor (+8). 002c54c0(msg): the clone (+0xc; 0x310 bytes, 0x004ac8e8 line 0x16).
 std::uint32_t copy_message_destroy_002c5460(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag);
@@ -825,10 +1231,11 @@ std::uint32_t copy_message_serialise_002c5c80(LevelLoadMemory& m, LevelLoadHost&
                                               std::uint32_t typeptr, std::uint32_t cap, std::uint32_t buf);
 // 002c60f0(msg, buf): the message from a received record (003c9e30 type 0x0051ee58, the member constructors, the
 // copies).
-void copy_message_build_002c60f0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t buf);
+std::uint32_t copy_message_build_002c60f0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t buf);
 // cNetCopyMsg_CopyMsgCallback 002c5b80(.., buf a3): in the level the message (002c60f0 at sp+0x20); the object of
 // buf +8 (0040c540) whose controller answers +44 and whose +88 is 2 gets cNetNPC_ConvertToNpc 002d5ee0(controller,
-// msg + 0x30); then 0042ce10(&id) and 003c9d60; 0x2f0.
+// msg + 0x30); reread the controller after each virtual. Then 0042ce10(&id) and 003c9d60; 0x2f0.
+// Frame 0x340 below `stack`, with id at caller SP-8.
 std::uint32_t copy_message_receive_002c5b80(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf, std::uint32_t stack);
 
 // ---- the NPC ownership transfer's NetObjectMgr part (134lt13; NET_INLEVEL.md "The NPC ownership transfer") --------
@@ -847,17 +1254,22 @@ void net_add_copy_msg_0042d310(LevelLoadMemory& m, LevelLoadHost& host, std::uin
 // original reads through null).
 void net_transfer_request_0042d360(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t idp, std::uint32_t peer,
                                    std::uint32_t stack);
+// cSwitchControllersMsg: copy only the base header and action byte; preserve allocation padding.
+std::uint32_t switch_controllers_message_destroy_0015ac10(LevelLoadMemory& m, LevelLoadHost& host,
+                                                          std::uint32_t msg, std::uint32_t flag);
+std::uint32_t switch_controllers_message_clone_0015b470(LevelLoadMemory& m, LevelLoadHost& host,
+                                                        std::uint32_t msg);
 // NetObjectMgr_RemoveTransferTimer 0042d110(&id) (0042d300 forwards to it): the debug print 00127358
 // ("RemoveTransferTimer timer for %.8X\n" 0x004bfab0), then the id's node in 0x00582720 is erased when present.
 void net_remove_transfer_timer_0042d110(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t idp);
 // 0042ce10(&id) (func_0042CE10.c, after cNetNPC_ConvertToNpc): on the host (or solo) 0042d300(&id); otherwise the
 // cNetTransferRecvMsg (003c9e30 type 0x00583990 at sp+0x20, vtable 0x004e1160, +24 the id, +1c 0x40, byte +20 2)
-// to the host (003fb020(0, msg, 0, 0)), then the destructor.
+// to the host (003fb020(0, msg, 0, 0)), then the destructor. Frame 0x50 below `stack`.
 void net_transfer_received_0042ce10(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t idp, std::uint32_t stack);
 // cNetTransferRecvMsg (vtable 0x004e1160): the destructor 0042ced0, the clone 0043ff70 (0x28 bytes, the heap file
 // "NetTransferRecvMsg.hh" 0x004c0300 line 0x14), the serialiser 00440160 (0xc bytes: 003c9ca0's header, +8 the
 // message's +24; type *0x00583988) and the receive 00440100 (under the receive guard, in a level 0042d300 with the
-// record's +8; 0xc).
+// record's +8 at caller SP-8; 0xc). Receive frame 0x20 below `stack`.
 std::uint32_t transfer_recv_message_destroy_0042ced0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
                                                      std::uint32_t flag);
 std::uint32_t transfer_recv_message_clone_0043ff70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg);
@@ -866,6 +1278,24 @@ std::uint32_t transfer_recv_message_serialise_00440160(LevelLoadMemory& m, Level
                                                        std::uint32_t buf);
 std::uint32_t transfer_recv_message_receive_00440100(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf,
                                                      std::uint32_t stack);
+// Checkpoint 134x3: cNetLevelInfoMsg (vtable 0x004e1180, NetLevelInfoMsg.cc; the host's 00429d30 sends one to each
+// client 00429a90 queued). NetLevelInfoMsg_Send 00440450(msg, key, typeptr, .., cap t1, buf t2): with cap >= 12 and a
+// buffer, 003c9ca0's header, buf +8 = the message's +0x24 (the level index *0x00494198), *typeptr = *0x00583998 and 12
+// (else -1); then printf("\n\n*** cNetLevelInfoMsg: sending\n") (0x004c0330) whatever the result.
+std::uint32_t net_level_info_send_00440450(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t key,
+                                           std::uint32_t typeptr, std::uint32_t cap, std::uint32_t buf);
+// cNetLevelInfoMsg_NetReceive 00440370(a0, a1, a2, buf): under the receive guard (0x005723c8), the record's +8 against
+// the local level index *0x00494198: equal, GuiWidget_SendMessage(canvas, canvas, 0x1e, 1, 0); else (canvas, canvas,
+// 0x1e, 0, "F_TO_CONNECT" 0x004c0318); each only when Gui_Canvas() returns one. Returns 12 (the bytes consumed). The
+// canvas message goes through `canvas` (PORT-ONLY boundary: the GUI is not in this memory); none = no canvas.
+struct NetLevelInfoCanvasMessage {
+    std::uint32_t a3 = 0;
+    std::uint32_t t0 = 0;
+};
+constexpr std::uint32_t kNetLevelInfoFToConnect = 0x4c0318;  // 00440370's own "F_TO_CONNECT"
+NetLevelInfoCanvasMessage net_level_info_message_00440370(std::int32_t received_level, std::int32_t local_level);
+std::uint32_t net_level_info_receive_00440370(LevelLoadMemory& m, std::uint32_t buf,
+                                              const std::function<void(const NetLevelInfoCanvasMessage&)>& canvas);
 // The enabled list 0x004ea1b0 (npc.cc's std::list<cEnabledListItem*>: +0 the count, the header node at +4: +4 the
 // last, +8 the first; nodes {prev, next, item}, pushed by 00138ea0) of {+0 the controller's actor id, +4 the enabled mask,
 // +8 the transfer timer (float)}. cNPC_GetEnabled 0015b060(controller) and cNPC_SetEnabled 0015b220(controller, bit,
@@ -881,11 +1311,15 @@ std::uint32_t npc_enabled_item(const LevelLoadMemory& m, std::uint32_t id);
 // from the body (+0xa4's virtual: the controller's +30 here; its +c's top byte - 1) or the local slot; AddActivate
 // 0042e180(the actor, v) when r was 0.
 void npc_activate_00157940(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t controller, std::uint32_t v);
-// cNPC_Activate_cGOBJP 00157800(controller, gobj) in a network game (npc_46.c): when the controller answers +44
-// (cNPC_WantsToBeActive), v = -1, or for a gobj: a generator-like object answering either of its +58 object's +54 /
-// +58 virtuals takes its NPC info owner (00434440), else its id's top byte - 1; then 00157940(v). The port's gobjs
-// are players or 0 (a generator-like gobj throws naming 00157800).
-void npc_activate_00157800(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t controller, std::uint32_t gobj);
+// 00157a40: the actor's byte-valued +108, then (only when dying/dead) the controller's +164.
+bool npc_wants_to_be_active_00157a40(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t controller);
+// 00157800: solo calls body +5c(1); multiplayer gates on controller +44, resolves the target's actual NPCInfo
+// owner (controller +58/+5c) or encoded player slot, then calls controller +c8. Both predicates reread the target
+// controller. stack is the caller's SP; the NPCInfo local occupies SP-4.
+void npc_activate_00157800(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t controller,
+                            std::uint32_t gobj, std::uint32_t stack);
+void npc_deactivate_gobj_001573d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t controller,
+                                  std::uint32_t gobj, std::uint32_t stack);
 // cNPC_DeactivateLocal 001577b0(controller, a): SetEnabled(a, 0); when nothing is left enabled the controller's +b8
 // (Reset) is the caller's (returns 1 then).
 bool npc_deactivate_local_001577b0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t controller, std::uint32_t a);
@@ -897,7 +1331,9 @@ bool npc_deactivate_local_001577b0(LevelLoadMemory& m, LevelLoadHost& host, std:
 //    whose mask bit is set, stopping at one active (00434190) in its active terrain (00433ec0); when there is none or
 //    the retry time 0x004ea380 is before cDME_GetTime(1) (0042b1a0): +169 = 0, t = 0, and for p > 0 AddCopyMsg
 //    0042d310(&id, +90's message), AddDeactivate 0042da30(actor, 0, p), the print 0x0049b730 and 0x004ea380 = time +
-//    0xfa. An absent actor (+14 clear) throws (the host's takeover of a dropped owner's NPC is not ported);
+//    0xfa. An actor with +14 clear is taken over (134lt17): the transfer of this controller (00158350's 001584b0 /
+//    00148b50, PORT-ONLY heap container), the 0x00582730 kind-1 notice at once, the new controller's human +14 = 1,
+//    00148cd0 from the transfer, +169 = 1, the print 0x0049b6d0;
 //  - else an owner that is not a player (or -1 without the previous owner): the print 0x0049b780, DisconnectOwner
 //    00435d80(&id, 0), +169 = 1 and the owner's mask bit cleared;
 //  - else t (item +8) grows by dt while the owner has the NPC active outside its active terrain (0 otherwise); past
@@ -927,6 +1363,23 @@ std::uint32_t health_message_serialise_00431bc0(LevelLoadMemory& m, LevelLoadHos
 std::uint32_t health_message_receive_00431a70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf,
                                               std::uint32_t stack);
 
+// ---- cNetActivateAndControlMsg (vtable 0x004e0ea0, name 0x00582680 MSGGAME_NET_ACTIVATEANDCONTROL_REQUEST, serial
+// type 0x00582688; 134lt16, NetActivateAndControlMsg_2.c) -----------------------------------------------------------
+// 0042ca40 the destructor, 0042caa0 the clone (0x30 bytes, "NetActivateAndControlMsg.hh" 0x4bfa90 line 0x1c: the base
+// words +4..+1c, the byte +20, +24..+2c), 0042cc40 the serialiser (12 bytes: the 8-byte header, +8 the message's +2c;
+// the serial type *0x00582688; -1 for cap < 12, no buf or no typeptr).
+std::uint32_t activate_control_message_destroy_0042ca40(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                        std::uint32_t flag);
+std::uint32_t activate_control_message_clone_0042caa0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg);
+std::uint32_t activate_control_message_serialise_0042cc40(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                          std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap,
+                                                          std::uint32_t buf);
+// 0042ccc0 cNetActivateAndControlMsg_ActivateAndControlCallback(.., buf a3): under the receive guard, while 005721d0 is
+// set, the NetMap (0055c7a0) object of the packet's key +4 gets a new notice (vtable 0x004e0ea0, +1c 0x40, +2c the
+// object's own +c) queued by 003c9350(msg, object, 0, 0); a first notice (+2c the packet's +8) is built and destroyed
+// unused. Returns 0xc. Frame 0x90 below `stack` (PORT-ONLY size).
+std::uint32_t activate_control_message_receive_0042ccc0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf,
+                                                        std::uint32_t stack);
 // ---- the network game's start NetPlayGameMsg (vtable 0x004e0ec0, name 0x00582740, serial type 0x00582738;
 // checkpoint 134eq1, the level-start roster GuiEquipmentSetup) ------------------------------------------------------
 // 00429b30 cDME_SendPlayGame: byte 0x00572400 = 1, then the message (003c9e30(msg, 0x00582740), the vtable) sent to
@@ -1007,6 +1460,26 @@ std::uint32_t generator_release_message_serialise_0021d370(LevelLoadMemory& m, L
 // (0 vtable 0x004db660, 1 0x004db640, 2 0x004db620, 3 0x004db600 with byte +0x28 = halfword buf +0x10) delivered to
 // the node's object +0x10 (003c9350(msg, object, 0, 0)) and destroyed (base vtable, 003c9d60); 0x14. Frame 0x120.
 std::uint32_t generator_base_message_receive_0021d6c0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf,
+                                                      std::uint32_t stack);
+
+// ---- nMSGGAME::cGeneratorDataMessage "GeneratorData Message" (vtable 0x004db5e0, type 0x004a4a78; 134x3c) -------
+// Generator.cc: the script natives Pause 0021cb90 / Unpause 0021caf0 (+0x28 0, +0x24 the new +d1), SetMinSpawnDistance
+// 0021ca30 (+0x28 1, +0x24 cvt.w.s of the new +b8), ResetPulse 0021c9a0 (+0x28 2) and the owner's SendCreated
+// 0021da70 (kinds 0 and 1 to a loaded client) build it with byte +0x20 = 4; the receiver 00221610 (00221a00..00221a88)
+// applies the kind. 0021c940(msg, flag): the destructor (vtable 0x004db5e0, 003c9d60; 00100740 when flag > 0).
+std::uint32_t generator_data_message_destroy_0021c940(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                      std::uint32_t flag);
+// 0021c830(msg): the clone (0x2c bytes, 0x004a4c78 line 0xfd): the cMessage words, +0x24 and byte +0x28.
+std::uint32_t generator_data_message_clone_0021c830(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg);
+// 0021d110(msg, key, typeptr, .., cap t1, buf t2): the 0x10-byte record: 003c9ca0's header, +0xc the word +0x24,
+// byte +8 the byte +0x28; *typeptr = [0x004f56d0] and 0x10 (-1 without typeptr, cap < 0x10 or no buf).
+std::uint32_t generator_data_message_serialise_0021d110(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                                        std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap,
+                                                        std::uint32_t buf);
+// 0021d240(.., buf a3), GeneratorDataMessageCallback: in the level, for the NetMap node of buf +4 (001bb080 on
+// 0x0055c7a0), the message (003c9e30 type 0x004a4a78, vtable 0x004db5e0, byte +0x28 = byte buf +8, +0x24 = buf +0xc)
+// delivered to the node's object +0x10 (003c9350(msg, object, 0, 0)) and destroyed (003c9d60); 0x10. Frame 0x70.
+std::uint32_t generator_data_message_receive_0021d240(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf,
                                                       std::uint32_t stack);
 
 // ---- an actor's NetMap registration and its NPC info owner (checkpoint 132ln5h12; NET_INLEVEL.md 4.22) ---------

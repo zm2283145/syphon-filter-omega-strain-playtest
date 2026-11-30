@@ -19,6 +19,18 @@
 
 namespace omega::online {
 
+// PORT-ONLY (134p5n1, research/PS5.md "Calls that resolve but fail inside"): a step trace of the client side of the
+// transport (the socket's non-blocking state, connect, each early poll / read) and of the online start
+// (OnlineLobby::start). Off (null) by default; the PS5 front end points it at its log, so a hang inside the network
+// start names its last step. The trace function must not call back into the transport.
+using NetTrace = void (*)(const std::string& line);
+void set_net_trace(NetTrace trace);
+bool net_tracing();
+void net_trace(const std::string& line);  // nothing without a trace
+// Tests only (134p5n1): sockets opened while this is on are left blocking, as the PS5 runtime may leave them, so
+// the select() guards are what keeps a client from waiting in recv.
+void set_blocking_sockets_for_test(bool on);
+
 // "a.b.c.d" or a host name (resolved to IPv4 with getaddrinfo); host byte order.
 std::optional<std::uint32_t> resolve_ipv4(const std::string& host);
 // "host[:port]" -> host, port (default_port when absent). nullopt on a bad port.
@@ -48,6 +60,7 @@ public:
 private:
     std::intptr_t sock_ = -1;
     std::uint16_t port_ = 0;
+    bool guard_ = false;  // 134p5n1: each further recvfrom waits for select()'s readable answer (see TcpClient)
 };
 
 // PORT-ONLY (checkpoint 132on2e, online_upnp.hpp): one blocking HTTP/1.1 exchange (send `request`, read until the
@@ -114,6 +127,11 @@ private:
     std::vector<std::uint8_t> out_;
     FrameReader reader_;
     std::string error_;
+    // 134p5n1: true when the socket's non-blocking state cannot be trusted (always on the PS5, else when fcntl /
+    // ioctlsocket did not take): no recv / send is made without select() first reporting the socket ready, so a
+    // blocking socket cannot stall the caller (the PS5's online start hung in recv after the server's first answer).
+    bool guard_ = false;
+    unsigned traced_polls_ = 0;  // the polls traced for this connection (the first few)
 };
 
 }  // namespace omega::online

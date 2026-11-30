@@ -5,8 +5,8 @@
 // callback list 0055a2e0 (003ea1d0), the same list the script pump 003e9e30
 // advances (ScriptScheduler). The event's +10 virtual 0021b890 calls the
 // victim's damage virtual +100 with category 1. game::CreateBlast 0021a170 is
-// the script entry. Single player only (005721c8 clear): the network message
-// of 0021a200 is not reproduced. The request 002727b0 is returned as data, not
+// the script entry. In multiplayer 0021a200 sends cNetCreateBlastMsg before
+// local effects; received calls use quiet=1. The request 002727b0 is returned as data, not
 // run: it is the tremor add (camera shake / pad rumble; AddTremor 0012f910 uses
 // it too), not a light (checkpoint 120h). There is no impulse: the strength only selects the type.
 #include "actor_damage.hpp"
@@ -38,6 +38,9 @@ struct BlastObject {
     std::optional<bool> controller_player_54;    // +58 controller's virtual +54 (nullopt: no controller)
     float health_40{};
     RootVector position_e4{};                    // virtual +e4
+    // Port host callback: native reads +e4 only after active, authority and
+    // health gates. Empty uses the snapshot above (golden/interpreter cases).
+    std::function<RootVector()> read_position_e4;
 };
 // The blast source (a0): the thrower or the scripted object.
 struct BlastSource {
@@ -51,6 +54,7 @@ struct BlastRequest {
     bool kind{};                                 // a2: type 2 when set, else 13
     std::optional<RootVector> point;             // a3 (nullopt: the source's +e4, or (0, 0, 0, 1))
     bool skip_humans{};                          // t0
+    bool quiet{};                                // t1: bullets/projectiles and received packets pass 1
     float strength{},inner{},outer{};            // f12, f13, f14
 };
 // 002727b0(*004ffbdc, &P, 1.0, 1.0, inner * 1.0, outer * 2.0) (0048a9a0, 0048a9a8):
@@ -79,7 +83,7 @@ struct BlastResult {
 // 0021a200 without the scheduling. A null registry entry is skipped unless
 // skip_humans is set (the original then reads +4c of the null pointer): that
 // throws, as do values outside the integer range at the conversions.
-BlastResult prepare_blast(const BlastRequest& request,std::span<const BlastObject> registry);
+BlastResult prepare_blast(const BlastRequest& request,std::span<const BlastObject> registry,bool dead_ok=true);
 
 // 0021b890: the victim's +100(victim, source or null, 1, type, null, 0, &P, float(damage)).
 struct ExplosionDamageCall {
@@ -123,7 +127,13 @@ public:
 class ExplosionWorld {
 public:
     ExplosionWorld(BlastObjects& objects,ScriptScheduler& events);
-    BlastResult blast(const BlastRequest& request);
+    // 0021a200 sends before the local effects in multiplayer. A received
+    // 002c6370 call uses quiet=1 and must never echo the packet.
+    void set_network_send(bool multiplayer, std::function<void(const BlastRequest&)> send);
+    // 0021a200: the <=0 health gate is active in solo and on the session
+    // host, but a multiplayer joiner still schedules those victims.
+    void set_session_host(bool host) { session_host_ = host; }
+    BlastResult blast(const BlastRequest& request, bool quiet = false);
     // game::CreateBlast(GOBJ, int, float, float, float) = 0021a170:
     // 0021a200(003cc820(object), damage, 1, null, 0, 0, strength, inner, outer).
     // `object` 0 is the null object.
@@ -133,6 +143,9 @@ public:
 private:
     BlastObjects& objects_;
     ScriptScheduler& events_;
+    bool multiplayer_{};
+    bool session_host_{true};
+    std::function<void(const BlastRequest&)> network_send_;
     std::vector<BlastFlash> flashes_;
     std::size_t fired_{};
 };

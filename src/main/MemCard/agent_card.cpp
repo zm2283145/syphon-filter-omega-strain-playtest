@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <iostream>
 #include <stdexcept>
 #include <system_error>
 
@@ -340,8 +341,14 @@ bool FolderAgentCard::write(std::string_view name, std::span<const std::uint8_t>
     }
     std::error_code ec;
     std::filesystem::rename(temp, *path, ec);
-    if (ec) std::filesystem::remove(temp, ec);
-    return !ec;
+    if (ec) {
+        // Cleanup has its own result. A successful removal must not turn a
+        // failed replacement of the existing save into a reported success.
+        std::error_code cleanup_error;
+        std::filesystem::remove(temp, cleanup_error);
+        return false;
+    }
+    return true;
 }
 
 bool FolderAgentCard::remove(std::string_view name) {
@@ -385,7 +392,11 @@ bool FolderAgentCard::format() {  // 0040db10
             aside += ".formatted-" + std::to_string(n);
             if (std::filesystem::exists(aside, ec)) continue;
             std::filesystem::rename(directory_, aside, ec);
-            if (ec) return false;
+            if (ec) {
+                std::cerr << "0040db10 card format rename '" << directory_.string() << "' -> '"
+                          << aside.string() << "' failed: error " << ec.value() << " (" << ec.message() << ")\n";
+                return false;
+            }
             break;
         }
     }

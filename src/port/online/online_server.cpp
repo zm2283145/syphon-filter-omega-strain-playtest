@@ -4,6 +4,7 @@
 
 #include "online_files.hpp"
 #include "online_hash.hpp"
+#include "online_rt.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -145,6 +146,9 @@ std::map<std::string, std::string> parse_server_config(std::string_view text, Se
             cfg.server_name = value;
         } else if (key == "admin_token") {
             cfg.admin_token = value;
+        } else if (key == "player_registration_enabled") {
+            if (value != "0" && value != "1") throw bad();
+            cfg.player_registration_enabled = value == "1";
         } else if (key == "public_ip") {
             cfg.public_ip = value;
         } else if (key == "port") {
@@ -219,7 +223,13 @@ std::map<std::string, std::string> parse_server_config(std::string_view text, Se
                    key == "original_port" ||
                    // 134on5 (ONLINE.md §8.7): the RT security key and the DNS responder, read by omega_server_main
                    key == "original_rt_key" || key == "original_rt_elf" || key == "original_rt_encrypt_replies" ||
-                   key == "dns_port" || key == "dns_ip" || key == "dns_dnas_ip" || key == "dns_upstream" || key == "dns_names") {
+                   key == "dns_port" || key == "dns_ip" || key == "dns_dnas_ip" || key == "dns_upstream" || key == "dns_names" ||
+                   key == "nat_port" ||
+                   // 134web1 (ONLINE_DEPLOY.md §14): the web admin page, read by omega_server_main
+                   // (web_admin_config, online_web_admin.hpp)
+                   key == "web_admin" || key == "web_port" || key == "web_bind" || key == "web_session_idle" ||
+                   key == "player_web" || key == "player_web_port" || key == "player_web_bind" ||
+                   key == "dnas_control") {
             extra[key] = value;
         } else {
             throw std::runtime_error("server config line " + std::to_string(number) + ": unknown key " + key);
@@ -410,6 +420,7 @@ void OmegaServer::on_connect(std::uint32_t conn, std::uint32_t peer_ip, ClientKi
     c.id = conn;
     c.peer_ip = peer_ip;
     c.kind = kind;
+    c.connected_at = clock_ ? clock_() : 0;
     int open = 0;
     for (const auto& [id, other] : conns_)
         if (other.peer_ip == peer_ip && !other.closing) ++open;
@@ -989,6 +1000,10 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
         // 0x38: MessageID "1", the LocationID +0x18 (lobby +0x1f38), ApplicationID +0x1c, ServerType 2 +0x20. The
         // answer (entry 4, 0xb4): Confirmation +0x15 (0 = success), a ConnectInfo +0x18 whose SessionKey (+0x90)
         // Callback_MGCLServerSessionBegin 0x00445260 keeps as the MGCL session key (D_00584220, the ServerReport's).
+        // 134on7: GlobalMediusTypeServerSessionBeginCallback 0x002cef90 keeps its first NetAddress (+0x1c) as the NAT
+        // service (MGCLSetNATServiceAddress); for ServerType 1 / 2 MGCLAuthenticationSend 0x002cf078 resolves the
+        // host's address there before it sends entry 1, and NetIResolveAddr 0x002e0f90 refuses unless its type is 3
+        // (online_rt.hpp nat_service_answer). So that address is omega_server's NAT service (UDP nat_port), type 3.
         if (!sized(msize::MgclSessionBeginRequest)) return;
         const std::string key = to_hex(random_bytes(8));
         MgclSession s;
@@ -1000,9 +1015,16 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
         auto r = response(b, msize::MgclSessionBeginResponse);
         r[0x15] = 0;
         put_connect_info(r, 0x18, config_.public_ip, port, 0, key, to_hex(random_bytes(8)));
+        if (config_.nat_port) {
+            put_i32(r, 0x1c, kNetAddressTypeNatService);
+            put_str(r, 0x20, 16, config_.public_ip);
+            put_i32(r, 0x30, config_.nat_port);
+        }
         send(c.id, mid::MgclSessionBeginResponse, r);
         log("mgcl: conn " + std::to_string(c.id) + " session begin (location " + std::to_string(s.location) +
-            ", application " + std::to_string(s.app_id) + ")");
+            ", application " + std::to_string(s.app_id) + ", server type " + std::to_string(get_i32(b, 0x20)) + "); " +
+            (config_.nat_port ? "NAT service " + config_.public_ip + ":" + std::to_string(config_.nat_port) + " (UDP)"
+                              : "no NAT service (nat_port 0): the host's ServerAuthentication will not come"));
         return;
     }
     case mid::MgclAuthenticationRequest: {
@@ -1337,6 +1359,19 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
     put_connect_info(r, 0x28, config_.public_ip,
                      c.kind == ClientKind::Original && config_.original_port ? config_.original_port : config_.port, 0,
                      c.session_key, to_hex(random_bytes(8)));
+    // 134on8: the second NetAddress of the login answer's ConnectInfo (+0x44) is the lobby's NAT service.
+    // MediusUniqueCallbackAccountLoginResponseHandler 0x0046c9a0 keeps it (MediusSetNatServiceAddress 0x00467d18, and
+    // NetConnect_ClientServerTCP 0x002e0210 again for the MLS move when its type is 3). A PS2 joiner needs it:
+    // SFOLobby_JoinGame 0x0044e430 calls MediusJoinGame 0x00469c10 with JoinType 2 (+0x50), which resolves the
+    // joiner's address there first (NetResolveAddr; NetIResolveAddr 0x002e0f90 refuses unless the type is 3) and only
+    // then sends the queued JoinGame (243) with that address list at +0x94 (MediusCheckRequestQueue 0x00468308). With
+    // a type-1 address MediusJoinGame returned -2 before any JoinGame was sent: SFOLobby_SetError(1) ->
+    // GuiMenuScreen_JoinGame 0x0033e5b0's default text 0x68, "Could not connect to game (a)" (PCSX2 run, 2026-11-01).
+    if (c.kind == ClientKind::Original && config_.nat_port) {
+        put_i32(r, 0x44, kNetAddressTypeNatService);
+        put_str(r, 0x48, 16, config_.public_ip);
+        put_i32(r, 0x58, config_.nat_port);
+    }
     send(c.id, mid::AccountLoginResponse, r);
     log("login: " + c.name + " (id " + std::to_string(c.account_id) + ", " + std::string(platform_name(c.platform())) +
         ") on conn " + std::to_string(c.id));
@@ -1489,6 +1524,7 @@ void OmegaServer::on_world_report(Conn& c, std::span<const std::uint8_t> req) {
 }
 
 void OmegaServer::keep_stats(Conn& c, std::span<const std::uint8_t> blob, const char* source) {
+    if (!accounts_.find(c.account_id)) return;
     if (!valid_stats(blob)) {
         log("stats: " + c.name + " " + source + " ignored (byte 0 is not version 0x0b)");
         return;
@@ -1678,6 +1714,27 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
     put_i32(r, kStatusOffset, status::Success);
     put_i32(r, 0x1c, kGameHostPeerToPeer);
     put_connect_info(r, 0x20, ipv4_text(g.host_ip), g.host_port, g.world_id, c.session_key, to_hex(random_bytes(8)));
+    // 134x1 (research/ORIGINAL_P2P_WIRE.md): a game an original client hosts (through MGCL) runs the original in-level
+    // wire (rt_udp + rt_p2p), so a port joiner gets the same Type 2 ConnectInfo: the port client reads the Type to
+    // pick its transport (OriginalTransport instead of LanTransport).
+    // 134x2 (section 7, one wire per game): so does a game whose port host negotiated cap::OriginalWire (it hosts on
+    // the original wire). Other port hosts' port joiners keep Type 1 (LanTransport).
+    const auto host_it = conns_.find(g.host_conn);
+    const bool host_original_wire = host_it != conns_.end() && host_it->second.has(cap::OriginalWire);
+    if (c.kind == ClientKind::Original && g.mgcl_conn == 0 && !host_original_wire)
+        log("join: " + c.name + " is an original client and world " + std::to_string(world) +
+            "'s port host does not speak the original wire (no cap::OriginalWire): its in-level join will fail");
+    if (c.kind == ClientKind::Original || g.mgcl_conn != 0 || host_original_wire) {
+        // 134on8: the PS2 joiner's net connect goes by the ConnectInfo's Type (+0x20): NetIConnect 0x002e0118 sends
+        // 1 / 3 / 4 to NetConnect_ClientServerTCP and 2 to NetConnect_PeerToPeerUDP 0x002e0760, which needs Type 2 and
+        // takes the address typed 2 (internal) and the one typed 1 (external), a zero port becoming the DME port 3658.
+        // The game is hosted peer to peer (+0x1c 2), so: Type 2, {1 external, 2 internal}, both the host's address as
+        // the server saw it with the port its ServerAuthentication named (the NAT-resolved one). The port's own client
+        // reads only the second address's text and port (read_connect_info), so it keeps Type 1.
+        put_i32(r, 0x20, kNetConnectionTypePeerToPeerUdp);
+        put_i32(r, 0x24, kNetAddressTypeExternal);
+        put_i32(r, 0x24 + 0x18, kNetAddressTypeInternal);
+    }
     // PORT-ONLY (132on2e): the host's relay address, before the response the joiner's hand-off acts on.
     if (relay_ && c.has(cap::Relay) && relay_->virtual_ip(c.id)) {
         if (const auto host_vip = relay_->virtual_ip(g.host_conn)) {
@@ -2402,7 +2459,8 @@ void OmegaServer::on_ext(Conn& c, const Frame& frame) {
         c.cheats_sent = c.has(cap::CheatPolicy) ? (cheats_allowed_for(c.id) ? 1 : 0) : -1;
         send(c.id, ext::Welcome,
              ExtWriter().u16(kProtocolVersion).u32(c.hello.caps).u8(c.cheats_sent == 1 ? 1 : 0).str(config_.server_name).bytes());
-        log("conn " + std::to_string(c.id) + " hello: platform " + std::string(platform_name(h->platform)) + ", build " +
+        log("conn " + std::to_string(c.id) + " hello: platform " + std::string(platform_name(h->platform)) +
+            (h->os.empty() ? std::string(" (no os: a client before 134web1)") : " os " + h->os) + ", build " +
             std::to_string(h->build) + ", caps " + std::to_string(c.hello.caps));
         return;
     }
@@ -2603,6 +2661,230 @@ void OmegaServer::kick_conn(Conn& c, std::string_view reason) {
     if (close_) close_(c.id);
 }
 
+std::vector<OmegaServer::AdminSessionView> OmegaServer::admin_sessions() const {
+    std::vector<AdminSessionView> out;
+    for (const auto& [id, c] : conns_) {
+        if (c.closing) continue;
+        AdminSessionView v;
+        v.conn = id;
+        v.account_id = c.account_id;
+        v.name = c.name;
+        v.kind = c.kind;
+        v.helloed = c.helloed;
+        v.platform = c.platform();
+        v.os = c.kind == ClientKind::Port ? c.hello.os : std::string();
+        v.build = c.kind == ClientKind::Port ? c.hello.build : 0;
+        v.platform_label = platform_label(c.kind, c.helloed, v.platform, v.os);
+        v.peer_ip = c.peer_ip;
+        v.connected_at = c.connected_at;
+        v.world_id = c.world_id;
+        v.channel_id = channel_of(c);
+        if (const auto ch = channels_.find(v.channel_id); ch != channels_.end()) v.channel_name = ch->second.name;
+        v.in_lobby = c.in_channel;
+        v.admin = c.admin;
+        v.note = c.note;
+        out.push_back(std::move(v));
+    }
+    return out;
+}
+
+void OmegaServer::set_conn_note(std::uint32_t conn, std::string note) {
+    if (auto it = conns_.find(conn); it != conns_.end()) it->second.note = std::move(note);
+}
+
+void OmegaServer::player_sign_in(std::uint32_t ip, const std::string& name, const std::string& password,
+                                 PlayerSignInDone done) {
+    const auto now = clock_ ? clock_() : 0;
+    if (!take_token(login_by_ip_[ip], config_.login_attempts_per_ip, config_.login_attempts_per_ip, now) ||
+        !take_token(login_by_name_[lower_name(name)], config_.login_attempts_per_account,
+                    config_.login_attempts_per_account, now)) {
+        ++abuse_.login_refused;
+        log("abuse: player web sign-in from " + ipv4_text(ip) + " refused by login attempt limit");
+        PlayerSignIn r; r.error = "too many sign-in attempts; wait a minute"; r.throttled = true;
+        done(std::move(r));
+        return;
+    }
+    if (login_locked(name, ip, now)) {
+        PlayerSignIn r; r.error = "too many failed sign-ins; try again later"; r.throttled = true;
+        done(std::move(r));
+        return;
+    }
+    if (!AccountStore::valid_name(name) || !AccountStore::valid_password(password)) {
+        PlayerSignIn r; r.error = "denied";
+        done(std::move(r));
+        return;
+    }
+    // hash_params supplies the equal-cost dummy salt for an unknown name.
+    const auto params = accounts_.hash_params(name);
+    ++hash_pending_;
+    ++hash_jobs_;
+    PasswordDone finish = [this, ip, name, done=std::move(done)](std::vector<std::uint8_t> digest) mutable {
+        --hash_pending_;
+        const auto at = clock_ ? clock_() : 0;
+        const Account* account = nullptr;
+        const auto check = accounts_.check_digest(name, digest, at, &account);
+        PlayerSignIn r;
+        if (check == CheckResult::NotFound || check == CheckResult::WrongPassword) {
+            login_failed(name, ip, at);
+            r.error = "denied";
+            log("player web sign-in refused for '" + name + "' from " + ipv4_text(ip) + ": wrong name or password");
+        } else if (check == CheckResult::Banned || !account) {
+            r.error = "denied";
+            log("player web sign-in refused for '" + name + "' from " + ipv4_text(ip) + ": banned");
+        } else {
+            login_failures_.erase(name_key(name, ip));
+            r.ok = true; r.account_id = account->id; r.name = account->name;
+            log("player web sign-in: " + account->name + " from " + ipv4_text(ip));
+        }
+        done(std::move(r));
+    };
+    PasswordWork work = [password, params] { return pbkdf2_sha256(password, params.salt, params.iterations, 32); };
+    if (hash_runner_) hash_runner_(std::move(work), std::move(finish));
+    else finish(work());
+}
+
+void OmegaServer::player_register(std::uint32_t ip, const std::string& name, const std::string& password,
+                                  std::uint32_t accepted_policy, PlayerSignInDone done) {
+    const auto now = clock_ ? clock_() : 0;
+    auto refuse = [&](std::string error, bool throttled=false) {
+        PlayerSignIn r; r.error = std::move(error); r.throttled = throttled;
+        done(std::move(r));
+    };
+    if (!config_.player_registration_enabled) return refuse("registration is disabled");
+    if (accepted_policy != config_.policy_version) return refuse("the policy changed; read and accept the current version");
+    if (!take_token(login_by_ip_[ip], config_.login_attempts_per_ip, config_.login_attempts_per_ip, now)) {
+        ++abuse_.login_refused;
+        return refuse("too many registration attempts; wait a minute", true);
+    }
+    auto& times = registrations_[ip];
+    times.erase(std::remove_if(times.begin(), times.end(), [&](std::uint64_t t) { return t + 3600 <= now; }), times.end());
+    if (config_.registrations_per_hour > 0 && static_cast<int>(times.size()) >= config_.registrations_per_hour)
+        return refuse("too many registrations from this address; try again later", true);
+    if (!AccountStore::valid_name(name)) return refuse("invalid account name");
+    if (!AccountStore::valid_password(password)) return refuse("invalid password");
+    if (accounts_.find(name)) return refuse("account name is taken");
+    const auto params = accounts_.new_hash_params();
+    ++hash_pending_;
+    ++hash_jobs_;
+    PasswordDone finish = [this, ip, name, accepted_policy, params,
+                           done=std::move(done)](std::vector<std::uint8_t> digest) mutable {
+        --hash_pending_;
+        PlayerSignIn r;
+        const auto at = clock_ ? clock_() : 0;
+        auto& completed = registrations_[ip];
+        completed.erase(std::remove_if(completed.begin(), completed.end(),
+            [&](std::uint64_t t) { return t + 3600 <= at; }), completed.end());
+        if (!config_.player_registration_enabled) r.error = "registration is disabled";
+        else if (accepted_policy != config_.policy_version) r.error = "the policy changed; read and accept the current version";
+        else if (config_.registrations_per_hour > 0 &&
+                 static_cast<int>(completed.size()) >= config_.registrations_per_hour) {
+            r.error = "too many registrations from this address; try again later";
+            r.throttled = true;
+        }
+        else if (accounts_.find(name)) r.error = "account name is taken";
+        else {
+            const auto before = accounts_;
+            std::uint32_t id = 0;
+            const auto result = accounts_.create_with_digest(name, params, digest, at, &id);
+            if (result == CreateResult::Created && accounts_.set_accepted_policy(id, accepted_policy)) {
+                bool persisted = false;
+                try {
+                    // The portal must not report success until the same account
+                    // file read by the game has been atomically persisted.
+                    accounts_.save();
+                    persisted = true;
+                } catch (const std::exception& e) {
+                    accounts_ = before;
+                    r.error = "registration temporarily unavailable";
+                    log(std::string("player web account save failed: ") + e.what());
+                }
+                if (persisted) {
+                    completed.push_back(at);
+                    r.ok = true; r.account_id = id; r.name = accounts_.find(id)->name;
+                    log("player web account created: " + r.name + " (id " + std::to_string(id) + ")");
+                }
+            } else {
+                accounts_ = before;
+                r.error = result == CreateResult::NameTaken ? "account name is taken" : "registration failed";
+            }
+        }
+        done(std::move(r));
+    };
+    PasswordWork work = [password, params] { return pbkdf2_sha256(password, params.salt, params.iterations, 32); };
+    if (hash_runner_) hash_runner_(std::move(work), std::move(finish));
+    else finish(work());
+}
+
+void OmegaServer::admin_sign_in(std::uint32_t ip, const std::string& name, const std::string& password,
+                                std::function<void(AdminSignIn)> done) {
+    const std::uint64_t now = clock_ ? clock_() : 0;
+    auto refuse = [&](const std::string& error, const std::string& why) {
+        log("admin web sign-in refused for '" + (name.empty() ? std::string("<admin token>") : name) + "' from " +
+            ipv4_text(ip) + ": " + why);
+        AdminSignIn r;
+        r.error = error;
+        done(std::move(r));
+    };
+    if (name.empty()) {  // the admin token, through the same throttle as ext::AdminCommand's `token`
+        if (config_.admin_token.empty()) return refuse("no admin_token is set; sign in with an admin account", "no admin_token");
+        if (const std::uint64_t locked = login_locked("<admin token>", ip, now))
+            return refuse("too many failed sign-ins; try again in " + std::to_string(locked) + " s",
+                          "locked for " + std::to_string(locked) + " s (failed logins)");
+        if (!equal_digest(sha256(password), sha256(config_.admin_token))) {
+            login_failed("<admin token>", ip, now);
+            return refuse("denied", "wrong token");  // the attempt is not logged (it may be a near miss)
+        }
+        log("admin web sign-in: token from " + ipv4_text(ip));
+        AdminSignIn r;
+        r.ok = true;
+        r.who = "token";
+        done(std::move(r));
+        return;
+    }
+    // The account login's limits (on_login): the attempt rate buckets, then the failed-login throttle.
+    std::string why;
+    if (!take_token(login_by_ip_[ip], config_.login_attempts_per_ip, config_.login_attempts_per_ip, now))
+        why = "login_attempts_per_ip=" + std::to_string(config_.login_attempts_per_ip);
+    else if (!take_token(login_by_name_[lower_name(name)], config_.login_attempts_per_account,
+                         config_.login_attempts_per_account, now))
+        why = "login_attempts_per_account=" + std::to_string(config_.login_attempts_per_account);
+    if (!why.empty()) {
+        ++abuse_.login_refused;
+        return refuse("too many sign-in attempts; wait a minute", "abuse: over " + why + "/min");
+    }
+    if (const std::uint64_t locked = login_locked(name, ip, now))
+        return refuse("too many failed sign-ins; try again in " + std::to_string(locked) + " s",
+                      "locked for " + std::to_string(locked) + " s (failed logins)");
+    const AccountStore::HashParams params = accounts_.hash_params(name);
+    ++hash_pending_;
+    ++hash_jobs_;
+    PasswordDone finish = [this, ip, name, done](std::vector<std::uint8_t> digest) {
+        --hash_pending_;
+        const std::uint64_t at = clock_ ? clock_() : 0;
+        const Account* account = nullptr;
+        const CheckResult check = accounts_.check_digest(name, digest, at, &account);
+        AdminSignIn r;
+        if (check == CheckResult::NotFound || check == CheckResult::WrongPassword) {
+            login_failed(name, ip, at);
+            r.error = "denied";
+            log("admin web sign-in refused for '" + name + "' from " + ipv4_text(ip) + ": wrong name or password");
+        } else if (check == CheckResult::Banned || !account || !account->admin) {
+            r.error = "denied";
+            log("admin web sign-in refused for '" + name + "' from " + ipv4_text(ip) + ": " +
+                (check == CheckResult::Banned ? "banned" : "not an admin"));
+        } else {
+            login_failures_.erase(name_key(name, ip));
+            r.ok = true;
+            r.who = account->name;
+            log("admin web sign-in: " + account->name + " from " + ipv4_text(ip));
+        }
+        done(std::move(r));
+    };
+    PasswordWork work = [password, params] { return pbkdf2_sha256(password, params.salt, params.iterations, 32); };
+    if (hash_runner_) hash_runner_(std::move(work), std::move(finish));
+    else finish(work());
+}
+
 std::vector<ServerPlayer> OmegaServer::players() const {
     std::vector<ServerPlayer> out;
     for (const auto& [id, c] : conns_)
@@ -2631,7 +2913,44 @@ void OmegaServer::request_stop(Lifecycle kind, std::uint64_t seconds, std::strin
     tick();
 }
 
+void OmegaServer::recover_deleted_accounts() {
+    const auto now = clock_ ? clock_() : 0;
+    if (now < deletion_retry_at_) return;
+    deletion_retry_at_ = now + 5;
+    for (const auto id : accounts_.deleted_ids()) {
+        if (cleaned_deletions_.contains(id)) continue;
+        stats_.forget(id);
+        social_.forget(id);
+        try { stats_.save(); social_.save(); cleaned_deletions_.insert(id); }
+        catch (const std::exception& e) { log(std::string("account deletion cleanup pending: ") + e.what()); }
+    }
+}
+
+std::string OmegaServer::delete_account(std::uint32_t id, std::string_view name, std::string_view who) {
+    const auto* found = accounts_.find(id);
+    if (!found || found->name != name) return "delete_account: account changed; refresh the list";
+    if (who == found->name) return "delete_account: cannot delete your own admin account";
+    // Persist the deletion intent before touching any secondary store. Startup
+    // replays it, so a crash or failed secondary save cannot resurrect the account.
+    const auto before = accounts_;
+    accounts_.erase(id);
+    try { accounts_.save(); }
+    catch (const std::exception&) { accounts_ = before; return "delete_account: could not save deletion"; }
+    std::vector<std::uint32_t> connections;
+    for (const auto& [key,c] : conns_) if (c.account_id == id) connections.push_back(key);
+    for (auto key : connections) if (auto it = conns_.find(key); it != conns_.end()) kick_conn(it->second, "account deleted");
+    std::erase_if(resumable_, [id](const auto& kv) { return kv.second.account == id; });
+    account_channel_.erase(id);
+    std::erase_if(pending_joins_, [&](const auto& kv) { return std::find(connections.begin(), connections.end(), kv.second.joiner) != connections.end(); });
+    for (auto& [world,g] : games_) { g.results.erase(id); }
+    deletion_retry_at_ = 0;
+    recover_deleted_accounts();
+    log("admin account deletion: " + std::string(name) + " by " + std::string(who));
+    return cleaned_deletions_.contains(id) ? "deleted account and statistics" : "delete_account: account disabled; statistics cleanup pending retry";
+}
+
 void OmegaServer::tick() {
+    recover_deleted_accounts();
     maintain(clock_ ? clock_() : 0);
     flush_roster();
     flush_stores(false);
@@ -2875,7 +3194,7 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
     const std::uint64_t now = clock_ ? clock_() : 0;
     if (cmd == "help") {
         out << "commands: players | games | accounts | ban <name> <30m|2h|7d|seconds|perm> [reason] | unban <name>\n"
-               "  kick <name> [reason] | close <world id> | broadcast <text> | cheats [on|off]\n"
+               "  kick <name> [reason] | close <world id> | broadcast <text> | msg <name> <text> | cheats [on|off]\n"
                "  admin <name> on|off | password <name> <new password> | create <name> <password>\n"
                "  policy | policy usage|privacy <text> | policy privacy clear   (\\n = new line; bumps the version)\n"
                "  announce list | announce add <text> | announce del <n> | announce clear | motd <text>\n"
@@ -2884,6 +3203,7 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
                "  results [n]    (the last n finished games, default 10)\n"
                "  limits [clear] (the rate limits, anti-abuse counters, failed-login locks and flood blocks; clear unlocks)\n"
                "  relay          (the in-level UDP relay: its limits, counters and endpoints)\n"
+               "  dnas status|start|stop|restart   (optional local DNAS service helper)\n"
                "  status         (health: uptime, connections, players, games, accounts, relay endpoints / bytes)\n"
                "  shutdown [seconds|30s|5m|now|cancel] [reason] | restart [seconds|now|cancel] [reason]\n"
                "                 (warns the players, closes the games keeping their results, saves; default 60 s)\n"
@@ -2896,6 +3216,14 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         out << social_command(w);
     } else if (cmd == "status") {
         out << status_text(now);
+    } else if (cmd == "dnas") {
+        if (w.size() != 2 || (w[1] != "status" && w[1] != "start" && w[1] != "stop" && w[1] != "restart"))
+            return "dnas: status | start | stop | restart";
+        if (!dnas_control_) return "dnas: unavailable";
+        const std::string result = dnas_control_(w[1]);
+        if (result.rfind("error:", 0) == 0) return "dnas: " + result;
+        audit("dnas " + w[1]);
+        out << "DNAS " << result;
     } else if (cmd == "players") {
         out << "players online: " << players().size();
         for (const auto& p : players())
@@ -2947,6 +3275,14 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         broadcast_roster();
         audit(std::string(line));
         out << "closed world " << world;
+    } else if ((cmd == "msg" || cmd == "tell") && w.size() >= 3) {
+        // PORT-ONLY (134web1): a private server line to one player (ext::Notice Info for a port session with
+        // cap::Notices, else a private ChatFwd from "omega_server", the original wire NETMESS shows).
+        Conn* c = conn_of_name(w[1]);
+        if (!c || !c->account_id) return cmd + ": '" + w[1] + "' is not online";
+        server_message(*c, notice::Info, "Admin: " + rest_after(line, 2));
+        audit(std::string(line));
+        out << "message sent to " << c->name;
     } else if (cmd == "broadcast" && w.size() >= 2) {
         const std::string text = rest_after(line, 1);
         for (const auto& [id, c] : conns_)
@@ -3007,7 +3343,11 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         out << "policy version " << config_.policy_version << "\n[usage]\n" << config_.usage_policy << "\n[privacy]\n"
             << (config_.privacy_policy.empty() ? "(empty: the page is skipped)" : config_.privacy_policy);
     } else if (cmd == "policy" && w.size() >= 3 && (w[1] == "usage" || w[1] == "privacy")) {
-        const std::string text = (w[1] == "privacy" && w.size() == 3 && w[2] == "clear") ? "" : unescape_text(rest_after(line, 2));
+        // `--` lets the web editor save the literal privacy text "clear";
+        // the console's existing `policy privacy clear` still empties it.
+        const bool literal = w[2] == "--" && w.size() >= 4;
+        const std::string text = (w[1] == "privacy" && w.size() == 3 && w[2] == "clear") ? "" :
+                                 unescape_text(rest_after(line, literal ? 3 : 2));
         if (w[1] == "usage" && text.empty()) return "policy: the usage policy cannot be empty";
         (w[1] == "usage" ? config_.usage_policy : config_.privacy_policy) = text;
         ++config_.policy_version;
@@ -3024,6 +3364,12 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         }
         if (w[1] == "add" && w.size() >= 3) {
             config_.announcements.push_back(unescape_text(rest_after(line, 2)));
+        } else if (w[1] == "set" && w.size() >= 4) {
+            if (w[2].empty() || !std::all_of(w[2].begin(), w[2].end(), [](unsigned char c) { return std::isdigit(c); }))
+                return "announce: bad index";
+            const auto n = std::strtoul(w[2].c_str(), nullptr, 10);
+            if (n < 1 || n > config_.announcements.size()) return "announce: no announcement " + w[2];
+            config_.announcements[static_cast<std::size_t>(n - 1)] = unescape_text(rest_after(line, 3));
         } else if (w[1] == "del" && w.size() >= 3) {
             const auto n = std::strtoul(w[2].c_str(), nullptr, 10);
             if (n < 1 || n > config_.announcements.size()) return "announce: no announcement " + w[2];

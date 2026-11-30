@@ -96,6 +96,7 @@ struct NpcRouteBuffer {
     // deactivation; -1 / kept without a route); 00160f60 reads +14 >= 0 and
     // rebuilds the route from +14 to +18 (0015f3d0, npc_route_rebuild).
     std::int32_t start_14{-1},end_18{-1};
+    std::uint32_t transfer_padding_1c{};
     std::int32_t capacity_24{};
     bool array_20{};                        // the node array is allocated
     std::vector<std::int32_t> nodes;        // +20 / count +28: the destination first

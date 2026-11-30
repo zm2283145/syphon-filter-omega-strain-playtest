@@ -383,19 +383,15 @@ std::string FrontendDisc::agent_figure_draw(GuiDrawList& out, const AgentPacking
             b.slot = static_cast<std::uint32_t>(it->second);
         }
         const auto& g = *part.geometry;
-        b.vertices.reserve(g.triangles.size() * 3);
-        // Port-only: a vertex shared by several triangles is transformed and lit once (the same arithmetic, so the
-        // same bits), then copied per corner.
-        figure_unique_.resize(g.vertices.size());
+        b.vertices.resize(g.vertices.size());
+        b.triangle_indices.reserve(g.triangles.size() * 3);
         figure_done_.assign(g.vertices.size(), 0);
         for (const auto& t : g.triangles)
             for (const auto k : t) {
                 const auto& v = g.vertices.at(k);
-                if (figure_done_[k]) {
-                    b.vertices.push_back(figure_unique_[k]);
-                    continue;
-                }
-                GuiVertex& gv = figure_unique_[k];
+                b.triangle_indices.push_back(k);
+                if (figure_done_[k]) continue;
+                GuiVertex& gv = b.vertices[k];
                 const auto& p = v.position;
                 gv.pos = {p[0] * m[0][0] + p[1] * m[1][0] + p[2] * m[2][0] + m[3][0],
                           p[0] * m[0][1] + p[1] * m[1][1] + p[2] * m[2][1] + m[3][1],
@@ -408,11 +404,10 @@ std::string FrontendDisc::agent_figure_draw(GuiDrawList& out, const AgentPacking
                 gv.colour = {c[0], c[1], c[2], 0x80};
                 gv.uv = {v.uv[0] + 2048.0F, v.uv[1] + 2048.0F, 1.0F, 0.0F};
                 figure_done_[k] = 1;
-                b.vertices.push_back(gv);
             }
-        if (b.vertices.empty()) continue;
-        triangles += b.vertices.size() / 3;
-        b.strips = {static_cast<std::int32_t>(b.vertices.size())};
+        if (b.triangle_indices.empty()) continue;
+        triangles += b.triangle_indices.size() / 3;
+        b.strips = {static_cast<std::int32_t>(b.triangle_indices.size())};
         out.batches.push_back(std::move(b));
         ++parts;
     }

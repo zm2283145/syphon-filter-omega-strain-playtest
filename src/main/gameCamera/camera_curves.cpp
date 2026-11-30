@@ -108,7 +108,7 @@ void settle_camera_quaternion_curve(CameraQuaternionCurve& c) {
 }
 
 void retime_camera_scalar_curve(CameraScalarCurve& c,float duration) {
-    checked(duration);
+    if(checked(duration)<0) return;
     auto n=c;
     const float factor=mul(n.inverse_duration,duration);
     n.m0=mul(n.m0,factor);
@@ -153,6 +153,21 @@ void step_camera_scalar_curve(CameraScalarCurve& c,float elapsed,float inverse_e
     const float damping=sub(1.0F,mul(n.damping,elapsed));
     n.rate=mul(mul(inverse_elapsed,sub(n.current,n.previous)),0.0F<=damping ? damping : 0.0F);
     c=n;
+}
+
+void step_camera_pulsed_shake(CameraScalarCurve& c,float& delay,float fade_duration,
+    float elapsed,float inverse_elapsed) {
+    checked(delay);checked(fade_duration);checked(elapsed);checked(inverse_elapsed);
+    auto n=c;auto left=delay;
+    if(left>0){
+        left=sub(left,elapsed);
+        if(left<=0){
+            left=0;n.target=0;
+            retime_camera_scalar_curve(n,fade_duration);
+        }
+    }
+    step_camera_scalar_curve(n,elapsed,inverse_elapsed);
+    c=n;delay=left;
 }
 
 }

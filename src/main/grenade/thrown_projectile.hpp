@@ -153,6 +153,14 @@ std::optional<ThrownProjectileDraw> thrown_projectile_draw_0025ac50(const Thrown
 // 0025ac20 (vtable +88, the scene walk's bounds): record +13c's model +3e0,
 // else the box 005716c0 (returned as 0: the caller decides).
 std::int32_t thrown_projectile_bounds_model_0025ac20(const WeaponRecord& record);
+struct ThrownProjectileBox {
+    std::array<float,3> lo{},hi{};
+};
+// 0025ac20 returns model +3e0 when record +13c exists, otherwise the
+// initialized static box 005716c0 (+FLT_MAX / -FLT_MAX). A +11c draw model
+// may exist independently of the +13c bounds model.
+ThrownProjectileBox thrown_projectile_box_0025ac20(const WeaponRecord& record,
+    const std::optional<ThrownProjectileBox>& loaded_bounds);
 
 // The 0022ba30 request frame 0025ad80 builds from the step (0025b364..0025b438):
 // rows side, forward, up and the origin (the previous position).

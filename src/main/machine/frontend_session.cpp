@@ -783,6 +783,10 @@ std::int32_t FrontendSession::demo_count_1302f0() {
 
 void FrontendSession::start_movie(GameFlow& g, std::string_view name) {   // 00130520
     if (!g.movies_61) return;
+    if(services_.sound){
+        g.movie_message_4ea048=static_cast<std::uint32_t>(services_.sound->get_volume(2));
+        services_.sound->set_volume(2,0x400);
+    }
     record("001c94d0 / 001c9540 channel-2 volume 0x400");
     if (g.player_b0) return;
     fn_36b250(1);
@@ -855,7 +859,8 @@ void FrontendSession::destroy_player(MoviePlayer&) {
     subtitle_file_.reset();
 }
 
-void FrontendSession::movie_end_message(std::uint32_t) {
+void FrontendSession::movie_end_message(std::uint32_t saved_volume) {
+    if(services_.sound)services_.sound->set_volume(2,static_cast<std::int32_t>(saved_volume));
     record("003caa50 / 001c9540 movie end: channel-2 volume restored");
 }
 
@@ -1560,6 +1565,14 @@ void FrontendSession::lobby_set_state(std::int32_t state) {
 void FrontendSession::net_update() {
     if (!services_.lobby) return GuiHost::net_update();
 }
+std::optional<std::int32_t> FrontendSession::lobby_level_info() {
+    if (!services_.lobby) return GuiHost::lobby_level_info();
+    const auto level = services_.lobby->take_level_info();
+    if (level)
+        record("00429d30 -> 00440370 cNetLevelInfoMsg_NetReceive: level " + std::to_string(*level) + " (00494198 = " +
+               std::to_string(runtime().g.level_494198) + ")");
+    return level;
+}
 // 003698b0: the PS2 clock in ms; the PC's steady clock.
 std::int64_t FrontendSession::lobby_clock_ms() {
     if (!services_.lobby) return GuiHost::lobby_clock_ms();
@@ -2240,6 +2253,8 @@ void FrontendSession::profile_set_text(std::int32_t profile, std::uint32_t offse
         throw std::runtime_error("Front end: profile string store past the agent record");
     for (std::size_t i = 0; i < s.size(); ++i) agent_[offset + i] = static_cast<std::uint8_t>(s[i]);
     agent_[offset + s.size()] = 0;
+    // 134p5n3: the universe name (CMDCENTR's "Region:"), written by ONLIPREF's Apply or its PORT-ONLY stand-in
+    if (offset == 0x95c) record("00129360 agent +95c (the universe name, CMDCENTR's Region) = '" + s.substr(0, s.find('\0')) + "'");
 }
 
 }  // namespace omega

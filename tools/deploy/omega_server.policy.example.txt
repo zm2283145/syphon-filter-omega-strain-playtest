@@ -1,0 +1,16 @@
+# REVIEW TEMPLATE ONLY. Do not copy over an existing live policy file: use the
+# authenticated web editor so the server increases its current policy version.
+# Replace operator/contact details after review. This file changes no server.
+version=1
+[usage]
+Omega Strain test server - Terms of Use
+This is an unofficial, independent test service, not a Sony or Bend Studio service. Join only with a game copy you are allowed to use. Do not upload game files or keys here.
+Treat other players respectfully. Do not harass, threaten, impersonate, spam, flood, attack the service, or use bugs or mods to disrupt play. Follow the server's current game and mod rules. An admin may end a session or suspend an account to protect the test.
+The service may be unavailable or reset while it is being tested. Accounts, results, and progress are not guaranteed permanent. Use a unique password and keep sensitive personal details out of chat. Ask the operator through the channel that sent your test invite if you have questions.
+[privacy]
+Omega Strain test server - Privacy
+This test service runs on an Azure cloud VM. It stores account names, salted password digests, policy acceptance and ban state, agent statistics, game results, contacts, invitations, and recent players to run accounts and matches. It does not store plain-text passwords. Use a unique password: game connections and chat are not guaranteed end-to-end encryption.
+Server logs can include IP addresses, login and admin events, match activity, and lobby or private chat text. The optional Go DNAS service logs connection IPs, handshake summaries, HTTP method, path and body size, and game and query IDs used to select replies. Separate diagnostic traffic captures may be collected if the operator enables them. Direct game connections can expose your network address to other players; the optional relay does not cover all play, including original PS2 play. Other players can see your name, messages, and game presence. Operators can inspect server records and logs for support and abuse review.
+Account, statistics, and social files and their backups have no fixed expiry in this test setup. Logs rotate by size and count, and finished results by count; older copies can remain in backups. For questions or requests about your data, contact the operator through the channel that sent your test invite.
+[announcement]
+Welcome to the unofficial Omega Strain test server. Please read the Terms and Privacy pages. This service is experimental. Use a unique password and keep personal details out of chat. For help, use your test invite channel.

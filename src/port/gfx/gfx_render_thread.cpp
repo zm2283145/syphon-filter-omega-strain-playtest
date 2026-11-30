@@ -4,6 +4,7 @@
 #include "gfx_device_lost.hpp"
 #include "thread_roles.hpp"
 #include "worker_pool.hpp"
+#include "cpu_capture.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -107,7 +108,10 @@ struct RenderThread::Core {
             Batch b;
             {
                 std::unique_lock lock(m);
-                work_cv.wait(lock, [&] { return !queue.empty() || stopping; });
+                {
+                    OMEGA_CPU_CAPTURE("render.wait_for_work");
+                    work_cv.wait(lock, [&] { return !queue.empty() || stopping; });
+                }
                 if (queue.empty()) return;
                 b = std::move(queue.front());
                 queue.pop_front();
@@ -119,6 +123,7 @@ struct RenderThread::Core {
                 failed = error != nullptr;
             }
             const auto begin = Clock::now();
+            OMEGA_CPU_CAPTURE("render.batch");
             float present_ms = 0;
             bool was_occluded = false;
             std::exception_ptr raised;
@@ -134,6 +139,7 @@ struct RenderThread::Core {
                     case Op::Kind::list: op.device->submit(op.list); break;
                     case Op::Kind::write: op.device->write(*op.buffer, op.bytes.data(), op.bytes.size(), op.label); break;
                     case Op::Kind::present: {
+                        OMEGA_CPU_CAPTURE("render.present_wait");
                         const auto t = Clock::now();
                         was_occluded = op.swap->present(op.interval, op.label) == SwapChain::Presented::occluded;
                         present_ms += ms_since(t);
@@ -228,6 +234,7 @@ struct RenderThread::Core {
         }
     }
     void drain() {
+        OMEGA_CPU_CAPTURE("render.drain_wait");
         if (!threaded) return;
         if (!open.empty()) push(false, 0);
         std::vector<std::pair<std::uint64_t, std::shared_ptr<void>>> freed;
@@ -245,6 +252,7 @@ struct RenderThread::Core {
         }
     }
     void end_frame(std::uint64_t frame) {
+        OMEGA_CPU_CAPTURE("render.frame_backpressure");
         if (!threaded) return;
         const auto begin = Clock::now();
         push(true, frame);

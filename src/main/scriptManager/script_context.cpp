@@ -19,6 +19,12 @@ std::string lower(std::string text) {
     return text;
 }
 
+// Original String_CompareNoCase, without temporary strings on every import call.
+bool same_name(const std::string& a, const std::string& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+        [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+}
+
 // 003e1540 + 00128e80: base name (no directory, no extension), compared
 // case-insensitively.
 std::string base_name(const std::string& name) {
@@ -30,7 +36,7 @@ std::string base_name(const std::string& name) {
 bool same_parameters(const Script& a, const Function& fa, const Script& b, const Function& fb) {
     if (fa.parameters.size() != fb.parameters.size()) return false;
     for (std::size_t i = 0; i < fa.parameters.size(); ++i)
-        if (a.type_key(fa.parameters[i]) != b.type_key(fb.parameters[i])) return false;
+        if (!same_name(a.type_key(fa.parameters[i]), b.type_key(fb.parameters[i]))) return false;
     return true;
 }
 
@@ -104,9 +110,8 @@ bool matches(const std::vector<GroupNative>& table, const Script& script, const 
     return false;
 }
 
-// 003e04c0: an object's ID; the null object's is -1 (nullopt here). Groups
-// store identities, so equal handles are the same member.
-std::optional<Value> group_identity(const Value& value) {
+// 003e04c0: the null object's ID is -1 (nullopt here).
+std::optional<Value> checked_object(const Value& value) {
     if (const auto* word = std::get_if<Word>(&value); word && *word == 0) return std::nullopt;
     if (const auto* runtime = std::get_if<RuntimeObjectHandle>(&value)) {
         if (runtime->generation == 0) return std::nullopt;
@@ -157,6 +162,9 @@ bool ScriptContext::load(const std::string& name) {
     }
     module->vm = std::make_unique<Vm>(module->script, static_cast<Host&>(*this), schedules_, step_limit_, depth_limit_);
     modules_.push_back(std::move(module));
+    auto& loaded=*modules_.back();
+    for(std::size_t i=0;i<loaded.script.variables.size();++i)
+        if(!loaded.script.variables[i].external)variable_registrations_.push_back({&loaded,i,std::nullopt});
     log_.push_back("loaded " + key + "...");
     return true;
 }
@@ -181,7 +189,7 @@ bool ScriptContext::check_all_references() {
         const auto& script = module->script;
         // A module gives an import a type exactly when its code references it.
         for (const auto& variable : script.variables) {
-            if (variable.external && variable.type != untyped && !variable_address(variable.name))
+            if (variable.external && variable.type != untyped && !link_variable(script, variable))
                 report("var " + variable.name + " not defined");
         }
         for (const auto& function : script.functions) {
@@ -195,23 +203,24 @@ bool ScriptContext::check_all_references() {
 bool ScriptContext::start_level() {
     if (!load("init") || !load("utils")) return false;
     execute_init_code();
-    bool found = false;
-    for (const auto& module : modules_) {
-        if (!module->vm) continue;
-        for (const auto& function : module->script.functions)
-            found = found || (!function.external && function.name == "init::Init" && function.parameters.empty());
-    }
-    if (!found) {
+    const auto entry = entry_name("init::Init", 0);
+    if (!entry) {
         log_.push_back("init::Init not found");
         return false;
     }
-    invoke("init::Init");
+    // 003e20a0 checks CallFunction's result before checking references;
+    // 003ddfc0 returns the non-void script's return word, not a success flag.
+    const auto result = invoke(*entry);
+    if (result) {
+        if (const auto* word = std::get_if<Word>(&*result); word && *word == 0) return false;
+    }
     return check_all_references();
 }
 
-void ScriptContext::define_engine_variable(const std::string& name, Value value) {
+void ScriptContext::define_engine_variable(const std::string& name, Value value, std::optional<std::string> type_key) {
     if (variable_address(name)) throw std::runtime_error("Engine variable already defined: " + name);
     engine_.cells.emplace_back(name, std::move(value));
+    variable_registrations_.push_back({nullptr,engine_.cells.size()-1,std::move(type_key)});
 }
 
 const Value& ScriptContext::engine_variable(const std::string& name) const {
@@ -221,26 +230,22 @@ const Value& ScriptContext::engine_variable(const std::string& name) const {
 }
 
 std::optional<Value> ScriptContext::invoke(const std::string& name, const std::vector<Value>& arguments) {
-    Module* owner = nullptr;
+    std::optional<Definition> target;
     for (const auto& module : modules_) {
         if (!module->vm) continue;
-        for (const auto& function : module->script.functions) {
-            if (function.external || function.name != name || function.parameters.size() != arguments.size()) continue;
-            if (owner && owner != module.get()) throw std::runtime_error("Script entry defined by two modules: " + name);
-            owner = module.get();
+        for (std::size_t i=0;i<module->script.functions.size();++i) {
+            const auto& function=module->script.functions[i];
+            if (function.external || !same_name(function.name,name) || function.parameters.size()!=arguments.size()) continue;
+            if(target)throw std::runtime_error("Ambiguous script entry: " + name);
+            target=Definition{module.get(),i};
         }
     }
-    if (!owner) throw std::runtime_error("No script module defines " + name);
-    return owner->vm->invoke(name, arguments);
+    if (!target) throw std::runtime_error("No script module defines " + name);
+    return target->module->vm->invoke_definition(target->index,arguments);
 }
 
 bool ScriptContext::defines(const std::string& name, std::size_t arguments) const {
-    for (const auto& module : modules_) {
-        if (!module->vm) continue;
-        for (const auto& function : module->script.functions)
-            if (!function.external && function.name == name && function.parameters.size() == arguments) return true;
-    }
-    return false;
+    return entry_name(name,arguments).has_value();
 }
 
 std::optional<std::string> ScriptContext::entry_name(const std::string& name, std::size_t arguments) const {
@@ -283,8 +288,12 @@ std::optional<ScriptContext::Definition> ScriptContext::definition(const Script&
         const auto& functions = module->script.functions;
         for (std::size_t i = 0; i < functions.size(); ++i) {
             const auto& candidate = functions[i];
-            if (candidate.external || candidate.name != import.name ||
+            if (candidate.external || !same_name(candidate.name, import.name) ||
                 !same_parameters(module->script, candidate, script, import)) continue;
+            // 003e0d90: +28 literal receiver and +40 normalized dispatch flag.
+            // Context/variable/group identities need their own registry mapping.
+            if(candidate.dispatch_fields[1]!=import.dispatch_fields[1]||
+               (candidate.dispatch_fields[4]!=0)!=(import.dispatch_fields[4]!=0))continue;
             if (found) throw std::runtime_error("Ambiguous script import: " + import.name);
             found = Definition{module.get(), i};
         }
@@ -309,13 +318,13 @@ std::optional<Address> ScriptContext::variable_address(const std::string& name) 
     for (const auto& module : modules_) {
         if (!module->vm) continue;
         for (const auto& variable : module->script.variables) {
-            if (variable.external || variable.name != name) continue;
+            if (variable.external || !same_name(variable.name, name)) continue;
             if (found) throw std::runtime_error("Script variable defined twice: " + name);
             found = Address{0, variable.storage, module->vm.get()};
         }
     }
     for (std::size_t i = 0; i < engine_.cells.size(); ++i) {
-        if (engine_.cells[i].first != name) continue;
+        if (!same_name(engine_.cells[i].first, name)) continue;
         if (found) throw std::runtime_error("Script variable shadows an engine variable: " + name);
         found = Address{0, static_cast<std::int64_t>(i), const_cast<EngineCells*>(&engine_)};
     }
@@ -326,7 +335,7 @@ std::optional<Value> ScriptContext::call(const Script& script, const Function& f
                                          const std::vector<Value>& arguments) {
     if (const auto target = definition(script, function)) {
         const auto& defined = target->module->script.functions[target->index];
-        if (target->module->script.type_key(defined.return_type) != script.type_key(function.return_type))
+        if (!same_name(target->module->script.type_key(defined.return_type), script.type_key(function.return_type)))
             throw std::runtime_error("Script import return type differs from its definition: " + function.name);
         return target->module->vm->invoke_definition(target->index, arguments);
     }
@@ -490,15 +499,23 @@ const std::vector<std::optional<Value>>& ScriptContext::group_members(const Valu
     return group(value);
 }
 
+std::optional<Value> ScriptContext::group_identity(const Value& value) {
+    const auto object = checked_object(value);
+    if (object && std::holds_alternative<RuntimeObjectHandle>(*object))
+        return Value{natives_.object_to_id(*object)};
+    return object;
+}
+
 void ScriptContext::drop_from_groups(const Value& object, const std::optional<Value>& component) {
-    const auto drop = [](std::vector<std::optional<Value>>& members, const Value& who) {
-        const auto id = group_identity(who);
+    const auto object_id = group_identity(object);
+    const auto component_id = component ? group_identity(*component) : std::nullopt;
+    const auto drop = [](std::vector<std::optional<Value>>& members, const std::optional<Value>& id) {
         for (std::size_t i = 0; i < members.size(); ++i)
             if (members[i] == id) { members.erase(members.begin() + static_cast<std::ptrdiff_t>(i)); return; }
     };
     for (auto& members : groups_) {
-        drop(members, object);
-        if (component) drop(members, *component);
+        drop(members, object_id);
+        if (component) drop(members, component_id);
     }
 }
 
@@ -509,8 +526,7 @@ std::optional<Value> ScriptContext::call_group_native(const Function& function, 
 std::optional<Value> ScriptContext::group_method(const std::string& name, std::vector<std::optional<Value>>& members,
                                                  const std::vector<Value>& arguments) {
     // Warnings go through 003d7930, which is empty in this build.
-    auto find = [&](const Value& object) -> Word {
-        const auto id = group_identity(object);
+    auto find = [&](const std::optional<Value>& id) -> Word {
         for (std::size_t i = 0; i < members.size(); ++i)
             if (members[i] == id) return Word(i);
         return Word(-1);
@@ -533,27 +549,27 @@ std::optional<Value> ScriptContext::group_method(const std::string& name, std::v
         return std::nullopt;
     }
     if (name == "Get") {
-        // 003d9990: out of range warns and gives null. A valid entry goes back
-        // through the object table (003e0400), so liveness is the object
-        // host's to check on use.
+        // 003d9990 -> 003e0400: resolve the stored ID on every Get, not
+        // the handle/generation that was live when the member was added.
         const auto* raw = std::get_if<Word>(&arguments.at(1));
         if (!raw) throw std::runtime_error("Group Get needs an index");
         const auto index = word_signed(*raw);
         if (index < 0 || static_cast<std::size_t>(index) >= members.size()) return Word{0};
         const auto& entry = members[static_cast<std::size_t>(index)];
         if (!entry) return Word{0};
+        if (const auto* id = std::get_if<Word>(&*entry)) return natives_.object_from_id(*id);
         return *entry;
     }
-    const auto& object = arguments.at(1);
-    if (name == "Find") return find(object);
-    if (name == "Contains") return Word(find(object) != Word(-1));
+    const auto id = group_identity(arguments.at(1));
+    if (name == "Find") return find(id);
+    if (name == "Contains") return Word(find(id) != Word(-1));
     if (name == "Add") {
-        if (find(object) == Word(-1)) members.push_back(group_identity(object));
+        if (find(id) == Word(-1)) members.push_back(id);
         return std::nullopt;
     }
-    if (name == "AddDup") { members.push_back(group_identity(object)); return std::nullopt; }
+    if (name == "AddDup") { members.push_back(id); return std::nullopt; }
     // Remove (003d9ad0): the first match only.
-    if (const auto at = find(object); at != Word(-1)) members.erase(members.begin() + at);
+    if (const auto at = find(id); at != Word(-1)) members.erase(members.begin() + at);
     return std::nullopt;
 }
 
@@ -623,7 +639,7 @@ Word ScriptContext::enum_value(const std::string& name, Word member) {
     const ScriptEnum* local = nullptr;
     for (const auto& module : modules_)
         for (const auto& type : module->script.enums) {
-            if (type.external || type.name != name) continue;
+            if (type.external || !same_name(type.name, name)) continue;
             if (local && local->members != type.members) throw std::runtime_error("Ambiguous script enum: " + name);
             local = &type;
         }
@@ -644,7 +660,7 @@ Word ScriptContext::world_object_id(const RuntimeObjectHandle& object) {
 
 Word ScriptContext::object_to_id(const Value& object) {
     // 003e04c0: the null object gives -1 before any virtual call.
-    if (!group_identity(object)) return 0xffffffffU;
+    if (!checked_object(object)) return 0xffffffffU;
     return natives_.object_to_id(object);
 }
 
@@ -658,8 +674,12 @@ void ScriptContext::relink() {
         // Each module's type table repeats the engine registration (003d7590
         // walks its base link), so the tables must agree.
         for (const auto& type : module->script.types) {
-            const auto [found, inserted] = bases.emplace(type.name, type.base);
-            if (!inserted && found->second != type.base) conflicts.insert(type.name);
+            // 003e0c30 resolves class and base names case-insensitively.
+            const auto key = lower(type.name);
+            const auto [found, inserted] = bases.emplace(key, type.base);
+            const bool same_base = found->second.has_value() == type.base.has_value() &&
+                (!type.base || same_name(*found->second, *type.base));
+            if (!inserted && !same_base) conflicts.insert(key);
         }
         const auto& functions = module->script.functions;
         for (std::size_t i = 0; i < functions.size(); ++i) {
@@ -667,15 +687,28 @@ void ScriptContext::relink() {
             if (function.external || function.parameters.size() < 2) continue;
             const auto& fields = function.dispatch_fields;
             // +0x24: a handler gated by an activation context (byte +0x64)
-            // that also wins pass-0 ties. TORONTO1 has none.
+            // that also wins pass-0 ties. TORONTO1 has none. 003e0510
+            // (cScriptInterpreter::callEvent, matched in the decomp): such a
+            // handler runs only while +0x24 +0x64 is set; in pass 0 a literal-ID
+            // match with one ends the scan, and a variable, group or generic match
+            // with one replaces an earlier match without one. Not ported: throw.
             if (fields[0] != untyped)
-                throw std::runtime_error("Handler activation contexts are not hosted: " + function.name);
+                throw std::runtime_error("Handler activation contexts (FuncDef +0x24, 003e0510) are not hosted: " + function.name);
             auto selector = Selector::generic;
             if (word_signed(fields[1]) >= 0) selector = Selector::literal;
             else if (fields[2] != untyped) selector = Selector::variable;
             else if (fields[3] != untyped) selector = Selector::group;
-            map[module->script.type_key(function.parameters[1])].push_back(
-                {module->name, i, function.name, selector, fields[4]});
+            // 003e0510 indexes handlers by the registered class ID; 003e0c30
+            // gives case aliases the same class. Preserve first spelling for
+            // diagnostics, and append aliases to that same ordered handler list.
+            const auto key = module->script.type_key(function.parameters[1]);
+            auto found = map.find(key);
+            if (found == map.end())
+                found = std::find_if(map.begin(), map.end(), [&](const auto& entry) {
+                    return same_name(entry.first, key);
+                });
+            if (found == map.end()) found = map.emplace(key, std::vector<Handler>{}).first;
+            found->second.push_back({module->name, i, function.name, selector, Word{fields[4] != 0}});
         }
     }
     handlers_ = std::move(map);
@@ -693,9 +726,9 @@ std::vector<std::string> ScriptContext::type_chain(const std::string& type) {
     relink();
     std::vector<std::string> chain{type};
     while (chain.size() < 1000) {
-        if (conflicting_bases_.contains(chain.back()))
+        if (conflicting_bases_.contains(lower(chain.back())))
             throw std::runtime_error("Script type bases disagree: " + chain.back());
-        const auto found = type_bases_.find(chain.back());
+        const auto found = type_bases_.find(lower(chain.back()));
         if (found == type_bases_.end() || !found->second) return chain;
         chain.push_back(*found->second);
     }
@@ -704,8 +737,11 @@ std::vector<std::string> ScriptContext::type_chain(const std::string& type) {
 
 Value& ScriptContext::selector_variable(const Script& script, Word index) {
     if (index >= script.variables.size()) throw std::runtime_error("Handler selector variable outside table");
-    const auto& name = script.variables[index].name;
-    const auto address = variable_address(name);
+    const auto& variable = script.variables[index];
+    const auto& name = variable.name;
+    // 003e0510 reads the variable slot resolved by script registration.
+    // Imported selectors must use the same typed/prefixed link as VM reads.
+    const auto address = variable.external ? link_variable(script, variable) : variable_address(name);
     if (!address) throw std::runtime_error("Handler selector variable not linked: " + name);
     return address->owner->dereference(*address);
 }
@@ -714,7 +750,12 @@ bool ScriptContext::scan(const Receiver& receiver, const std::string& message_ty
                          const std::function<void(const Handler&)>& selected) {
     // Exact message type; no walk to base message types.
     const auto& map = handlers();
-    const auto found = map.find("object:" + message_type);
+    const auto key = "object:" + message_type;
+    auto found = map.find(key);
+    if (found == map.end())
+        found = std::find_if(map.begin(), map.end(), [&](const auto& entry) {
+            return same_name(entry.first, key);
+        });
     if (found == map.end()) return false;
     // A copy: a handler run in pass 1 may load modules and rebuild the map.
     const auto list = found->second;
@@ -752,7 +793,7 @@ bool ScriptContext::scan(const Receiver& receiver, const std::string& message_ty
             const auto& parameter = script.functions[handler.function].parameters[0];
             const auto key = script.type_key(parameter);
             for (; distance < chain.size() && distance <= nearest; ++distance)
-                if (key == "object:" + chain[distance]) { match = true; break; }
+                if (same_name(key, "object:" + chain[distance])) { match = true; break; }
             // Pass 0 keeps the nearest, the first on ties.
             if (pass == 0) match = match && distance < nearest;
             break;
@@ -860,13 +901,26 @@ std::vector<ScriptContext::Handler> ScriptContext::select_handlers(const Receive
 }
 
 bool ScriptContext::dispatch(const Receiver& receiver, const Value& message, const std::string& message_type) {
-    const auto run = [&](const Handler& handler) { invoke_handler(handler, receiver, message); };
-    const bool first = scan(receiver, message_type, 0, run);
-    const bool second = scan(receiver, message_type, 1, run);
+    return dispatch_resolved([&] { return receiver; }, message, message_type);
+}
+
+bool ScriptContext::dispatch_resolved(const std::function<Receiver()>& resolve, const Value& message,
+                                      const std::string& message_type) {
+    if (!resolve) throw std::runtime_error("Script message dispatch without a receiver projection");
+    const auto first_receiver = resolve();
+    const bool first = scan(first_receiver, message_type, 0,
+                            [&](const Handler& handler) { invoke_handler(handler, first_receiver, message); });
+    const auto second_receiver = resolve();
+    const bool second = scan(second_receiver, message_type, 1,
+                             [&](const Handler& handler) { invoke_handler(handler, second_receiver, message); });
     return first || second;
 }
 
 bool ScriptContext::deliver(const Receiver& receiver, Message message) {
+    return deliver_resolved([&] { return receiver; }, std::move(message));
+}
+
+bool ScriptContext::deliver_resolved(const std::function<Receiver()>& resolve, Message message) {
     const ObjectHandle handle{ObjectHandle::Kind::message, next_message_++};
     const auto type = message.type;
     messages_.emplace(handle.id, std::move(message));
@@ -875,7 +929,7 @@ bool ScriptContext::deliver(const Receiver& receiver, Message message) {
         Word id;
         ~Expire() { messages.erase(id); }
     } expire{messages_, handle.id};
-    return dispatch(receiver, handle, type);
+    return dispatch_resolved(resolve, handle, type);
 }
 
 std::optional<Value> ScriptContext::call_message_getter(const Script& script, const Function& function,
@@ -887,7 +941,7 @@ std::optional<Value> ScriptContext::call_message_getter(const Script& script, co
     // The getter's overload must take this message's type or one of its bases.
     const auto chain = type_chain(found->second.type);
     const auto key = script.type_key(function.parameters[0]);
-    if (std::none_of(chain.begin(), chain.end(), [&](const std::string& type) { return key == "object:" + type; }))
+    if (std::none_of(chain.begin(), chain.end(), [&](const std::string& type) { return same_name(key, "object:" + type); }))
         throw std::runtime_error("Message getter parameter type differs from the message: " + function.name);
     const auto answer = found->second.getters.find(function.name);
     if (answer == found->second.getters.end())
@@ -895,8 +949,26 @@ std::optional<Value> ScriptContext::call_message_getter(const Script& script, co
     return answer->second;
 }
 
-std::optional<Address> ScriptContext::link_variable(const Script&, const Variable& variable) {
-    return variable_address(variable.name);
+std::optional<Address> ScriptContext::link_variable(const Script& script, const Variable& variable) {
+    // 003e10d0: one ordered scan, type first, then exact OR game:: spelling.
+    const bool any_type=word_signed(variable.type)<0;
+    const auto type=any_type?std::string{}:script.type_key(variable.type);
+    const auto prefixed="game::"+variable.name;
+    const auto matches=[&](const std::string& name){return same_name(name,variable.name)||same_name(name,prefixed);};
+    for(const auto& registration:variable_registrations_){
+        if(const auto* module=registration.module){
+            const auto& defined=module->script.variables.at(registration.index);
+            if(!any_type&&(defined.type==untyped||!same_name(module->script.type_key(defined.type),type)))continue;
+            if(matches(defined.name))return Address{0,defined.storage,module->vm.get()};
+        }else{
+            // Legacy/custom cells may omit a descriptor; never infer one from
+            // Value's Word alternative, which also stores floating-point bits.
+            if(!any_type&&registration.engine_type&&!same_name(*registration.engine_type,type))continue;
+            if(matches(engine_.cells.at(registration.index).first))
+                return Address{0,static_cast<std::int64_t>(registration.index),&engine_};
+        }
+    }
+    return std::nullopt;
 }
 
 std::optional<Address> ScriptContext::external_member(const ScriptType& type, Word member, const Value& object) {

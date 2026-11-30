@@ -16,6 +16,21 @@ float check(float v){
     return v;
 }
 RootVector check(const RootVector& v){for(float x:v)check(x);return v;}
+// Translation loads preserve raw bits, but VADD/VSUB consume denormals as
+// signed zero and flush denormal results. Initial cNetHuman positions may
+// contain such words before the owner's first movement publication.
+float translation_value(float v){
+    if(!float_bits::finite(v))throw std::runtime_error("Actor teleport: unsupported nonfinite translation");
+    return v;
+}
+RootVector translation_value(const RootVector& v){for(float x:v)translation_value(x);return v;}
+float translation_operand(float v){
+    translation_value(v);
+    return float_bits::subnormal(v)?std::bit_cast<float>(std::bit_cast<std::uint32_t>(v)&0x80000000U):v;
+}
+float translation_add(float a,float b){return translation_operand(translation_operand(a)+translation_operand(b));}
+float translation_sub(float a,float b){return translation_operand(translation_operand(a)-translation_operand(b));}
+
 std::uint8_t mode_value(ActorTeleportMode mode){
     const auto value=static_cast<std::uint8_t>(mode);
     if(value>4)throw std::runtime_error("Actor teleport: mode "+std::to_string(value)+" does not exist");
@@ -37,22 +52,22 @@ bool actor_teleport_rotates(ActorTeleportMode mode){
 
 RootVector actor_teleport_delta(ActorTeleportMode mode,const ActorTeleportMatrix& matrix,const RootVector& floor_position){
     if(!actor_teleport_translates(mode))throw std::runtime_error("Actor teleport: rotation-only modes have no translation");
-    check(matrix[3]);
+    translation_value(matrix[3]);
     if(mode==ActorTeleportMode::offset)return matrix[3];
-    check(floor_position);
+    translation_value(floor_position);
     RootVector d;
-    for(std::size_t i=0;i<4;++i)d[i]=check(matrix[3][i]-floor_position[i]);
+    for(std::size_t i=0;i<4;++i)d[i]=translation_sub(matrix[3][i],floor_position[i]);
     return d;
 }
 
 RootVector add_actor_teleport_xyz(const RootVector& value,const RootVector& delta){
-    check(value);check(delta);
-    return {check(value[0]+delta[0]),check(value[1]+delta[1]),check(value[2]+delta[2]),value[3]};
+    translation_value(value);translation_value(delta);
+    return {translation_add(value[0],delta[0]),translation_add(value[1],delta[1]),translation_add(value[2],delta[2]),value[3]};
 }
 RootVector add_actor_teleport_lanes(const RootVector& value,const RootVector& delta){
-    check(value);check(delta);
+    translation_value(value);translation_value(delta);
     RootVector r;
-    for(std::size_t i=0;i<4;++i)r[i]=check(value[i]+delta[i]);
+    for(std::size_t i=0;i<4;++i)r[i]=translation_add(value[i],delta[i]);
     return r;
 }
 

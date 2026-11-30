@@ -185,7 +185,8 @@ void los_check(NpcRouteManager& m,NpcRouteRequest& r,std::int32_t node,std::uint
     RootVector d=sub4(graph.position(node),s.target_450);                       // from the target, not the raised origin
     if((mask&graph.node(node).flags)&4U)d[2]=d[2]-3.0F;
     NpcLosRequest q;
-    q.origin_30=origin;q.displacement_40=d;
+    q.origin_30=origin;q.origin_30[3]=1.0F;
+    q.displacement_40=d;q.displacement_40[3]=0.0F; // original MsgLos constructor
     NpcRouteManager* manager=&m;
     q.receiver_24=[manager](const NpcLosResult& res){npc_route_los_result(*manager,res.hit_30);};
     q.serial_28=&r.id_08;                                                       // +28 = request +8

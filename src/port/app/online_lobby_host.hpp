@@ -105,6 +105,7 @@ namespace omega {
 class OnlineLobbyHost final : public FrontendLobby {
 public:
     explicit OnlineLobbyHost(online::OnlineLobby::Options options) : lobby_(std::move(options)) {}
+    bool set_server(std::string server) { return lobby_.set_server(std::move(server)); }
     ~OnlineLobbyHost() override;
 
     bool session() override;
@@ -141,6 +142,7 @@ public:
     void list_kind(std::int32_t kind) override;
     std::int32_t create(std::int32_t mission, std::int32_t agents, std::int32_t filter) override;
     std::optional<gui::GuiHost::LobbyCallback> pump() override;
+    std::optional<std::int32_t> take_level_info() override;
     void update() override { service(); }
     void game_cleanup() override;
     std::optional<gui::GuiHost::LobbyGameInfo> game_info(std::int32_t world) override;
@@ -211,7 +213,10 @@ public:
     // setting online_platform_badges is on and the server negotiated cap::Roster; a name the badge would push past
     // the original's field (the game name's %32s, the chat window's 0x10) stays plain.
     void set_badges(bool show) { badges_ = show; }
-    // PORT-ONLY (132on2g, cap::Social): the player's chat filter choice (online_chat_filter; nullopt: the server's
+    // PORT-ONLY (134p5n3): the badge text (online::platform_badge) of the player with this agent name: this client's
+    // own platform for the login's name, else the Roster row with that name (ASCII case ignored); nullopt with the
+    // badges off, without cap::Roster, or for a name the Roster does not hold (Unknown).
+    std::optional<std::string> platform_tag(const std::string& name) const;    // PORT-ONLY (132on2g, cap::Social): the player's chat filter choice (online_chat_filter; nullopt: the server's
     // default), sent once per login as ext::ChatFilter.
     void set_chat_filter(std::optional<bool> on) { chat_filter_ = on; }
 
@@ -288,7 +293,10 @@ private:
     std::int32_t error_ = 0;
     std::int32_t state_ = 0;  // session +255c: 9 logged in, 4 main channel, 5 room, 6 joining, 10 created
     std::int32_t list_kind_ = 0;
-    enum class Pending { None, Create, JoinRequest, JoinConnect };
+    // 134x3: JoinLevelInfo, the original wire's DME connect done (rt_p2p join complete), the join's wait waits for the
+    // host's NetLevelInfoMsg (the original's 0x1e comes from its receive 00440370, not from the connect).
+    enum class Pending { None, Create, JoinRequest, JoinConnect, JoinLevelInfo };
+    std::deque<std::int32_t> level_infos_;  // 134x3: the NetLevelInfoMsg levels for take_level_info
     Pending pending_ = Pending::None;
     std::uint32_t world_ = 0;     // the world created or joined
     std::uint32_t joining_ = 0;   // the world being joined

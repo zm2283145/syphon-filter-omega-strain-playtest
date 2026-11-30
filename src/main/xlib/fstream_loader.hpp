@@ -64,6 +64,7 @@ public:
     std::int32_t service();                     // 003eb340: the count of queued (state 0) requests
     void purge(bool force);                     // 003ea6a0
     FstreamRequest* find(const GameSoundResource& resource, std::uint8_t state); // 003ea910
+    static bool is_request_done(const GameSoundResource& resource) noexcept; // 003eaa40: +94 only, no wait/service
 
     const std::list<FstreamRequest*>& requests() const { return list_; }
     const FstreamRequest* current() const { return current_; }

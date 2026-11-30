@@ -219,6 +219,17 @@ std::optional<ThrownProjectileDraw> thrown_projectile_draw_0025ac50(const Thrown
 
 std::int32_t thrown_projectile_bounds_model_0025ac20(const WeaponRecord& record){return record.word(0x13c);}
 
+ThrownProjectileBox thrown_projectile_box_0025ac20(const WeaponRecord& record,
+    const std::optional<ThrownProjectileBox>& loaded_bounds){
+    if(record.word(0x13c)){
+        if(!loaded_bounds)throw std::runtime_error("0025ac20: a loaded +13c model without its bounds");
+        return *loaded_bounds;
+    }
+    // StaticInit_manUtils 004d6d80 initializes 005716c0/005716d0.
+    constexpr float extreme=std::numeric_limits<float>::max();
+    return {{extreme,extreme,extreme},{-extreme,-extreme,-extreme}};
+}
+
 ThrownProjectileStep update_thrown_projectile(ThrownProjectile& p,float dt,RootVector& gravity,
     const WeaponRecord& record,const ThrownProjectileHost& host,bool scan_aim_view_byte){
     ThrownProjectileStep out;

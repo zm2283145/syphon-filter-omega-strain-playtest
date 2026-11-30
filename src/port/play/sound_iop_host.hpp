@@ -97,6 +97,7 @@ public:
     std::function<bool()> authority_hook;
     std::function<bool(std::uint32_t)> local_player_hook;
     std::function<void(std::uint32_t, std::string_view, bool)> player_music_hook;
+    std::function<void(const GameSoundMessage&)> sound_broadcast_hook;
 
     // 003eb340(003eba50()) once per game frame (00167dd0), after 00165610's frame count 0055a818.
     std::int32_t lpd_service();
@@ -144,6 +145,7 @@ public:
     bool multiplayer_5721c8() override { return multiplayer_hook ? multiplayer_hook() : false; }
     bool authority_5721c0() override { return authority_hook ? authority_hook() : true; }
     bool local_player_14(std::uint32_t owner) override { return local_player_hook ? local_player_hook(owner) : true; }
+    void broadcast_sound(const GameSoundMessage&) override;
     void send_player_music(std::uint32_t owner, std::string_view name, bool stop) override;
     std::uint32_t output_mode_4ffd2c_14() override { return config_.output_mode; }
     GameSoundHog open_hog_3f96e0(const std::string& path) override;
@@ -164,6 +166,7 @@ private:
         std::int8_t group{};                           // IRX stream +17 (003a7190 argument 6), the voices' +1b
         std::int32_t volume{};                         // +10
         std::int32_t pan{};                            // +12 (0 for a start pan of -1 / -2: 0x108d8)
+        std::uint32_t fade_lease{},glide_lease{};       // shared 0x2386c effect-pool records
         std::optional<snd989::FadeRecord> fade;        // the +8 list's volume fade record (3b1c)
         std::optional<snd989::FadeRecord> glide;       // the +8 list's pan glide record (2bbc, flags & 4)
         std::vector<std::array<std::int16_t, 2>> out;  // the voices' previous {left, right} (+20)
@@ -176,13 +179,14 @@ private:
     void glide_result(Stream& s, std::optional<std::int32_t> pan);
     // c060 on a stream (e3e4(stream, 1, 0, 0)): the voices stop, no reply.
     void stop_stream(Stream& s);
+    void sync_effect_lease(bool present,std::uint32_t& lease);
+    void release_stream_effects(Stream& s);
     // The fade record view of a host stream: a VAG stream (type 4, +c = 127).
     static snd989::FadeStream fade_view(const Stream& s);
     // One 240 Hz sound tick (000076fc -> fb20): e7d0 (the fade ticks) and,
     // on every 4th tick, the duck 1b148.
     void tick();
     // The stream handles of 003a7190 / 003a7f00 / 003a8040 (IRX handlers 0c28 / 09cc / 07a8).
-    Stream& stream(std::uint32_t handle, const char* address);
     // A bank command of 003a8000 / 003a8070 / 003a7f00 / 003a8040 run at the next 003a85e0.
     void bank_command(std::uint32_t address, const std::vector<std::int32_t>& args);
     void run_bank_commands();

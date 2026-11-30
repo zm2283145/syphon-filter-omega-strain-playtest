@@ -29,12 +29,17 @@ WeaponInventory WeaponInventoryOps::construct(std::uint64_t actor,bool with_obje
     for(std::size_t k=0;k<8;++k)inv.slots[k].byte_0=static_cast<std::uint8_t>(holster_points[k]<8?1:0);
     inv.actor_88=actor;
     if(with_object){
-        inv.object_0=WeaponInventoryObject{};
-        inv.object_0->owner_4=actor;
-        events.push_back({WeaponInventoryEvent::Kind::object_created,0,0,0,0,{}});
-        WeaponInventoryOps(inv,database,host,events).add(weapon_default_item,false,false);
+        WeaponInventoryOps(inv,database,host,events).add_default_object();
     }
     return inv;
+}
+
+void WeaponInventoryOps::add_default_object(){
+    if(inv_.object_0)throw std::runtime_error("Weapon inventory: default object already exists");
+    inv_.object_0=WeaponInventoryObject{};
+    inv_.object_0->owner_4=inv_.actor_88;
+    events_.push_back({WeaponInventoryEvent::Kind::object_created,0,0,0,0,{}});
+    add(weapon_default_item,false,false);
 }
 
 std::int32_t WeaponInventoryOps::clip_size(std::uint8_t slot) const{
@@ -109,6 +114,8 @@ void WeaponInventoryOps::add(std::int32_t item,bool give_ammo,bool preload){
     if(record.model_13c()!=0)event({WeaponInventoryEvent::Kind::attach,item,point,0,record.model_13c(),{}});
     if(slot==6||slot==7)event({WeaponInventoryEvent::Kind::clear_attach_24a2,item,point,0,0,{}});
     if(record.hold_class_f0()==5&&inv_.object_0)inv_.object_0->record_0=item;
+    // 134x3d: +34 = the item (a byte field), +38 = give_ammo | preload << 1.
+    if(host_.network)host_.network(5,static_cast<std::uint8_t>(item),(give_ammo?1:0)|(preload?2:0));
 }
 
 bool WeaponInventoryOps::switch_allowed() const{
@@ -201,6 +208,7 @@ void WeaponInventoryOps::remove(std::uint8_t slot,bool unload){
     event({WeaponInventoryEvent::Kind::detach,s.item,point,0,0,{}});
     if(unload&&db_.record(s.item).keep_loaded_139()==0)event({WeaponInventoryEvent::Kind::unload,s.item,0,0,0,{}});
     s.item=-1;
+    if(host_.network)host_.network(0,slot,unload?1:0);                    // 134x3d: +38 = the unload byte
 }
 
 void WeaponInventoryOps::clear(){
@@ -222,6 +230,7 @@ std::int32_t WeaponInventoryOps::spare_room(std::uint8_t slot){
 
 std::int32_t WeaponInventoryOps::set_clip(std::uint8_t slot,std::int32_t rounds){
     inv_.slots[checked_slot(slot)].clip=rounds;
+    if(host_.network)host_.network(3,slot,rounds);                         // 134x3d
     return 1;
 }
 
@@ -230,7 +239,19 @@ std::int32_t WeaponInventoryOps::add_spare(std::uint8_t slot,std::int32_t rounds
     const std::int32_t added=(rounds<room||no_limit)?rounds:room;
     auto& s=inv_.slots[checked_slot(slot)];
     s.spare=static_cast<std::int32_t>(static_cast<std::uint32_t>(s.spare)+static_cast<std::uint32_t>(added));
+    if(host_.network&&!no_limit)host_.network(4,slot,rounds);             // 134x3d: the quiet flag; +38 the rounds asked
     return added;
+}
+
+std::int32_t WeaponInventoryOps::remove_ammo(std::uint8_t slot,std::int32_t amount,bool remote){
+    auto& s=inv_.slots[checked_slot(slot)];
+    const bool dual=slot==0&&inv_.slots[1].item!=-1;                       // +18 (slot 1's item) != -1
+    const std::int32_t most=dual?static_cast<std::int32_t>(static_cast<std::uint32_t>(s.spare)*2U):s.spare;
+    const std::int32_t n=amount<most?amount:most;
+    s.spare=static_cast<std::int32_t>(static_cast<std::uint32_t>(s.spare)-
+                                      static_cast<std::uint32_t>(dual?n/2:n));
+    if(host_.network&&!remote)host_.network(1,slot,n);
+    return n;
 }
 
 bool WeaponInventoryOps::same_ammunition(std::size_t a,std::size_t b) const{

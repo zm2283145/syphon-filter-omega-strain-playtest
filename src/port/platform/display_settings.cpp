@@ -126,6 +126,9 @@ DisplaySettings display_settings(const PortSettings& settings) {
         } else if (key == "frame_overlay") {
             if (value != "0" && value != "1") throw std::runtime_error("port settings: frame_overlay must be 0 or 1");
             s.frame_overlay = value == "1";
+        } else if (key == "vita_performance") {
+            if (value != "0" && value != "1") throw std::runtime_error("port settings: vita_performance must be 0 or 1");
+            s.vita_performance = value == "1";
         } else if (key == "render_thread") {
             if (value != "0" && value != "1") throw std::runtime_error("port settings: render_thread must be 0 or 1");
             s.render_thread = value == "1";

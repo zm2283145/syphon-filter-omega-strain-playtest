@@ -1,5 +1,7 @@
 #pragma once
 #include "population.hpp"
+#include "pathed_storage.hpp"
+#include <memory>
 #include <array>
 #include <functional>
 
@@ -26,7 +28,7 @@ public:
     // 134lt5: cPathedGOBJ_PathedGobjUpdateCallback 00212540 on another console (the host's replicated stop target, the
     // NetPathedGobj +8 field): with the index in range and not the current one, the direction toward it, the target
     // +8 and +cc = index, the stopped byte +dc cleared and PathedNotice(1, index) queued; then, in any case, +dc cleared
-    // and PathedNotice(1, 0). Unlike seek (the script's SetPos) the progress is left as it is.
+    // and PathedNotice(1, 0). A valid different target resets progress (+e0).
     void replicated_seek(int index);
     void set_speed(float speed);
     // The +6c parent the GameGOBJ base's link setup (0021b440 -> vt+110 =
@@ -47,20 +49,33 @@ public:
     // class-0xb reference triggers are the host's).
     void tick(float timestep);
     // Script GetPos (00211310): the waypoint index *(+d0), not the progress.
-    int position() const { return state_.index; }
+    int position() const { read_shared(); return state_.index; }
     // Script State (002111c0): 1 (Moving) while the stopped byte +dc is clear.
     bool moving() const { return !state_.stopped; }
+    int local_stop_target() const{return state_.stop_target;}
     // Replaces the runtime state (tests and hosts restoring a recorded state);
     // the speed and progress must be finite.
     void restore_state(const MotionState& state);
-    const MotionState& state() const { return state_; }
+    const MotionState& state() const { read_shared(); return state_; }
+    std::optional<PathedStorage> storage() const { return storage_; }
+    void release_local_storage();
+    void attach_storage(std::optional<PathedStorage> storage);
+    void network_remote_attached(){body_14_=0;}
+    void network_host_attached();
+    std::uint8_t body_14() const{return body_14_;}
     std::uint32_t mode() const { return mode_; }
     float delay_word() const { return pause_; }
     const PopulationObject& pose() const { return pose_; }
     const std::vector<MotionEvent>& events() const { return events_; }
 private:
     PopulationObject pose_;
-    MotionState state_;
+    mutable MotionState state_;
+    mutable std::array<std::uint32_t,3> shared_snapshot_{};
+    std::shared_ptr<std::array<std::uint32_t,3>> local_storage_;
+    std::optional<PathedStorage> storage_;
+    std::uint8_t body_14_{1};
+    void read_shared() const;
+    void write_shared();
     std::vector<float> lengths_;   // +b4: n entries, the last 0.0
     std::uint32_t mode_{1};        // +d8
     float pause_{};                // +c4

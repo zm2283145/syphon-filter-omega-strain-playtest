@@ -223,11 +223,19 @@ std::int32_t lan_record_id(std::uint64_t session) {
 }
 }  // namespace
 
+// 134x3: cNetLevelInfoMsg_NetReceive 00440370's choice (dme_game.hpp net_level_info_message_00440370): the same level,
+// (1, 0); another, (0, "F_TO_CONNECT" 0x004c0318).
+std::pair<std::int32_t, std::int32_t> net_level_info_answer(std::int32_t received, std::int32_t local) {
+    if (received == local) return {1, 0};
+    return {0, lobby_key_f_to_connect_level};
+}
+
 std::string lobby_callback_key(std::int32_t t0) {
     switch (t0) {
     case lobby_key_f_to_connect: return "F_TO_CONNECT";
     case lobby_key_f_to_joingame: return "F_TO_JOINGAME";
     case lobby_key_f_to_creategame: return "F_TO_CREATEGAME";
+    case lobby_key_f_to_connect_level: return "F_TO_CONNECT";
     default: break;
     }
     unhosted(0x33ec18, "the lobby callback's error key " + std::to_string(t0));
@@ -802,6 +810,14 @@ void GuiRuntime::lb_join_session(Widget* w, LobbyRecord* r, std::int32_t prompt)
             host_.card_poll();  // 002cc260(0, 0)
             if (const auto cb = host_.lobby_pump()) send(nullptr, w, 0x1e, cb->a3, cb->t0);  // 004536b0
             host_.net_update();  // 00429d30
+            // 134x3: the DME update's dispatch of the host's NetLevelInfoMsg (the original wire): its receive
+            // cNetLevelInfoMsg_NetReceive 00440370 compares the level with 00494198 and answers the wait with the
+            // event 0x1e (1, 0), or (0, "F_TO_CONNECT" 0x004c0318) for another level. PORT-ONLY: the original sends it
+            // to Gui_Canvas() (the canvas passes it to this screen); here, as the lobby's callbacks, to the screen.
+            if (const auto level = host_.lobby_level_info()) {
+                const auto answer = net_level_info_answer(*level, g.level_494198);
+                send(nullptr, w, 0x1e, answer.first, answer.second);
+            }
         }
         const bool timeout = !g.r_2ff0;
         if (!timeout && g.r_2ff8 != 0) {  // joined: the game flow's state 3 (its multiplayer path)

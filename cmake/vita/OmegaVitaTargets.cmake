@@ -9,7 +9,7 @@
 #   omega_core_tests     SFOS00002: the shared core's unit tests on the handheld (tests/vita_test_runner.cpp)
 #                        -> omega_core_tests.vpk, the evidence that the deterministic paths match the x64 build
 #
-# The LiveArea images are drawn by tools/vita_livearea.py at configure time (port-made, nothing disc-derived).
+# tools/vita_livearea.py validates the approved app artwork and draws the helper apps' labels at configure time.
 
 include("${VITASDK}/share/vita.cmake")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -90,6 +90,14 @@ endif()
 # VitaSDK's vita_create_vpk builds its vita-pack-vpk flags as one string and splits it on spaces, which breaks on a
 # source or build path with spaces (the repo's own checkout folder): the same two commands (param.sfo, then the vpk)
 # and the same outputs (<target>.vpk_param.sfo, <target>.vpk.out copied to <target>.vpk) as list arguments instead.
+option(OMEGA_VITA_EXTENDED_MEMORY "Vita: request 109 MiB extra RAM and use a 256 MiB app heap" ON)
+if(OMEGA_VITA_EXTENDED_MEMORY)
+    set(omega_vita_attribute2 12)
+    set(omega_vita_heap_mb 256)
+else()
+    set(omega_vita_attribute2 0)
+    set(omega_vita_heap_mb 192)
+endif()
 function(omega_vita_package target title_id name livearea)
     vita_create_self(${target}.self ${target} UNSAFE)
     set(bin "${CMAKE_CURRENT_BINARY_DIR}")
@@ -110,7 +118,8 @@ function(omega_vita_package target title_id name livearea)
         list(APPEND pack_args -a "${source}=${dest}")
     endwhile()
     add_custom_command(OUTPUT "${sfo}"
-        COMMAND ${VITA_MKSFOEX} -s APP_VER=${OMEGA_VITA_VERSION} -s TITLE_ID=${title_id} "${name}" "${sfo}"
+        COMMAND ${VITA_MKSFOEX} -d ATTRIBUTE2=${omega_vita_attribute2}
+            -s APP_VER=${OMEGA_VITA_VERSION} -s TITLE_ID=${title_id} "${name}" "${sfo}"
         DEPENDS "${self}"
         COMMENT "Generating param.sfo for ${target}.vpk"
         VERBATIM)
@@ -128,7 +137,7 @@ endfunction()
 
 function(omega_vita_livearea out title subtitle)
     execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/vita_livearea.py
-        --out ${out} --title "${title}" --subtitle "${subtitle}"
+        --out ${out} --title "${title}" --subtitle "${subtitle}" ${ARGN}
         RESULT_VARIABLE result)
     if(NOT result EQUAL 0)
         message(FATAL_ERROR "tools/vita_livearea.py failed (${result})")
@@ -146,7 +155,9 @@ add_executable(omega_vita src/port/app/vita_main.cpp src/port/render/gui_rendere
     src/port/platform/crash_report.cpp src/port/platform/gamepad_simulation.cpp src/port/disc/derived_data.cpp
     src/port/vita/crash_report_vita.cpp src/port/vita/pacing_probe_vita.cpp src/port/vita/host_window_vita.cpp)
 target_link_libraries(omega_vita PRIVATE omega_gfx_gxm omega_vita_platform omega_core ScePower_stub)
+target_compile_definitions(omega_vita PRIVATE OMEGA_VITA_HEAP_MB=${omega_vita_heap_mb})
 omega_vita_link_threads(omega_vita)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/vita/OmegaVitaProfiler.cmake")
 # play_main.cpp reuses a few names as both a type and a member (accepted by MSVC; GCC's -Wchanges-meaning).
 # -O1 for this one file (research/VITA.md "Build"): at -O2 GCC needs more than 4 GB and over an hour for its ~1.2 MB
 # translation unit; the host's hot paths live in the core library, which keeps -O2.
@@ -171,7 +182,12 @@ else()
     set(omega_vita_app_name "Omega Strain (native port)")
     set(omega_vita_livearea_line "NATIVE PORT")
 endif()
-omega_vita_livearea(${CMAKE_CURRENT_BINARY_DIR}/livearea_app "OMEGA STRAIN" "${omega_vita_livearea_line}")
+set(omega_vita_artwork "${CMAKE_CURRENT_SOURCE_DIR}/config/vita/livearea")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/vita_livearea.py"
+    "${omega_vita_artwork}/icon0.png" "${omega_vita_artwork}/bg.png" "${omega_vita_artwork}/startup.png")
+omega_vita_livearea(${CMAKE_CURRENT_BINARY_DIR}/livearea_app "OMEGA STRAIN" "${omega_vita_livearea_line}"
+    --artwork "${omega_vita_artwork}")
 # config/disc_us.json (the disc profile: sizes and hashes, nothing disc-derived) goes in the package: the play host
 # checks for it under its working folder (vita_main.cpp copies it to ux0:data/omega_strain/config).
 omega_vita_package(omega_vita ${OMEGA_VITA_TITLE_ID} "${omega_vita_app_name}"

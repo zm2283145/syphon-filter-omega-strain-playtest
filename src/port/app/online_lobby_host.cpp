@@ -1,5 +1,6 @@
 // PORT-ONLY (checkpoint 132on2): see online_lobby_host.hpp.
 #include "online_lobby_host.hpp"
+#include "online_rt.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -33,6 +34,30 @@ std::optional<std::uint32_t> parse_ipv4(const std::string& text) {
 
 void OnlineLobbyHost::log(std::string line) { log_.push_back(std::move(line)); }
 
+std::optional<std::string> OnlineLobbyHost::platform_tag(const std::string& name) const {
+    if (!badges_ || name.empty() || !(lobby_.client().caps() & online::cap::Roster)) return std::nullopt;
+    const auto same = [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            auto x = a[i], y = b[i];
+            if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+            if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+            if (x != y) return false;
+        }
+        return true;
+    };
+    online::Platform p = online::Platform::Unknown;
+    if (same(name, lobby_.account_name())) p = lobby_.options().platform;
+    else
+        for (const auto& e : lobby_.client().roster())
+            if (same(name, e.name)) {
+                p = e.platform;
+                break;
+            }
+    if (p == online::Platform::Unknown) return std::nullopt;
+    return std::string(online::platform_badge(p));
+}
+
 std::string OnlineLobbyHost::shown_name(const std::string& name, std::int32_t account, std::size_t limit) {
     if (!badges_ || name.empty() || !(lobby_.client().caps() & online::cap::Roster)) return name;
     const online::Platform p = account == static_cast<std::int32_t>(lobby_.account_id())
@@ -52,7 +77,10 @@ std::vector<std::string> OnlineLobbyHost::take_log() {
 bool OnlineLobbyHost::session() { return lobby_.session(); }
 
 std::int32_t OnlineLobbyHost::start() {
-    if (lobby_.start()) {
+    online::net_trace("002ca710 online start: begin (the lobby's TCP session)");  // 134p5n1 (PS5 trace only)
+    const bool started = lobby_.start();
+    online::net_trace(started ? "002ca710 online start: returned 1" : "002ca710 online start: returned 0 (" + lobby_.last_error() + ")");
+    if (started) {
         log("online: connected to " + lobby_.options().server + ", session " + lobby_.session_key() +
             (lobby_.client().welcomed() ? " (server '" + lobby_.client().server_name() + "')" : std::string()));
         return 1;
@@ -492,6 +520,10 @@ std::int32_t OnlineLobbyHost::create(std::int32_t mission, std::int32_t agents, 
     const lan::LanHostSetup setup{lobby_.account_name(), mission, agents, static_cast<std::uint8_t>(filter)};
     const std::uint16_t port_before = lan_->game_port();
     lan_->set_game_port(game_port_);
+    // 134x2 (research/ORIGINAL_P2P_WIRE.md section 7, one wire per game): with cap::OriginalWire negotiated the game
+    // runs on the original wire, so PS2 / PCSX2 clients can join it; the server gives every joiner ConnectInfo Type 2.
+    const bool original_wire = (lobby_.client().caps() & online::cap::OriginalWire) != 0;
+    lan_->set_original_wire(original_wire);
     bool hosted = lan_->host(setup);
     if (!hosted && game_port_ != 0) {
         log("online: game port " + std::to_string(game_port_) +
@@ -500,6 +532,10 @@ std::int32_t OnlineLobbyHost::create(std::int32_t mission, std::int32_t agents, 
         hosted = lan_->host(setup);
     }
     lan_->set_game_port(port_before);
+    lan_->set_original_wire(false);
+    if (hosted && original_wire)
+        log("online: the game is hosted on the original wire (rt_udp + rt_p2p, cap::OriginalWire) on UDP " +
+            std::to_string(lan_->transport()->local_port()) + ": PS2 / PCSX2 clients can join");
     if (hosted) portmap_start(lan_->transport()->local_port());
     if (!hosted) {
         error_ = 0x32;
@@ -534,6 +570,13 @@ std::int32_t OnlineLobbyHost::create(std::int32_t mission, std::int32_t agents, 
     return 1;
 }
 
+std::optional<std::int32_t> OnlineLobbyHost::take_level_info() {
+    if (level_infos_.empty()) return std::nullopt;
+    const auto level = level_infos_.front();
+    level_infos_.pop_front();
+    return level;
+}
+
 std::optional<gui::GuiHost::LobbyCallback> OnlineLobbyHost::pump() {
     service();
     if (callbacks_.empty()) return std::nullopt;
@@ -561,6 +604,7 @@ void OnlineLobbyHost::game_cleanup() {
     world_ = 0;
     joining_ = 0;
     pending_ = Pending::None;
+    level_infos_.clear();
     level_ = false;
     level_exit_reported_ = false;
     report_player_ms_ = report_world_ms_ = level_start_ms_ = 0;
@@ -794,6 +838,7 @@ void OnlineLobbyHost::join_end() {
     log("online: join " + std::to_string(joining_) + " abandoned");
     joining_ = 0;
     pending_ = Pending::None;
+    level_infos_.clear();
 }
 
 void OnlineLobbyHost::service() {
@@ -863,6 +908,30 @@ void OnlineLobbyHost::service() {
                 const auto ip = parse_ipv4(ci.ip);
                 relay_tried_ = false;
                 join_path_.clear();
+                if (online::get_i32(r->body, 0x20) == online::kNetConnectionTypePeerToPeerUdp) {
+                    // 134x1 / 134x2: omega_server gives ConnectInfo Type 2 when the game runs on the original in-level
+                    // wire (an original client hosts it, or a port host that negotiated cap::OriginalWire): rt_udp +
+                    // rt_p2p (research/ORIGINAL_P2P_WIRE.md). NetConnect_PeerToPeerUDP 0x002e0760: rt_p2p_connect to the
+                    // address typed 2 (internal, +0x1c) and the one typed 1 (external, +4); a zero port is 3658.
+                    const auto address_at = [&](std::size_t at) -> lan::LanAddress {
+                        const auto a = parse_ipv4(online::get_str(r->body, 0x20 + at + 4, 16));
+                        auto port = static_cast<std::uint16_t>(online::get_i32(r->body, 0x20 + at + 0x14));
+                        if (!a) return {};
+                        if (!port) port = 3658;
+                        return {*a, port};
+                    };
+                    const auto external = address_at(4), internal = address_at(0x1c);
+                    if (lan_ && (external.ip || internal.ip) && lan_->join_original(internal, external)) {
+                        pending_ = Pending::JoinConnect;
+                        join_path_ = "original";
+                        log("online: JoinGame accepted: the game runs on the original wire (ConnectInfo Type 2): rt_p2p"
+                            " connect to " + ci.ip + ":" + std::to_string(ci.port) + " (OriginalTransport, rt_udp + rt_p2p)");
+                    } else {
+                        pending_ = Pending::None;
+                        callback(0, gui::lobby_key_f_to_connect, "the original-wire join to " + ci.ip + ":" +
+                                                                     std::to_string(ci.port) + " could not start");
+                    }
+                } else {
                 // 132on2e: online_relay=force goes through the relay at once; otherwise the direct join first.
                 if (relay_mode_ == RelayMode::Force && join_through_relay("online_relay=force")) {
                 } else if (ip && ci.port != 0 && lan_ && lan_->join_at({*ip, ci.port}, lobby_.account_name())) {
@@ -878,6 +947,7 @@ void OnlineLobbyHost::service() {
                     callback(0, gui::lobby_key_f_to_connect, "the LAN join to " + ci.ip + ":" +
                                                                  std::to_string(ci.port) + " could not start");
                 }
+                }
             }
         }
     }
@@ -890,7 +960,19 @@ void OnlineLobbyHost::service() {
                 (join_path_ == "relay" ? std::string("through omega_server's relay (port-only)")
                                        : std::string("direct to the host")));
             path_notice(join_path_ == "relay" ? "Connection: relay through omega_server" : "Connection: direct to the host");
-            callback(1, 0, "joined game " + std::to_string(world_) + " (LAN JOIN_ACK, client index " +
+            if (join_path_ == "original") {
+                // 134x3: the DME connect is done (DME_OnConnectResult 00429790: state 6, the local index; a client
+                // that is not the session's p2p host sends no 0x1e). The join's wait goes on until the host's
+                // 00429a90 -> 00429d30 NetLevelInfoMsg arrives (its receive 00440370 sends the 0x1e).
+                pending_ = Pending::JoinLevelInfo;
+                log("online: game " + std::to_string(world_) + ": rt_p2p join complete, client index " +
+                    std::to_string(lan_->transport()->local_index()) +
+                    " (00429790: connected); waiting for the host's NetLevelInfoMsg (00429a90 -> 00429d30 -> 00440450)");
+                break;
+            }
+            callback(1, 0, "joined game " + std::to_string(world_) +
+                               (join_path_ == "original" ? std::string(" (rt_p2p join complete, client index ")
+                                                         : std::string(" (LAN JOIN_ACK, client index ")) +
                                std::to_string(lan_->transport()->local_index()) + ", " + join_path_ + ")");
             break;
         case lan::LanJoinState::Rejected:
@@ -899,12 +981,39 @@ void OnlineLobbyHost::service() {
             break;
         case lan::LanJoinState::Failed:
         case lan::LanJoinState::Idle:
+            if (join_path_ == "original") {  // 134x2: no relay on the original wire (an original peer has none)
+                pending_ = Pending::None;
+                lan_->cancel_join();
+                callback(0, gui::lobby_key_f_to_connect, "the original-wire join had no answer (rt_p2p)");
+                break;
+            }
             if (relay_mode_ == RelayMode::Auto && !relay_tried_ && join_through_relay("the direct join had no answer"))
                 break;
             pending_ = Pending::None;
             callback(0, gui::lobby_key_f_to_connect, "the LAN join had no answer");
             break;
         default: break;
+        }
+    }
+    // 134x3: the original wire's join waits for the host's NetLevelInfoMsg (class 2, original_wire.hpp
+    // kNetLevelInfoMsgId), taken out of the payloads the transport held for the level (its other messages stay there,
+    // in order, for the level's LanDme). Its level index (+8) goes to the join's wait (take_level_info), whose
+    // 00440370 answers the 0x1e. A lost connection before it is the connect failure's F_TO_CONNECT.
+    if (pending_ == Pending::JoinLevelInfo && lan_) {
+        const auto js = lan_->join_state();
+        if (js != lan::LanJoinState::Accepted) {
+            pending_ = Pending::None;
+            callback(0, gui::lobby_key_f_to_connect, "the original-wire game was lost before the host's NetLevelInfoMsg");
+        } else if (const auto msg = lan_->take_original_game_message(lan::orig::dme::kClassGame,
+                                                                     lan::orig::dme::kNetLevelInfoMsgId,
+                                                                     lan::orig::dme::kNetLevelInfoMsgSize)) {
+            pending_ = Pending::None;
+            const auto& b = msg->body;
+            const auto level = static_cast<std::int32_t>(b[8] | b[9] << 8 | b[10] << 16 | static_cast<std::uint32_t>(b[11]) << 24);
+            level_infos_.push_back(level);
+            log("online: joined game " + std::to_string(world_) + ": the host's NetLevelInfoMsg from peer " +
+                std::to_string(msg->peer) + ", level " + std::to_string(level) +
+                " (cNetLevelInfoMsg_NetReceive 00440370 answers the join's wait)");
         }
     }
     // The room's game list (list kind 1).

@@ -101,6 +101,12 @@ public:
     BlastSource source(std::uint64_t object) override;
     // The script object of game::CreateBlast: its record ID (0: null).
     std::uint64_t script_object(std::uint32_t record);
+    // 002c6370's nGobjManager_LookupGOBJ: a missing received source is a
+    // no-op, without inventing a GOBJ or applying a blast at the origin.
+    std::optional<std::uint64_t> lookup_source_by_id(std::uint32_t record);
+    // Original DamageMsg pack 004083d0 reads source +c, including a GOB or
+    // Node rather than only a human. This answers known non-actor sources.
+    std::optional<std::uint32_t> nonactor_source_key(std::uint64_t object) const;
     // A host object's current 003cc820 fields (an NIE: event object whose +e4
     // follows its animation): registered or updated by record; returns the handle.
     std::uint64_t set_host_source(std::uint32_t record,const BlastSource& source);

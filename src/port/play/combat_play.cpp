@@ -83,6 +83,8 @@ struct CombatPlaySession::Impl {
     // Node) registers one with the target manager (0016ddb0 -> 0022c650).
     const NpcNodeGraph* nodes{};
     std::function<std::optional<CombatHostObject>(std::uint64_t)> host_objects;
+    std::function<std::uint64_t(std::int32_t)> extra_gobj_lookup;
+    std::function<std::uint32_t(std::size_t)> runtime_actor_gobj_id;
     HudTargets hud;
     PadWeaponState pad;
     PlayerTargetingState state;
@@ -210,11 +212,15 @@ struct CombatPlaySession::Impl {
     // 003cd260 (+e4, also the spot's +bc 00153860 and +c0 0014d340): the
     // translation of its +50 transform.
     RootVector spot_position(std::size_t a) const{return flashlights.at(a)->spot_position;}
+    std::int32_t actor_gobj_id(std::size_t a) const{
+        if(runtime_actor_gobj_id)if(const auto id=runtime_actor_gobj_id(a))return static_cast<std::int32_t>(id);
+        return config.object_ids.at(a);
+    }
     std::int32_t object_id(std::uint64_t object) const{
         if(const auto s=spot_owner(object))return spot_ids.at(*s);
         if(const auto* n=node_at(object))return static_cast<std::int32_t>(n->id);   // +c
         if(!find_index(object)&&host_objects)if(const auto g=host_objects(object))return g->id;   // a GOB's +c
-        return config.object_ids.at(index(object));
+        return actor_gobj_id(index(object));
     }
     // The play diagnostic: the box block (00170e20) is recorded as skipped.
     static const WeaponBackpackHost& backpack_host(){
@@ -260,9 +266,9 @@ struct CombatPlaySession::Impl {
     WeaponBackpackOwner owner_view(std::size_t a) const{
         WeaponBackpackOwner o;
         if(world.destroyed(a)){o.key_c=static_cast<std::int32_t>(freed_actor_c);return o;}
-        o.key_c=config.object_ids.at(a);o.root=world.actor(a).root_bytes();o.pickupable_3468=world.actor(a).pickupable_3468();
+        o.key_c=actor_gobj_id(a);o.root=world.actor(a).root_bytes();o.pickupable_3468=world.actor(a).pickupable_3468();
         o.byte_3469=world.actor(a).disguise_3469();
-        if(config.item_list)o.items_3528=config.item_list(o.key_c).any();
+        if(config.item_list)o.items_3528=config.item_list(config.object_ids.at(a)).any(); // +3528 VM record identity
         return o;
     }
     // 001a32a0's actor: the floor root placement as +f4. The inactive branch
@@ -351,7 +357,13 @@ struct CombatPlaySession::Impl {
                 world.actor(config.player).remove_object_hotbox(box_index(e.a));
                 for(auto& o:backpacks)if(o.box&&*o.box==box_index(e.a))o.box.reset();
                 break;
-            case K::unregister:if(e.a==b.address)b.registered=false;break;
+            case K::unregister:
+                if(e.a==b.address){
+                    b.registered=false;
+                    if(config.net_backpack_unbind&&b.object.word(0x10)!=0xffffffffU)
+                        config.net_backpack_unbind(b.object.word(0x10),b.address);
+                }
+                break;
             case K::clear_owner_3464:owner_cleared_3464[actor_at(e.a)]=true;break;
             case K::net_bind:
                 if(!config.net_backpack_bind)fail("003fb650: the LAN backpack NetMap bridge is not supplied");
@@ -465,7 +477,7 @@ struct CombatPlaySession::Impl {
             apply_weapon_events(b,from);
         };
         auto find_bp=[&]()->CombatBackpack*{
-            for(auto& b:backpacks)if(!b.deleted&&b.object.word(0xc)==id)return &b;
+            for(auto& b:backpacks)if(b.registered&&!b.destroyed&&!b.deleted&&b.object.word(0xc)==id)return &b;
             return nullptr;
         };
         auto* bp=find_bp();
@@ -494,7 +506,21 @@ struct CombatPlaySession::Impl {
             return;
         }
         if(!bp)return;   // Object_LookupById returned null
-        if(type==1){destroy_backpack(*bp);return;}
+        if(type==1){
+            // 00281680 calls FadeOut 002579e0, not destruction 00254770. Retain the registered
+            // backpack while +314 ages; a directed pickup reply can still arrive during the fade.
+            bp->object.set_word(0x314,0);
+            if(const auto box=bp->object.word(0x2fc)){
+                const auto from=bp->object_events.size();
+                using K=BackpackObjectEvent::Kind;
+                bp->object_events.push_back({K::remove_box,box});
+                bp->object_events.push_back({K::unregister,box});
+                bp->object_events.push_back({K::release,box,backpack_release_delay});
+                bp->object.set_word(0x2fc,0);
+                apply_object_events(*bp,from);
+            }
+            return;
+        }
         if(!config.net_local_index||!config.net_backpack_send)fail("00281680: the LAN backpack authority bridge is not supplied");
         const auto local=static_cast<std::uint8_t>(config.net_local_index());
         if(type==2){
@@ -705,7 +731,15 @@ struct CombatPlaySession::Impl {
             if(body==s_.config.player)fail("002522c4: a kind-4 line on the player's own backpack (the player component's +1d8 00140e90 is not hosted)");
             auto& owner=s_.world.actor(body);
             // 002522c4..002522e0: the owner's AI component +1d8 = 0014ac90(c, 0, 1).
-            owner.set_disguise_3469(npc_disguise_store(owner.eligible(),owner.disguise_3469(),0));
+            const bool present=owner.eligible();
+            const auto before=owner.disguise_3469();
+            const bool changed=present&&before!=0;
+            owner.set_disguise_3469(npc_disguise_store(present,before,0));
+            if(changed&&s_.config.net_backpack_send){
+                if(!s_.config.net_npc_disguise)
+                    fail("002522c4: the LAN cNetNPCMsgs 0x39 disguise bridge is not supplied");
+                s_.config.net_npc_disguise(body,0);
+            }
             // 002522e8..00252344: AIDisguiseTakenMsg (004ff2b8), +24 the taker, to the owner (transport 0).
             ActorAiNotification n;n.key=actor_disguise_taken_message_key;n.object=s_.world.actor(s_.config.player).handle();
             owner.queue_ai_notification(n);
@@ -1200,7 +1234,9 @@ struct CombatPlaySession::Impl {
         apply_weapon_events(b,from);
     }
     std::uint64_t find(std::int32_t id) const{   // 0040c540: the traversal tree (a flushed removal is not found)
-        for(std::size_t a=0;a<world.size();++a)if(config.object_ids[a]==id&&world.traversed(a))return world.actor(a).handle();
+        if(extra_gobj_lookup)if(const auto o=extra_gobj_lookup(id))return o;
+        for(std::size_t a=0;a<world.size();++a)
+            if(actor_gobj_id(a)==id&&world.traversed(a))return world.actor(a).handle();
         if(nodes)for(std::size_t k=0;k<nodes->nodes.size();++k)
             if(static_cast<std::int32_t>(nodes->nodes[k].id)==id)return npc_node_object(static_cast<std::int32_t>(k));
         return 0;
@@ -1300,21 +1336,22 @@ struct CombatPlaySession::Impl {
     void register_actor(std::size_t a){
         const auto handle=world.actor(a).handle();
         if(visibility.register_object(handle)){
-            registered.push_back({handle,config.object_ids[a]});
+            registered.push_back({handle,actor_gobj_id(a)});
             frame.notes.push_back("0022c650 registered actor "+std::to_string(a));
         }else if(!visibility.slot(handle))frame.notes.push_back("0022c650: the 30 slots are full, actor "+std::to_string(a)+" not registered");
+    }
+    std::optional<std::int32_t> unregister_target(std::uint64_t object){
+        if(!visibility.slot(object))return std::nullopt;
+        visibility.unregister_object(object);
+        const auto id=object_id(object);
+        // A stale weak handle at a reused address does not resolve to object.
+        std::erase_if(registered,[&](const TargetHandle& t){return t.object==object&&t.id==id;});
+        return id;
     }
     void presence(std::size_t a,bool active){
         if(active)register_actor(a);
         else{
-            // 0022c720: with a slot (0022d380), 0022d740 removes the list
-            // entries whose weak handle resolves to the same object.
-            const auto handle=world.actor(a).handle();
-            if(visibility.slot(handle)){
-                const auto id=config.object_ids[a];
-                std::erase_if(registered,[&](const TargetHandle& t){return t.object==handle&&t.id==id;});
-            }
-            visibility.unregister_object(handle);
+            (void)unregister_target(world.actor(a).handle());
             frame.notes.push_back("0022c720 unregistered actor "+std::to_string(a));
         }
     }
@@ -1346,7 +1383,7 @@ struct CombatPlaySession::Impl {
         if(in.state_320c==8)in.component_810=s.physical_flags810();   // 00197868: +3310 (always present in play) +810
         in.flags_3204=s.state_words().current_3204;
         in.flags_3248=s.actions().flags_3248;
-        if(config.with_object.at(a))in.byte_33ec=static_cast<std::uint8_t>(flashlight_is_on(flashlight_of(a))?1:0);   // the flashlight's on byte
+        if(flashlight_of(a))in.byte_33ec=static_cast<std::uint8_t>(flashlight_is_on(flashlight_of(a))?1:0);   // the flashlight's on byte
         in.value_31c4=s.controls().desired[1];
         in.value_31d0=s.controls().speed;
         return in;
@@ -1393,13 +1430,13 @@ struct CombatPlaySession::Impl {
         // Checkpoint 133gp1: the candidate's +44 darkness (0022ad30 targetManager_3.c:317, 0022b660 :640), the same
         // live value the shot's aim reads (0022FA8C, aim_update); both picks call it after pick_candidate.
         h.stealth_44=[this](std::uint64_t o)->std::int32_t{const auto t=index(o);return config.stealth_44?config.stealth_44(t):0;};
-        h.actor_flag_346c=[this](std::uint64_t o){(void)index(o);return false;};
+        h.actor_flag_346c=[this](std::uint64_t o){return world.actor(index(o)).actor_flag_346c();};
         h.controller=[this](std::uint64_t o)->std::optional<TargetPickThreat>{
             const auto& aim=combat->aim(index(o));
             TargetPickThreat t;
             if(aim.target_28){
                 const auto v=find_index(aim.target_28);
-                if(v&&config.object_ids[*v]==aim.target_id_2c)t.aim_target=aim.target_28;
+                if(v&&actor_gobj_id(*v)==aim.target_id_2c)t.aim_target=aim.target_28;
             }
             t.progress=aim.progress_20;
             return t;
@@ -1439,7 +1476,7 @@ struct CombatPlaySession::Impl {
                 wt.id_c=g->id;wt.eye_c0=g->eye;wt.stance_c8=0;wt.size_cc=1.0F;wt.stealth_44=0;
             }else{
                 const auto t=index(target);
-                wt.id_c=config.object_ids[t];
+                wt.id_c=actor_gobj_id(t);
                 wt.eye_c0=actors->eye_c0(t,-1);
                 wt.stance_c8=actor_stance_c8(world.actor(t).state_words().current_3204);
                 wt.size_cc=target_size_cc(subtarget);
@@ -1582,7 +1619,7 @@ struct CombatPlaySession::Impl {
             const auto& aim=combat->aim(index(o));
             if(!aim.target_28)return std::nullopt;
             const auto v=find_index(aim.target_28);
-            if(!v||config.object_ids[*v]!=aim.target_id_2c)return std::nullopt;
+            if(!v||actor_gobj_id(*v)!=aim.target_id_2c)return std::nullopt;
             const auto& t=world.actor(*v);
             if(!t.player_controller()||t.byte_14()==0)return std::nullopt;
             return aim.progress_20;
@@ -1658,7 +1695,7 @@ struct CombatPlaySession::Impl {
             if(!inv.object_0)return;
             if(combat->air_taser().release){combat->air_taser().release(a);return;}
             if(inv.object_0->state_8!=0)fail("00263080 on the inventory object (+8 set) is not hosted");};
-        h.lock_valid=[this](std::uint64_t o,std::int32_t id){const auto v=find_index(o);return v&&config.object_ids[*v]==id;};
+        h.lock_valid=[this](std::uint64_t o,std::int32_t id){const auto v=find_index(o);return v&&actor_gobj_id(*v)==id;};
         h.send=[this,a](const ActorFireRequest& r){
             frame.fire_requests.push_back(r);
             PendingAction q;q.actor=a;q.kind=PendingAction::Kind::fire;q.fire=r;pending.push_back(q);};
@@ -1716,7 +1753,7 @@ struct CombatPlaySession::Impl {
     // A discharge's reload_action (0013ff40 / 001960c0: 003c9420 of action 0x3c
     // kind 0 with transport 0) is queued for the next pump, and its
     // out_of_ammo (00140c74..00140cc4: cOutOfAmmoMsg 004ea150 to the player
-    // controller, transport 0; single player, 005721c8 clear) and the
+    // controller, transport 0; only with 005721c8 clear, WeaponDischargeHost::multiplayer) and the
     // inventory update's weapon_value_message (00144270..00144314:
     // cWeaponVisChangeMsg 00583968 to the player controller, transport 0) go
     // to the actor's queue.
@@ -1837,6 +1874,7 @@ struct CombatPlaySession::Impl {
     void create_flashlight(std::size_t a){
         if(flashlights.size()<=a){flashlights.resize(a+1);spot_ids.resize(a+1,-1);}
         if(!config.with_object.at(a))return;
+        if(flashlights[a])return;
         const auto id=object_dynamic_id(spot_counters,0xe7,[this](std::uint32_t key){
             for(const auto s:spot_ids)if(static_cast<std::uint32_t>(s)==key)return true;
             return false;});
@@ -1858,7 +1896,7 @@ struct CombatPlaySession::Impl {
             switch(e.kind){
             case K::spot_registered:register_spot(a);break;
             case K::spot_unregistered:
-                visibility.unregister_object(spot_handle(a));
+                (void)unregister_target(spot_handle(a));
                 frame.notes.push_back("0022c720 unregistered the lit spot of actor "+std::to_string(a));
                 break;
             case K::goggle_mode:{
@@ -1868,7 +1906,7 @@ struct CombatPlaySession::Impl {
                     +(r.requested?(r.accepted?": switch_on_ir accepted":": switch_on_ir refused"):"")
                     +(r.replicate?", cEquipGogglesMsg sent":""));
                 break;}
-            case K::spot_deleted:fail("0045b990 (the flashlight's destructor) is not reached in play");
+            case K::spot_deleted:fail("0045b990 (the flashlight's destructor) is not reached in an actor frame");
             case K::light_byte:combat->write_slot_render_byte(a,7,static_cast<std::uint8_t>(e.value));break;   // 00142e00(inv, 7, on)
             default:break;   // click sound (the play's gameSound post), set-state call and HUD calls: recorded
             }
@@ -2022,6 +2060,7 @@ struct CombatPlaySession::Impl {
         ai_fire_notices(frame.events,from);
         queue_reloads(frame.events,from);
         flashlight_update_stage(a,dt);
+        world.actor(a).update_weapon_pickup_loc(); // 001b1710 after flashlight, before recoil/vision
         // 001b2560: +352c decays by 5 per second (0048a200) to 0.
         if(!(shake[a]<=0.0F)){
             const float v=shake[a]-dt*5.0F;
@@ -2050,6 +2089,7 @@ CombatPlaySession::CombatPlaySession(ActorWorld& world,const WeaponDatabase& dat
     ac.frame_rate_1e8=s.config.frame_rate_1e8;
     ac.lights=s.config.lights;
     Impl* self=impl_.get();
+    ac.actor_gobj_id=[self](std::size_t a){return self->actor_gobj_id(a);};
     // The body carry's backpack operations on the body's +3464 (its last
     // drop while no destroy 00254770 cleared it).
     {
@@ -2069,6 +2109,15 @@ CombatPlaySession::CombatPlaySession(ActorWorld& world,const WeaponDatabase& dat
             const BackpackDropActor d=self->drop_actor(a);
             const auto from=b->object_events.size();
             backpack_object_turn_on(b->object,b->address,b->transform,d,self->object_host(),b->object_events);
+            self->apply_object_events(*b,from);
+        };
+        h.set_weapon_pickup_loc=[self](std::uint64_t body){
+            const auto a=self->index(body);
+            auto* b=self->carried_backpack(a);
+            if(!b)return;   // 001a3200: +3464 == 0
+            const auto m=backpack_drop_matrix(self->drop_actor(a));
+            const auto from=b->object_events.size();
+            backpack_object_place(b->object,b->address,b->transform,m,self->object_host(),b->object_events,false);
             self->apply_object_events(*b,from);
         };
         world.set_carry_hooks(std::move(h));
@@ -2115,6 +2164,7 @@ CombatPlaySession::CombatPlaySession(ActorWorld& world,const WeaponDatabase& dat
         return ActorHitEffect::Cursor{self->frame.events.size(),false};});
     s.combat->set_weapon_models(s.config.weapon_models);
     if(s.config.npc_dmg_aim_thresh)s.combat->set_npc_dmg_aim_thresh(s.config.npc_dmg_aim_thresh);
+    s.combat->set_multiplayer(static_cast<bool>(s.config.net_record));      // 005721c8 (132ln5h): 0013ff40's cOutOfAmmoMsg gate
     s.combat->construct_inventories(s.config.with_object);
     s.shake.assign(n,0.0F);
     for(std::size_t a=0;a<n;++a)s.create_flashlight(a);                  // 001b5fe0 -> 0045bad0
@@ -2158,6 +2208,7 @@ CombatPlaySession::CombatPlaySession(ActorWorld& world,const WeaponDatabase& dat
         CombatThrowSession ts;
         ts.world=&world;ts.actors=s.actors.get();ts.combat=s.combat.get();ts.database=&database;ts.registered=&s.registered;
         ts.object_ids=s.config.object_ids;
+        ts.actor_gobj_id=[self](std::size_t a){return self->actor_gobj_id(a);};
         ts.statistics=s.config.agent_statistics?&*s.config.agent_statistics:nullptr;
         ts.find=[self](std::int32_t id){return self->find(id);};
         // Checkpoint 132pc1: a node's +40 is the base constructor's 0 (003cf0e0 at 003cf144; 0015c390 does not write
@@ -2195,7 +2246,7 @@ CombatPlaySession::CombatPlaySession(ActorWorld& world,const WeaponDatabase& dat
         const auto& p=self->pad;
         if(p.lock_c0!=0){
             const auto v=self->find_index(p.lock_c0);
-            if(v&&self->config.object_ids[*v]==p.lock_id_c4)l.lock=std::pair{p.lock_c0,p.lock_id_c4};
+            if(v&&self->actor_gobj_id(*v)==p.lock_id_c4)l.lock=std::pair{p.lock_c0,p.lock_id_c4};
         }
         l.subtarget_e4=p.subtarget_e4;
         return l;};
@@ -2205,7 +2256,7 @@ CombatPlaySession::CombatPlaySession(ActorWorld& world,const WeaponDatabase& dat
         const auto& c=self->state.pick_c8;
         if(c.object==0)return false;
         const auto v=self->find_index(c.object);
-        return v&&self->config.object_ids[*v]==c.id;};
+        return v&&self->actor_gobj_id(*v)==c.id;};
     // 0x00247b40: 001437a0(+3524).
     hooks.hold_class=[self]{
         const auto a=self->config.player;
@@ -2275,11 +2326,12 @@ void CombatPlaySession::reset_actor(std::size_t a,std::optional<CombatActorModel
     auto& s=*impl_;
     if(a>=s.config.object_ids.size())fail("reset of an unknown actor");
     if(s.world.actor(a).player_controller())fail("a reset actor is an AI actor");
-    if(s.config.with_object.at(a))fail("ResetNpc's rebuild 001b8130 is role 2 (no 0xd0 object)");
+    // Ordinary ResetNpc stays role 2; a remote human was promoted to role 3
+    // at its 002c6b70 placement and keeps the inventory object on rebuild.
     if(s.throws&&!registry)fail("a reset actor needs its motion registry for the throw flow");
     s.config.models[a]=model;s.config.record_items[a]=record_items;
     s.actors->reset_actor(a,std::move(model));
-    s.combat->reset_inventory(a,false);                                    // 00144dc0
+    s.combat->reset_inventory(a,s.config.with_object.at(a));               // 00144dc0
     s.shake.at(a)=0.0F;
     s.add_record_items(a);
     s.hook(a);
@@ -2318,10 +2370,14 @@ void CombatPlaySession::begin_frame(const CombatPlayInput& input){
     s.in_frame=true;s.input=input;
     auto notes=std::move(s.frame.notes);   // registrations and drops made between frames
     auto dropped=std::move(s.frame.backpacks);
+    auto flashlight=std::move(s.frame.flashlight); // network state changes arrive before begin_frame
     s.frame=CombatPlayFrame{};s.frame.notes=std::move(notes);s.frame.backpacks=std::move(dropped);
+    s.frame.flashlight=std::move(flashlight);
     auto network_pickups=std::move(s.pending_network_pickups);
     s.pending_network_pickups.clear();
     for(const auto key:network_pickups){
+        // The queued player zone event resolves its ID again (00177380); a removed object does nothing.
+        if(!s.backpack_of_key(key))continue;
         PlayerButtonState buttons;
         buttons.pickup_16c=true;
         s.trigger_backpack(key,buttons);
@@ -2419,6 +2475,30 @@ bool CombatPlaySession::player_add_weapon(std::int32_t item){
     s.actors->publish_inventory_view(a,*s.combat);
     s.frame.notes.push_back("AddWeapon(Player, "+std::to_string(item)+")");
     return true;
+}
+std::string CombatPlaySession::net_weapon_message(std::size_t actor,std::int8_t op,std::uint8_t slot,std::int32_t value){
+    auto& s=*impl_;
+    s.actors->collect_inventory_view(actor,*s.combat);
+    std::vector<WeaponInventoryEvent> ev;
+    // The received message uses the network-driven weapon forms; even a message to this console's own player must
+    // never send a second cNetWeaponMsg. The false argument before events is IncreasedAmmo, not the send switch.
+    auto ops=s.combat->inventory_ops(actor,false,ev,false);
+    if((op==0||op==1||op==3||op==4)&&ops.inventory().slots.size()<=slot)
+        fail("001b3b60: a cNetWeaponMsg slot "+std::to_string(slot)+" past the slot array");
+    std::string note;
+    switch(op){
+    case 0:
+        if((s.world.actor(actor).actions().active_actions>>27)&1U){note="RemoveWeapon skipped (+3210 bit 27)";break;}
+        ops.remove(slot,value!=0);note="RemoveWeapon slot "+std::to_string(slot);break;
+    case 1:note="RemoveAmmo slot "+std::to_string(slot)+": "+std::to_string(ops.remove_ammo(slot,value,true));break;
+    case 5:ops.add(slot,(value&1)!=0,((value>>1)&1)!=0);note="Add item "+std::to_string(slot);break;
+    case 3:ops.set_clip(slot,value);note="PickupClip slot "+std::to_string(slot);break;
+    case 4:ops.add_spare(slot,value,true);ops.share_dual();note="PickupAmmo slot "+std::to_string(slot);break;
+    default:note="operation "+std::to_string(op)+": nothing";break;
+    }
+    s.combat->check_events(ev);
+    s.actors->publish_inventory_view(actor,*s.combat);
+    return note;
 }
 std::size_t CombatPlaySession::release_client_backpacks(std::uint32_t client){
     auto& s=*impl_;
@@ -2537,6 +2617,10 @@ void CombatPlaySession::player_holster_current(){
     s.combat->check_events(ev);
     s.actors->publish_inventory_view(a,*s.combat);
     s.frame.notes.push_back("00143b60(player +3524)");
+}
+
+void CombatPlaySession::player_force_holster(){
+    if(player_inventory().current_84!=weapon_no_slot)player_holster_current();
 }
 
 bool CombatPlaySession::steal_player_weapons(std::uint32_t backpack,const std::array<std::uint8_t,3>& slots){
@@ -2684,6 +2768,34 @@ std::string CombatPlaySession::add_player_item(std::int32_t item){
     return text;
 }
 
+void CombatPlaySession::queue_network_actor_action(std::size_t actor,const NpcAiSend& m){
+    auto& s=*impl_;
+    if(actor>=s.world.size())fail("a received actor action for an absent human");
+    if(m.kind!=NpcAiSend::Kind::action||m.transport!=0)
+        fail("a received actor action with the wrong message kind or transport");
+    const auto kind=m.action_kind;
+    const bool aim=(m.action==0x39&&(kind==1||kind==4||kind==5||kind==0xb))||
+                   (m.action==0x3a&&kind==0)||
+                   (m.action==0x3d&&(kind==1||kind==4||kind==5||kind==0xb))||
+                   (m.action==0x3e&&kind==5)||(m.action==0x3f&&kind==0);
+    const bool fire=m.action==0x3b&&kind==0xb;
+    const bool reload=m.action==0x3c&&kind==0;
+    if(!aim&&!fire&&!reload)fail("a received actor action or parameter kind that combat does not host");
+    Impl::PendingAction q;q.actor=actor;
+    if(fire){
+        q.kind=Impl::PendingAction::Kind::ai_fire;
+        q.fire.target_id=m.word_30;q.fire.subtarget=m.word_34;
+        q.fire.aim_view=m.byte_38!=0;q.fire.point=m.point;q.fire.power=m.power_50;
+    }else if(reload)q.kind=Impl::PendingAction::Kind::reload;
+    else{
+        q.kind=Impl::PendingAction::Kind::aim;
+        q.aim.action=static_cast<std::uint8_t>(m.action);q.aim.kind=kind;
+        q.aim.word_2c=static_cast<std::uint32_t>(m.word_2c);q.aim.point_30=m.point;
+        if(kind==0xb){q.aim.object_30=m.word_30;q.aim.subtarget_34=m.word_34;}
+    }
+    s.pending.push_back(q);
+}
+
 NpcCombatLink CombatPlaySession::npc_combat_link(std::size_t actor){
     Impl* self=impl_.get();
     if(actor>=self->world.size()||self->world.actor(actor).player_controller())fail("the combat link is for an AI actor");
@@ -2714,7 +2826,7 @@ NpcCombatLink CombatPlaySession::npc_combat_link(std::size_t actor){
         }
         const auto& a=self->world.actor(*v);
         AwarenessObjectView view;
-        view.object=o;view.id=self->config.object_ids[*v];view.life_108=a.life_state();view.actor_class=true;
+        view.object=o;view.id=self->actor_gobj_id(*v);view.life_108=a.life_state();view.actor_class=true;
         view.root=a.root_bytes();view.flag_3468=a.pickupable_3468();
         view.position=rows_of(root_placement_matrix(self->world.actor(*v).floor_root_placement()))[3];   // +e8 = 00184a80
         return view;
@@ -2894,6 +3006,17 @@ void CombatPlaySession::set_host_objects(std::function<std::optional<CombatHostO
     impl_->host_objects=std::move(view);
 }
 
+void CombatPlaySession::set_extra_gobj_lookup(std::function<std::uint64_t(std::int32_t)> lookup){
+    impl_->extra_gobj_lookup=std::move(lookup);
+}
+void CombatPlaySession::set_runtime_actor_gobj_id(std::function<std::uint32_t(std::size_t)> id){
+    impl_->runtime_actor_gobj_id=std::move(id);
+    // The constructor registers load-time actors before live LAN identities
+    // are installed. Keep the target list's +c snapshot in sync with lookup.
+    for(auto& target:impl_->registered)
+        if(const auto a=impl_->find_index(target.object))target.id=impl_->actor_gobj_id(*a);
+}
+
 NpcPerceptionLink CombatPlaySession::npc_perception_link(CombatPerceptionWorld w){
     Impl* self=impl_.get();
     if(!w.controller||!w.system)fail("the perception link needs the controllers and the AI system");
@@ -2951,7 +3074,7 @@ NpcPerceptionLink CombatPlaySession::npc_perception_link(CombatPerceptionWorld w
             }
             auto& s=self->world.actor(*a);
             NpcSenseObject v;
-            v.id=self->config.object_ids[*a];v.life_108=s.life_state();v.root=s.root_bytes();v.actor_class=true;
+            v.id=self->actor_gobj_id(*a);v.life_108=s.life_state();v.root=s.root_bytes();v.actor_class=true;
             v.flag_3468=s.pickupable_3468();v.byte_14=s.byte_14();v.flags_3034=s.control_history()[1];v.flags_3204=s.state_words().current_3204;
             if(!world->stealth_44)fail("the stealth +44 (00133ab0, model light gather 00373320) is not hosted");
             v.stealth_44=world->stealth_44(*a);
@@ -2967,7 +3090,7 @@ NpcPerceptionLink CombatPlaySession::npc_perception_link(CombatPerceptionWorld w
                 const auto& aim=self->combat->aim(*a);                                  // 003ea550
                 if(aim.target_28){
                     const auto t=self->find_index(aim.target_28);
-                    if(t&&self->config.object_ids[*t]==aim.target_id_2c)v.aim_target=aim.target_28;
+                    if(t&&self->actor_gobj_id(*t)==aim.target_id_2c)v.aim_target=aim.target_28;
                 }
             }else{
                 v.controller=NpcSenseObject::Controller::ai;
@@ -2977,7 +3100,7 @@ NpcPerceptionLink CombatPlaySession::npc_perception_link(CombatPerceptionWorld w
                 const auto& p=c->perception();
                 if(p.target_40){
                     const auto t=self->find_index(p.target_40);
-                    if(t&&self->config.object_ids[*t]==p.target_id_44)v.ai_target=p.target_40;
+                    if(t&&self->actor_gobj_id(*t)==p.target_id_44)v.ai_target=p.target_40;
                 }
             }
             const auto* fl=self->flashlight_of(*a);                                      // 00199700
@@ -2997,7 +3120,7 @@ NpcPerceptionLink CombatPlaySession::npc_perception_link(CombatPerceptionWorld w
                 if(c&&&c->component()==k.component){
                     found=true;
                     if(observer_ignored||port_perception_ignores(self->world.actor(a))||self->net_player(a))continue;
-                    h.think_list.push_back({self->world.actor(a).handle(),self->config.object_ids[a]});
+                    h.think_list.push_back({self->world.actor(a).handle(),self->actor_gobj_id(a)});
                 }
             }
             if(!found)fail("a think-list entry whose actor the session does not know");
@@ -3063,6 +3186,15 @@ std::optional<HudBlipObject> CombatPlaySession::hud_blip_object(std::int32_t id)
         b.f4_row1=r[1];
         return b;
     }
+    if(const auto g=s.gob(o)){
+        // 00261360 and 003e9550 invoke the GOBJ's +e4/+f4, including
+        // NIE tank bodies. The hosted view already supplies those virtuals.
+        HudBlipObject b;
+        b.position_e4=g->eye;
+        b.f4=g->matrix_f4;
+        b.f4_row1=g->matrix_f4[1];
+        return b;
+    }
     auto& actor=s.world.actor(s.index(o));
     HudBlipObject b;
     b.position_e4=actor.position_e4();
@@ -3080,9 +3212,17 @@ std::optional<HudCalloutObject> CombatPlaySession::hud_callout_object(std::int32
     // test (+2d, +2c, not +2e) passed: an actor that is not present (never
     // activated, so never stepped) is hidden without its +e4 being read.
     const bool shown=c.root[1]!=0&&c.root[0]!=0&&c.root[2]==0;
-    if(shown&&!s.node_at(o))c.position_e4=s.world.actor(s.index(o)).position_e4();
-    // Checkpoint 132hud4: an hscallout_bottom record reads the actor's virtual +108 (001872f0) after that test.
-    if(shown&&!s.node_at(o))c.life_108=s.world.actor(s.index(o)).life_state();
+    if(shown&&!s.node_at(o)){
+        if(const auto g=s.gob(o)){
+            // 00242330 dispatches GOBJ +e4/+108, not just actor virtuals.
+            // Hosted GOBs, hotboxes and NIE bodies use 00141850 for +108.
+            c.position_e4=g->eye;
+            c.life_108=object_life_state(g->health_40);
+        }else{
+            c.position_e4=s.world.actor(s.index(o)).position_e4();
+            c.life_108=s.world.actor(s.index(o)).life_state();
+        }
+    }
     return c;
 }
 const PadWeaponState& CombatPlaySession::pad() const{return impl_->pad;}
@@ -3105,6 +3245,15 @@ bool CombatPlaySession::register_host_object(std::uint64_t o){
     return true;
 }
 
+bool CombatPlaySession::unregister_host_object(std::uint64_t o){
+    auto& s=*impl_;
+    if(s.find_index(o)||s.node_at(o))fail("unregister_host_object for an actor or a node (their 0022c720 is the session's)");
+    const auto id=s.unregister_target(o);
+    if(!id)return false;
+    s.frame.notes.push_back("0022c720 unregistered object "+std::to_string(*id));
+    return true;
+}
+
 std::vector<CombatPlaySession::TraversalActor> CombatPlaySession::traversal_actors() const{
     const auto& s=*impl_;
     std::vector<TraversalActor> r;
@@ -3123,7 +3272,7 @@ std::int32_t CombatPlaySession::object_key(std::uint64_t o) const{return impl_->
 bool CombatPlaySession::object_resolves(std::uint64_t o,std::int32_t id) const{
     const auto& s=*impl_;
     if(o==0)return false;
-    if(const auto a=s.find_index(o))return s.actors->alive_handle(*a)&&s.config.object_ids.at(*a)==id;
+    if(const auto a=s.find_index(o))return s.actors->alive_handle(*a)&&s.actor_gobj_id(*a)==id;
     return s.object_id(o)==id;
 }
 
@@ -3229,6 +3378,47 @@ const CombatThrows* CombatPlaySession::throws() const{return impl_->throws.get()
 CombatThrows* CombatPlaySession::throws(){return impl_->throws.get();}
 const Flashlight* CombatPlaySession::flashlight(std::size_t actor) const{return impl_->flashlight_of(actor);}
 bool CombatPlaySession::flashlight_on(std::size_t actor) const{return flashlight_is_on(impl_->flashlight_of(actor));}
+void CombatPlaySession::create_remote_flashlight(std::size_t actor){
+    auto& s=*impl_;
+    if(actor>=s.config.with_object.size()||s.world.actor(actor).player_controller())
+        throw std::runtime_error("a remote flashlight requires a role-3 human stand-in");
+    if(!s.config.with_object[actor]){
+        // 00144dc0(type 3) creates +0xd0 and adds item 0x67 to slot 7.
+        // Preserve the stand-in's weapon slots, ammo, selection, attached
+        // models and RNG state during promotion.
+        s.combat->add_default_inventory_object(actor);
+        s.config.with_object[actor]=true;
+        s.actors->publish_inventory_view(actor,*s.combat);
+    }
+    s.create_flashlight(actor);
+}
+void CombatPlaySession::set_remote_flashlight(std::size_t actor,bool on){
+    auto& s=*impl_;
+    auto* fl=s.flashlight_of(actor);
+    if(!fl||s.world.actor(actor).player_controller())throw std::runtime_error("remote flashlight has no role-3 object");
+    const FlashlightOwner owner{s.actors->position_e4(actor),s.combat->inventory(actor).slots.at(7).item};
+    std::vector<FlashlightEvent> events;
+    set_flashlight_state(*fl,s.lights(),on,owner,events); // 001b1710 -> 0045b610; no pad/HUD/network path
+    s.apply_flashlight_events(actor,events);
+}
+void CombatPlaySession::release_remote_flashlight(std::size_t actor){
+    auto& s=*impl_;
+    auto* fl=s.flashlight_of(actor);
+    if(!fl)return;
+    if(s.world.actor(actor).player_controller())throw std::runtime_error("the local flashlight is not a remote object");
+    std::vector<FlashlightEvent> events;
+    destroy_flashlight(*fl,s.lights(),events); // 0045b990, including an active spot and point lights
+    for(const auto& e:events){
+        if(e.kind==FlashlightEvent::Kind::spot_deleted){
+            s.frame.flashlight.emplace_back(actor,e);
+            s.frame.notes.push_back("0045b990 deleted the lit spot of actor "+std::to_string(actor));
+        }else s.apply_flashlight_events(actor,{e});
+    }
+    // The actor slot is retained by the port across an inactive rebuild;
+    // its render-byte table outlives reset_inventory, unlike retail's GOBJ.
+    s.combat->write_slot_render_byte(actor,7,0);
+    s.flashlights[actor].reset();s.spot_ids[actor]=-1;
+}
 void CombatPlaySession::set_flashlight_tuning(const FlashlightTuning& tuning){impl_->flash_tuning=tuning;}
 const PickupMenu* CombatPlaySession::pickup_menu() const{return impl_->pickup_menu?&impl_->pickup_menu->menu:nullptr;}
 bool CombatPlaySession::pickup_menu_update(){

@@ -1,6 +1,7 @@
 #include "hud_loading.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -181,7 +182,8 @@ void loading_frame_166850(GuiDrawList& out, IeDrawState& st, LoadingThreadGlobal
         if (!font) throw std::runtime_error("loading frame: no font for handle " + std::to_string(g.font));
         std::vector<std::uint8_t> s(g.loading_text->begin(), g.loading_text->end());
         s.push_back(0);
-        gui_font_draw(out, *font, s, rgba, -270.0F, -190.0F, 0.001F, 0.0F, 0.0F, 0.0F);  // 0036a300
+        gui_font_draw(out, *font, s, rgba, -270.0F - static_cast<float>(services.port_text_expand),
+                      -190.0F, 0.001F, 0.0F, 0.0F, 0.0F);  // 0036a300
     }
     if (!g.screen) return;
     const std::uint64_t now = services.ticks();
@@ -201,7 +203,18 @@ void loading_frame_166850(GuiDrawList& out, IeDrawState& st, LoadingThreadGlobal
         ie_text_draw_state(obj, now_ms);
         const GuiFont* font = services.font ? services.font(obj.word_20) : nullptr;
         if (!font) throw std::runtime_error("loading frame: no font for text handle " + std::to_string(obj.word_20));
-        gui_text_draw(out, gui_text_from_ie(obj, font));
+        auto text = gui_text_from_ie(obj, font);
+        if (services.port_text_expand) {
+            const auto extra = static_cast<std::int64_t>(services.port_text_expand);
+            const auto x = static_cast<std::int64_t>(text.x) - extra;
+            const auto width = static_cast<std::int64_t>(text.w) + (text.w < 0 ? -2 * extra : 2 * extra);
+            if (x < std::numeric_limits<std::int32_t>::min() || width < std::numeric_limits<std::int32_t>::min() ||
+                width > std::numeric_limits<std::int32_t>::max())
+                throw std::overflow_error("loading text layout: expanded rectangle exceeds GUI coordinates");
+            text.x = static_cast<std::int32_t>(x);
+            text.w = static_cast<std::int32_t>(width);
+        }
+        gui_text_draw(out, text);
     }
 }
 

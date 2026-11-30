@@ -32,7 +32,7 @@ void switch_actor_ir(ActorAnimationReceiverState& state,std::uint8_t ir,const Go
         if(!record){state.byte_33e6=0;state.byte_33e7=0;}                   // 0019963c..00199648
     }
     if(a.slot6_item!=-1)events.push_back({GogglesEvent::Kind::render_byte,6,ir});   // 00199658 00142e00
-    events.push_back({GogglesEvent::Kind::switch_sound,static_cast<std::int32_t>(goggles_switch_sound),0});   // 00199660..0019969c
+    events.push_back({GogglesEvent::Kind::switch_sound,static_cast<std::int32_t>(goggles_switch_sound),0,a.position_e4});   // 00199660..0019969c
 }
 
 void update_actor_vision(ActorAnimationReceiverState& state,const GogglesActorView& a,std::vector<GogglesEvent>& events){

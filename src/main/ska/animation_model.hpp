@@ -73,6 +73,12 @@ public:
     void write_node_locals(const SkeletonDefinition& skeleton,std::span<const std::optional<std::array<float,12>>> rows,
         const std::optional<RootVector>& root_translation);
 private:
+    friend class AnimatedCharacter;
+    void step_staged(const AnimationGraph& graph,const SkeletonDefinition& skeleton,
+        const AnimationClipBank& clips,float elapsed,const RootMotionConstraint& constraint);
+    template<bool staged>
+    void step_frame(const AnimationGraph& graph,const SkeletonDefinition& skeleton,
+        const AnimationClipBank& clips,float elapsed,const RootMotionConstraint& constraint);
     AnimationModel()=default;
     float default_crossfade_{};
     std::vector<GraphNamedRoot> motions_;

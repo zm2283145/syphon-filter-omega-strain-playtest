@@ -1,8 +1,10 @@
 #include "material_anim.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -148,14 +150,31 @@ MaterialAnimator& MaterialAnimationList::add(std::unique_ptr<MaterialAnimator> a
     return *animators_.back();
 }
 
+std::size_t MaterialAnimationList::size() const {
+    return static_cast<std::size_t>(std::count_if(animators_.begin(), animators_.end(),
+                                                [](const auto& animator) { return animator != nullptr; }));
+}
+
+MaterialAnimator& MaterialAnimationList::at(std::size_t registration) const {
+    if (!contains(registration)) throw std::out_of_range("material animation list 003d2630: registration is absent");
+    return *animators_[registration];
+}
+
+void MaterialAnimationList::remove(std::size_t first, std::size_t end) {
+    if (first > end || end > animators_.size())
+        throw std::out_of_range("material animation list 00376930: model registration range");
+    for (std::size_t i = first; i < end; ++i)
+        animators_[i].reset();
+}
+
 void MaterialAnimationList::update(float dt) {
     // Nodes are inserted before the first (00138ea0 at begin), so the list
     // runs from the latest registration to the earliest.
     if (reset_) {
-        for (auto it = animators_.rbegin(); it != animators_.rend(); ++it) (*it)->init();
+        for (auto it = animators_.rbegin(); it != animators_.rend(); ++it) if (*it) (*it)->init();
         reset_ = false;
     }
-    for (auto it = animators_.rbegin(); it != animators_.rend(); ++it) (*it)->update(dt);
+    for (auto it = animators_.rbegin(); it != animators_.rend(); ++it) if (*it) (*it)->update(dt);
 }
 
 MaterialAnimationKind material_animation_kind(std::uint32_t material_flags) {
@@ -190,6 +209,49 @@ std::size_t create_material_animators(const Mesh& mesh, std::size_t first_surfac
         b.flags = material.flags;
     }
     return made;
+}
+
+std::vector<std::size_t> material_packet_sources(std::size_t surface_count) {
+    std::vector<std::size_t> sources(surface_count);
+    std::iota(sources.begin(), sources.end(), std::size_t{0});
+    return sources;
+}
+
+void share_material_packets(const Mesh& mesh, std::size_t first_surface, std::size_t source_surface,
+                            std::size_t surface_count, std::vector<std::size_t>& sources) {
+    const auto size = mesh.surfaces.size();
+    if (sources.size() != size || first_surface > size || surface_count > size - first_surface ||
+        source_surface > first_surface || surface_count > first_surface - source_surface)
+        throw std::out_of_range("shared VUM packets: invalid or overlapping model surface range");
+    // Validate the entire range before changing its aliases.
+    for (std::size_t i = 0; i < surface_count; ++i) {
+        const auto& a = mesh.materials.at(mesh.surfaces[first_surface + i].material);
+        const auto& b = mesh.materials.at(mesh.surfaces[source_surface + i].material);
+        if (sources[source_surface + i] >= first_surface ||
+            a.texture != b.texture || a.flags != b.flags || a.shader != b.shader || a.animation != b.animation ||
+            a.passes.size() != b.passes.size())
+            throw std::runtime_error("shared VUM packets: template material/texture binding differs");
+        for (std::size_t p = 0; p < a.passes.size(); ++p)
+            if (a.passes[p].texture != b.passes[p].texture || a.passes[p].shader != b.passes[p].shader)
+                throw std::runtime_error("shared VUM packets: template material pass differs");
+    }
+    for (std::size_t i = 0; i < surface_count; ++i)
+        sources[first_surface + i] = sources[source_surface + i];
+}
+
+std::vector<std::array<float, 2>> material_surface_uv_offsets(const Mesh& mesh,
+                                                           std::span<const MaterialPacketHalf> halves,
+                                                           std::span<const std::size_t> sources) {
+    if (sources.size() != mesh.surfaces.size() || halves.size() != mesh.surfaces.size() * 2)
+        throw std::out_of_range("shared VUM packets: packet/source table size differs from the scene");
+    std::vector<std::array<float, 2>> offsets(mesh.surfaces.size());
+    for (std::size_t s = 0; s < offsets.size(); ++s) {
+        if (sources[s] >= offsets.size()) throw std::out_of_range("shared VUM packets: source surface outside the scene");
+        const auto& half = halves[2 * sources[s]];
+        if (mesh.materials.at(mesh.surfaces[s].material).shader == 13 && (half.flags & 3) == 2)
+            offsets[s] = {half.q1[0], half.q1[1]};
+    }
+    return offsets;
 }
 
 }

@@ -14,6 +14,7 @@
 // hint (the viewer's +2fe0 region into the provider *004ea0b8 +50/+54) is a
 // host call too.
 #include "animation_root.hpp"
+#include "collision_triangles.hpp"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -46,6 +47,7 @@ struct LosServiceResult {
     bool hit{};                       // result +0
     RootVector point{};               // result +10 (read only with a hit)
     std::uint64_t object{};           // *(result +84): the hit object
+    std::optional<ExpandedCollisionTriangle> blocking_face; // result +20, reconstructed from locator
 };
 
 // 0022cb10's request (0022cf20..0022cf6c): viewer eye -> 250 * the unit direction to the target's eye,

@@ -1,4 +1,5 @@
 #include "fstream_loader.hpp"
+#include "file_name_equal.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -20,6 +21,10 @@ void clear_block(GameSoundResource& r) {
     throw std::runtime_error(std::string("fstream loader: ") + address + " is not ported (" + what + ")");
 }
 
+}
+
+bool FstreamLoader::is_request_done(const GameSoundResource& resource) noexcept {
+    return resource.loaded_94 != 0;
 }
 
 FstreamRequest* FstreamLoader::create() {
@@ -51,7 +56,7 @@ FstreamRequest* FstreamLoader::find(const GameSoundResource& resource, std::uint
     // erase) is not a candidate.
     for (auto* r : list_) {
         if (r->state_4 != state || !r->resource_8) continue;
-        if (resource.name_4 != r->resource_8->name_4) continue;
+        if (!file_name_equal(resource.name_4, r->resource_8->name_4)) continue;
         const auto a = resource.hog_98, b = r->resource_8->hog_98;
         if (a == 0 || b == 0 || a == b) return r;
     }

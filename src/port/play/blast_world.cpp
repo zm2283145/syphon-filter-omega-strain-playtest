@@ -19,6 +19,9 @@ std::optional<std::size_t> ActorWorldBlastObjects::actor_index(std::uint64_t obj
 std::vector<BlastObject> ActorWorldBlastObjects::registry(){
     std::vector<BlastObject> out;
     for(std::size_t a=0;a<world_.size();++a){
+        // 00571748 no longer traverses a GOBJ after 0040c5c0 removes it.
+        // ActorWorld retains its simulation slot for stable handles.
+        if(world_.destroyed(a)||!world_.traversed(a))continue;
         auto& s=world_.actor(a);
         BlastObject o;
         o.object=s.handle();o.id_c=config_.object_ids[a];o.human_4c=true;   // +4c: the actor class word
@@ -27,7 +30,7 @@ std::vector<BlastObject> ActorWorldBlastObjects::registry(){
         o.byte_14=s.byte_14()!=0;
         o.controller_player_54=s.player_controller();                       // +58 virtual +54 (00175330 / 0012f370)
         o.health_40=s.health().health_40;
-        o.position_e4=s.published_position();                              // virtual +e4 (00132860)
+        o.read_position_e4=[this,a]{return world_.actor(a).published_position();}; // virtual +e4 (00132860)
         out.push_back(o);
     }
     for(const auto& e:config_.others){
@@ -42,7 +45,7 @@ std::vector<BlastObject> ActorWorldBlastObjects::registry(){
         o.byte_2c=h.enabled_2c?h.enabled_2c(i):true;o.byte_2d=h.present_2d(i);o.byte_2e=false;   // 003cf120..003cf130; +2d the activation
         o.byte_14=true;                                              // built locally
         o.health_40=h.health_40(i);
-        if(o.byte_2d&&o.health_40>=1.0F)o.position_e4=h.position_e4(i);   // read only past the +40 test
+        o.read_position_e4=[this,i]{return config_.host_objects.position_e4(i);}; // after 0021a200's gates
         out.push_back(o);
     }
     return out;
@@ -61,7 +64,8 @@ BlastSource ActorWorldBlastObjects::host_source(std::size_t index) const{
 
 bool ActorWorldBlastObjects::valid(const ObjectWeakHandle& h){
     if(h.object==0)return false;
-    if(const auto a=actor_index(h.object))return config_.object_ids[*a]==h.id;
+    if(const auto a=actor_index(h.object))
+        return !world_.destroyed(*a)&&world_.traversed(*a)&&config_.object_ids[*a]==h.id;
     for(const auto& entry:script_objects_)if(entry.second.handle==h)return true;   // host objects are not destroyed natively
     for(const auto& e:config_.others)if(e.entry.object==h.object)return e.entry.id_c==h.id;
     if(const auto i=host_object_index(h.object))return config_.host_objects.objects[*i].id_c==h.id;   // never destroyed natively
@@ -108,6 +112,7 @@ void ActorWorldBlastObjects::damage(const ExplosionDamageCall& call){
 BlastSource ActorWorldBlastObjects::source(std::uint64_t object){
     if(object==0)fail("003cc820 of a null object");
     if(const auto a=actor_index(object)){
+        if(world_.destroyed(*a)||!world_.traversed(*a))fail("003cc820 of a removed actor GOBJ");
         auto& s=world_.actor(*a);
         return BlastSource{{object,config_.object_ids[*a]},s.byte_14()!=0,s.published_position()};
     }
@@ -118,16 +123,33 @@ BlastSource ActorWorldBlastObjects::source(std::uint64_t object){
 
 std::uint64_t ActorWorldBlastObjects::script_object(std::uint32_t record){
     if(record==0)return 0;
+    const auto found=lookup_source_by_id(record);
+    if(!found)fail("the script object "+std::to_string(record)+" (003cc820) is not hosted");
+    return *found;
+}
+
+std::optional<std::uint64_t> ActorWorldBlastObjects::lookup_source_by_id(std::uint32_t record){
+    if(record==0)return std::nullopt;
     if(config_.actor_of_record)
-        if(const auto a=config_.actor_of_record(record))return world_.actor(*a).handle();
+        if(const auto a=config_.actor_of_record(record)){
+            if(*a>=world_.size())fail("the actor record lookup returned an index outside the world");
+            if(world_.destroyed(*a)||!world_.traversed(*a))return std::nullopt;
+            return world_.actor(*a).handle();
+        }
     for(const auto& entry:script_objects_)if(entry.first==record)return entry.second.handle.object;
     for(const auto& o:config_.host_objects.objects)if(static_cast<std::uint32_t>(o.id_c)==record)return o.object;
-    if(!config_.script_source)fail("the script object "+std::to_string(record)+" (003cc820) is not hosted");
+    if(!config_.script_source)return std::nullopt;
     const auto src=config_.script_source(record);
-    if(!src)fail("the script object "+std::to_string(record)+" (003cc820) is not hosted");
+    if(!src)return std::nullopt;
     if(src->handle.object==0||actor_index(src->handle.object))fail("a script source must be a distinct non-actor object");
     script_objects_.push_back({record,*src});
     return src->handle.object;
+}
+
+std::optional<std::uint32_t> ActorWorldBlastObjects::nonactor_source_key(std::uint64_t object) const{
+    if(const auto i=host_object_index(object))return static_cast<std::uint32_t>(config_.host_objects.objects[*i].id_c);
+    if(const auto record=script_record(object))return *record;
+    return std::nullopt;
 }
 
 std::uint64_t ActorWorldBlastObjects::set_host_source(std::uint32_t record,const BlastSource& source){

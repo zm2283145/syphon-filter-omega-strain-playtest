@@ -32,6 +32,7 @@ CollisionTriangleDraft expand_col5_triangle(std::span<const std::uint8_t> bytes,
     CollisionTriangleSource source,const CollisionTriangleOwner& owner);
 // Original003c1020 runs after gathering: cross of transformed edges times the
 // retained coefficient, no normalization or deduplication. Pure atomic output.
+ExpandedCollisionTriangle finalize_collision_triangle(const CollisionTriangleDraft& draft);
 std::vector<ExpandedCollisionTriangle> finalize_collision_triangles(std::span<const CollisionTriangleDraft>);
 // The same into a caller-kept vector (cleared first; checkpoint 132win11, port-side speed only).
 void finalize_collision_triangles(std::span<const CollisionTriangleDraft>,std::vector<ExpandedCollisionTriangle>& result);

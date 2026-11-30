@@ -6,3 +6,7 @@
 *.yml text eol=lf
 tools/deploy/* text eol=lf
 tools/ps5/*.sh text eol=lf
+tools/deploy/azure/*.sh text eol=lf
+tools/deploy/azure/*.yaml text eol=lf
+tools/deploy/dnas/* text eol=lf
+tools/deploy/dnas-go/* text eol=lf

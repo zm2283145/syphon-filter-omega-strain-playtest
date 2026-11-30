@@ -271,8 +271,8 @@ NpcInteractableBounds npc_interactable_bounds(const RootVector& t,const RootVect
     return b;
 }
 
-std::size_t add_runtime_hotbox(HotboxWorld& w,std::uint32_t id,std::uint32_t npc_key,const NpcInteractableBounds& bounds){
-    if(w.find(id))throw std::runtime_error("Run-time hotbox ID already in the world: "+std::to_string(id));
+namespace {
+Hotbox npc_interactable_box(std::uint32_t id,std::uint32_t npc_key,const NpcInteractableBounds& bounds){
     Hotbox box;
     box.record.type=3;                                                     // 001704a4 (the constructor's 8 overwritten)
     box.record.id_category=id>>16;box.record.id_index=id&0xffffU;box.record.id=id;
@@ -280,11 +280,25 @@ std::size_t add_runtime_hotbox(HotboxWorld& w,std::uint32_t id,std::uint32_t npc
     for(std::size_t c=0;c<3;++c){box.record.minimum[c]=bounds.minimum[c];box.record.maximum[c]=bounds.maximum[c];}
     box.record.transformed=false;                                          // +50 = 0 (003cf15c)
     box.enabled_2c=true;box.activated_2d=true;box.removed_2e=false;        // 003cf120, 003ce980, 003cf130
+    box.mode_90=3;                                                           // 001704a4 / 00170444
     box.occupancy_98=0;box.priority_9c=10;                                 // 001735ac, 001735b4
     box.link_keys={npc_key};                                               // 00171c40
+    return box;
+}
+}
+
+std::size_t add_runtime_hotbox(HotboxWorld& w,std::uint32_t id,std::uint32_t npc_key,const NpcInteractableBounds& bounds){
+    if(w.find(id))throw std::runtime_error("Run-time hotbox ID already in the world: "+std::to_string(id));
+    auto box=npc_interactable_box(id,npc_key,bounds);
     w.boxes.push_back(std::move(box));                                     // 00171020: append to 004ee688
     w.runtime_6e0.push_back(w.boxes.size()-1);                             // 001704a0: 00170500(004ee6e0, box)
     return w.boxes.size()-1;
+}
+
+std::size_t add_network_npc_hotbox(HotboxWorld& w,std::uint32_t id,std::uint32_t npc_key,const NpcInteractableBounds& bounds){
+    if(w.find(id))throw std::runtime_error("Network NPC hotbox ID already in the world: "+std::to_string(id));
+    w.boxes.push_back(npc_interactable_box(id,npc_key,bounds));             // 00170388 -> 00171020
+    return w.boxes.size()-1;                                                // no 004ee6e0 append in 00170360
 }
 
 std::size_t add_object_hotbox(HotboxWorld& w,std::uint32_t id,std::uint32_t object_key,const NpcInteractableBounds& bounds){
@@ -428,7 +442,7 @@ std::vector<HotboxLinkMessage> hotbox_load_link_messages(const HotboxWorld& worl
     for(std::size_t i=0;i<world.boxes.size();++i){                          // 00173140..00173200, record order
         const auto& b=world.boxes[i];
         if(!actor_link_type(b.record.type))continue;
-        for(const auto key:b.link_keys)out.push_back({i,key,false});
+        for(const auto key:b.link_keys)out.push_back({i,key,false,std::nullopt,true});   // 134lt17: +24 = -1 (001731d4)
     }
     return out;
 }

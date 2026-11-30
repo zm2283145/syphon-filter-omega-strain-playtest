@@ -94,6 +94,41 @@ void generator_set_min_spawn_distance(GeneratorState& s, float d) {
     s.min_distance_sq_b8 = squared;                                  // 0021ca58
 }
 
+namespace {
+// cvt.w.s on the EE: truncation toward zero; out of range (or NaN / infinity) saturates by sign.
+std::int32_t ee_cvt_w_s(float v) {
+    if (v >= 2147483648.0F) return 0x7fffffff;
+    if (v <= -2147483648.0F) return static_cast<std::int32_t>(0x80000000U);
+    return static_cast<std::int32_t>(v);
+}
+void generator_send_data(const GeneratorState& s, const GeneratorNetHost& net, std::uint8_t kind, std::int32_t value) {
+    if (!net.network) return;  // 0021ca5c / 0021c9b8 / 0021cb0c / 0021cbb0: lbu 005721c8
+    if (!net.send_data_4a4a78) throw std::runtime_error("Generator " + std::to_string(s.id) + ": the GeneratorData send 003c9420 is not hosted");
+    net.send_data_4a4a78(s.id, kind, value);
+}
+}  // namespace
+
+void generator_send_pause_state(const GeneratorState& s, const GeneratorNetHost& net) {
+    generator_send_data(s, net, 0, s.paused_d1);  // +24 = lbu +d1 (0021cb18 / 0021cbbc), +28 = 0
+}
+void generator_send_min_spawn_distance(const GeneratorState& s, const GeneratorNetHost& net) {
+    if (!net.network) return;
+    if (std::isnan(s.min_distance_sq_b8))
+        throw std::runtime_error("SetMinSpawnDistance: cvt.w.s of a NaN (EE FPU semantics not hosted)");
+    generator_send_data(s, net, 1, ee_cvt_w_s(s.min_distance_sq_b8));  // 0021ca7c cvt.w.s, +28 = 1
+}
+void generator_send_reset_pulse(const GeneratorState& s, const GeneratorNetHost& net) {
+    generator_send_data(s, net, 2, 0);  // +28 = 2 (0021c9ec); +24 the stack word (PORT-ONLY: 0)
+}
+
+bool generator_receive_data(GeneratorState& s, std::uint8_t kind, std::int32_t value) {
+    if (kind == 0) s.paused_d1 = value != 0 ? 1 : 0;                   // 00221a18..00221a24
+    else if (kind == 1) s.min_distance_sq_b8 = static_cast<float>(value);  // 00221a34 cvt.s.w, 00221a40
+    else if (kind == 2) s.spawned_c0 = 0;                               // 00221a58
+    // kind 3 (00221a60..00221a84): *004f56c0 = *005383c8 (the frame counter); 004f56c0 has no reader.
+    return true;                                                        // 00221a8c
+}
+
 std::int32_t generator_alive_count(std::span<const GeneratorSpawnedEntry> spawned) {
     std::int32_t alive = 0;
     for (const auto& entry : spawned) {
@@ -261,6 +296,18 @@ bool generator_active(const GeneratorState& s) {
     return s.present_2d != 0 && s.enabled_2c != 0 && s.suspended_2e == 0;
 }
 
+std::vector<GeneratorListEntry> generator_created_live_entries(
+    const GeneratorState& s,
+    const std::function<std::optional<GeneratorCreatedActorView>(std::uint32_t actor)>& resolve) {
+    std::vector<GeneratorListEntry> result;
+    for (const auto& entry : s.spawned_90) {
+        if (!entry.actor) continue;
+        const auto view = resolve(entry.actor);
+        if (view && view->id == entry.id && view->ready && view->life != 3) result.push_back(entry);
+    }
+    return result;
+}
+
 void generator_prelogic(GeneratorState& s, const GeneratorPrelogicHost& host) {
     auto resolves = [&host](const GeneratorListEntry& e) {           // 0021ff18..0021ff48, 00220410
         return e.actor != 0 && host.actor_id(e.actor) == e.id;
@@ -297,9 +344,9 @@ void generator_prelogic(GeneratorState& s, const GeneratorPrelogicHost& host) {
 }
 
 std::int32_t deferred_release_delay_ms(float seconds) {
+    if (!std::isfinite(seconds)) throw std::runtime_error("003cb230: non-finite EE delay operand is not hosted");
     const float ms = 1000.0F * seconds;                              // 003cb2d0..003cb2e0: lui 0x447a, mul.s
-    if (!(std::fabs(ms) < 2147483648.0F)) throw std::runtime_error("003cb230: the delay does not fit cvt.w.s");
-    return static_cast<std::int32_t>(ms);                            // 003cb2ec: cvt.w.s truncates
+    return ee_cvt_w_s(ms);                                           // 003cb2ec: truncate, saturating by sign
 }
 
 bool deferred_release_deletes(bool magic_4, bool removal_pending, bool in_tree) {
@@ -450,14 +497,31 @@ void generator_receive_enable_disable(GeneratorState& s, bool enable, std::int32
     }
 }
 
-void generator_activate_5c_network(GeneratorState& s, const GeneratorNetHost& net) {
-    s.present_2d = 1;                                                // 002214c4: 003ce980
-    if (!net.network || !generator_active(s)) return;                // 002214d4, 002214dc..00221508
+namespace {
+void activate_generator_interest(GeneratorState& s, const GeneratorNetHost& net) {
+    if (!generator_active(s)) return;
     net_need(net.geninfo_43b190, "geninfo_43b190")();                // 00221510
     if ((s.interest_cc & client_bit(net_local(net))) != 0 &&         // 00221560..00221570
         !net_need(net.claimed_43ab20, "claimed_43ab20")(s.id))       // 00221578
         net_need(net.set_owner_439d00, "set_owner_439d00")(s.id, net_local(net));  // 002215d4
     net_need(net.set_interest_43a420, "set_interest_43a420")(s.id);  // 002215e4
+}
+}
+
+void generator_remote_activate(GeneratorState& s, const GeneratorNetHost& net) {
+    s.present_2d = 1;
+    activate_generator_interest(s, net);
+}
+
+void generator_remote_deactivate(GeneratorState& s, const GeneratorNetHost& net) {
+    net_need(net.geninfo_43b190, "geninfo_43b190")();
+    net_need(net.clear_interest_43a030, "clear_interest_43a030")(s.id);
+    s.present_2d = 0;
+}
+
+void generator_activate_5c_network(GeneratorState& s, const GeneratorNetHost& net) {
+    s.present_2d = 1;                                                // 002214c4: 003ce980
+    if (net.network) activate_generator_interest(s, net);            // 002214d4
 }
 
 void generator_deactivate_60_network(GeneratorState& s, const GeneratorNetHost& net) {

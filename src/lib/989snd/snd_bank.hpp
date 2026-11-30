@@ -139,6 +139,12 @@ public:
     std::vector<std::uint32_t> banks() const;
     // The active handler list (0x1e1f0, linked by +24): handle words.
     std::vector<std::uint32_t> active_handles() const;
+    // Host VAG effects share e9fc's 64 records with bank effects. Their data
+    // lives in the host; these leases reserve the original occupancy bit.
+    bool effect_available() const;
+    std::uint32_t lease_effect();
+    void release_effect_lease(std::uint32_t record);
+
 
     // 19fd0: sceSdNote2Pitch on the tone's centre (a non-negative centre note is a 44.1 kHz sample).
     std::uint16_t tone_pitch(std::int32_t center_note, std::int32_t center_fine, std::uint16_t note,

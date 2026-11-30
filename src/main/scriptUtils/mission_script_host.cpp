@@ -350,7 +350,6 @@ std::optional<std::string> ObjectiveNatives::map_string(Word objective) const {
 }
 
 bool ObjectiveNatives::remove_hud_objective(Word object) {
-    if (!inputs_.localization) return false;
     markers_.remove(object);
     return true;
 }
@@ -530,7 +529,7 @@ MissionScriptHost::MissionScriptHost(std::map<std::string, Script> modules, cons
     for (const auto& object : population.objects) {
         if (object.kind == 5) interact_references_.emplace(object.id, object.references);
     }
-    context_.define_engine_variable("game::ToHit", to_hit_.address());
+    context_.define_engine_variable("game::ToHit", to_hit_.address(), "object:ToHitSettings");
     // Every other registered engine variable with its boot value (003d8a30;
     // engine_variables.hpp), e.g. game::DarknessDecreaser = 65.
     define_engine_variable_defaults(context_);
@@ -624,11 +623,38 @@ void MissionScriptHost::start_init() {
 void MissionScriptHost::set_network_context(bool multiplayer, bool host) {
     if (init_run_ || started_) throw std::runtime_error("Mission script network context changed after initialization");
     multiplayer_ = multiplayer;
+    network_host_ = host;
     objectives_.set_multiplayer_answer(multiplayer);
     run_host_start_level_ = !multiplayer || host;
 }
 
+bool MissionScriptHost::receive_atmosphere_effect(std::uint8_t kind) {
+    // 00232b50 dispatches the enum; its named workers start the effect first,
+    // then apply their ordinary multiplayer-host send gate even on receipt.
+    MissionScriptWorld::AtmosphereEffect effect{};
+    switch (kind) {
+    case 0: effect = {0x15, -1, 20.0F, 0.0F, 40.0F, std::bit_cast<float>(0x3ecccccdU)}; break;
+    case 1: effect = {0x17, 300, 0.0F, 25.0F, 45.0F, 1.0F, 10.0F, 20.0F, 0.5F}; break;
+    case 2: effect = {0x18, 500, 0.0F, 25.0F, 45.0F, 1.0F, 20.0F, 40.0F, 1.0F}; break;
+    case 3: effect = {0x16, 1200, 0.0F, 15.0F, 45.0F, std::bit_cast<float>(0x3ecccccdU), 10.0F, 20.0F, 0.5F}; break;
+    case 4: effect = {0x14, -1, 20.0F, 0.0F, 40.0F, std::bit_cast<float>(0x3ecccccdU)}; break;
+    default: return false;
+    }
+    const bool applied = world_.start_atmosphere_effect(effect);
+    if (multiplayer_ && (atmosphere_host_query_ ? atmosphere_host_query_() : network_host_) &&
+        atmosphere_network_send_) atmosphere_network_send_(kind);
+    return applied;
+}
+
 std::string MissionScriptHost::receive_net_hud(const NetHudMessage& m) {
+    if (m.kind == NetHudMessage::Kind::remove_objective) {
+        // 00324000 -> 0040c540 -> 00275030(object, 1): no text lookup or echo.
+        if (!objects_.objects.alive(objects_.objects.resolve(m.object)))
+            return "0040c540: no object " + std::to_string(m.object) + ", nothing";
+        objectives_.remove_hud_objective(m.object);
+        return "00275030 HUD objective removed from " + std::to_string(m.object);
+    }
+
     const auto& localization = objectives_.inputs().localization;
     if (!localization) return "not applied (no localization)";
     const auto get_string = [&](const std::string& key) -> std::optional<std::string> {   // 003fdb50
@@ -749,9 +775,17 @@ void MissionScriptHost::register_remote_player(Word key) {
     if (!multiplayer_) throw std::runtime_error("A remote player outside a network game");
     if (remote_players_.contains(key)) return;
     departed_players_.erase(key);   // 134lt6: a client back in the slot
-    objects_.objects.register_npc(key, 1);
+    // 134x3d: an original console's agent key is ((client + 1) << 24) | the player record's ID (a PS2 host's 01020801),
+    // the ID the play's figure for that client was derived with: 002c6b70's human and that record are one object
+    // (nGobjManager has one entry per ID), so the record is reused, its controller projected to the player's.
+    if (objects_.objects.registered(key)) {
+        const auto section = objects_.sections.find(key);
+        shared_remote_players_[key] = section == objects_.sections.end() ? std::nullopt : std::optional<std::string>(section->second);
+    } else {
+        objects_.objects.register_npc(key, 1);
+    }
     objects_.objects.attach(key, RuntimeObjectHandle::Kind::player);
-    objects_.sections.emplace(key, "remote_player");   // its messages' receiver (cNetPlayer's script handler)
+    objects_.sections.insert_or_assign(key, "remote_player");   // its messages' receiver (cNetPlayer's script handler)
     remote_players_.insert(key);
 }
 
@@ -770,7 +804,17 @@ void MissionScriptHost::set_remote_player_figure(Word key, Word npc) {
 void MissionScriptHost::unregister_remote_player(Word key) {
     if (!remote_players_.erase(key)) return;
     departed_players_.insert(key);   // 134lt6: natives given it are skipped (a null object)
+    if (const auto figure = remote_player_figures_.find(key); figure != remote_player_figures_.end())
+        npc_items_.erase(figure->second); // 002c6b70's replacement human builds a fresh +3528 list.
     remote_player_figures_.erase(key);
+    if (const auto shared = shared_remote_players_.find(key); shared != shared_remote_players_.end()) {
+        // 134x3d: the figure's own record stays (the play removes the figure); its AI projection and section return.
+        objects_.objects.attach(key, RuntimeObjectHandle::Kind::ai);
+        if (shared->second) objects_.sections.insert_or_assign(key, *shared->second);
+        else objects_.sections.erase(key);
+        shared_remote_players_.erase(shared);
+        return;
+    }
     objects_.objects.remove(key);
     objects_.sections.erase(key);
 }
@@ -844,6 +888,10 @@ std::optional<MissionScriptHost::InteractLinks> MissionScriptHost::interact_link
 
 bool MissionScriptHost::deliver_crate_interact(Word crate, std::int32_t taken, std::int32_t given, std::optional<Word> who) {
     if (!started_) throw std::runtime_error("CrateInteractMsg before the mission scripts started");
+    // A local pickup can target a backpack created by another console.
+    // Its full network key maps to a distinct local script receiver, just
+    // as for InventoryMsg and received crate notices.
+    if(const auto remote=remote_backpacks_.find(crate);remote!=remote_backpacks_.end())crate=remote->second;
     const auto [label, receiver] = objects_.receiver(crate);
     if (label != "backpack") throw std::runtime_error("CrateInteractMsg to a record that is not a backpack: " + std::to_string(crate));
     const StageScope scope(stage_, "CrateInteractMsg " + std::to_string(taken) + "/" + std::to_string(given) + " -> " +
@@ -852,6 +900,21 @@ bool MissionScriptHost::deliver_crate_interact(Word crate, std::int32_t taken, s
                                                         {"Given", Value(Word{static_cast<Word>(given)})},
                                                         {"Who", Value(objects_.objects.resolve(who.value_or(objects_.player) | 0x80000000U))}}};
     return context_.deliver(receiver, std::move(message));
+}
+
+bool MissionScriptHost::deliver_crate_interact_received(Word crate,std::int32_t taken,std::int32_t given,
+                                                         RuntimeObjectHandle who) {
+    if(!started_)throw std::runtime_error("CrateInteractMsg before the mission scripts started");
+    const auto remote=remote_backpacks_.find(crate);
+    const Word script_id=remote!=remote_backpacks_.end()?remote->second:crate&0x00ffffffU;
+    const auto [label,receiver]=objects_.receiver(script_id);
+    if(label!="backpack")throw std::runtime_error("CrateInteractMsg to a record that is not a backpack: "+std::to_string(crate));
+    const StageScope scope(stage_,"CrateInteractMsg received -> "+std::to_string(script_id));
+    Value subject{objects_.objects.alive(who)?who:RuntimeObjectHandle{}};
+    return context_.deliver(receiver,ScriptContext::Message{"CrateInteractMsg",
+        {{"Taken",Value(Word{static_cast<Word>(taken)})},
+         {"Given",Value(Word{static_cast<Word>(given)})},
+         {"Who",std::move(subject)}}});
 }
 
 bool MissionScriptHost::deliver_inventory(Word backpack, std::int32_t item, std::int32_t count) {
@@ -866,6 +929,21 @@ bool MissionScriptHost::deliver_inventory(Word backpack, std::int32_t item, std:
                                                     {"Count", Value(Word{static_cast<Word>(count)})},
                                                     {"Who", Value(objects_.objects.resolve(objects_.player | 0x80000000U))}}};
     return context_.deliver(receiver, std::move(message));
+}
+
+bool MissionScriptHost::deliver_inventory_received(Word backpack,std::int32_t item,std::int32_t count,
+                                                    RuntimeObjectHandle who) {
+    if(!started_)throw std::runtime_error("InventoryMsg before the mission scripts started");
+    const auto remote=remote_backpacks_.find(backpack);
+    const Word script_id=remote!=remote_backpacks_.end()?remote->second:backpack&0x00ffffffU;
+    const auto [label,receiver]=objects_.receiver(script_id);
+    if(label!="backpack")throw std::runtime_error("InventoryMsg to a record that is not a backpack: "+std::to_string(backpack));
+    const StageScope scope(stage_,"InventoryMsg received -> "+std::to_string(script_id));
+    Value subject{objects_.objects.alive(who)?who:RuntimeObjectHandle{}};
+    return context_.deliver(receiver,ScriptContext::Message{"InventoryMsg",
+        {{"Taken",Value(Word{static_cast<Word>(item)})},
+         {"Count",Value(Word{static_cast<Word>(count)})},
+         {"Who",std::move(subject)}}});
 }
 
 void MissionScriptHost::register_runtime_backpack(Word id) {
@@ -884,15 +962,43 @@ Word MissionScriptHost::register_remote_runtime_backpack(Word network_id) {
 }
 
 ItemInventory& MissionScriptHost::item_list(Word id) {
-    if (id == objects_.player) return player_items_;
+    if (id == objects_.player) {
+        player_items_.set_network_send([this, id](std::int16_t item, std::uint8_t count, bool added) {
+            if (multiplayer_ && item_network_send_) item_network_send_(id, item, count, added);
+        });
+        return player_items_;
+    }
+    // Every access to a remote human's +3528 list uses its live local
+    // figure, including reads after a network mutation. Its NetMap key
+    // need not equal that figure's pre-derived population record ID.
+    if (const auto remote = remote_player_figures_.find(id); remote != remote_player_figures_.end())
+        id = remote->second;
     // The play's actor keys are the +c words; a generator-spawned NPC's +c carries the high byte its script ID
     // lacks, and both name the one actor (one +3528 list).
     for (const auto& [npc, plus_c] : spawned_plus_c_)
         if (plus_c == id && plus_c != npc) return item_list(npc);
     const auto section = objects_.sections.find(id);
-    if (section == objects_.sections.end() || section->second != "npc")
+    const bool remote_figure = std::any_of(remote_player_figures_.begin(), remote_player_figures_.end(),
+        [id](const auto& entry) { return entry.second == id; });
+    if (section == objects_.sections.end() || (section->second != "npc" &&
+        !(remote_figure && section->second == "remote_player")))
         throw std::runtime_error("Item list +3528 of a record that is not an actor: " + std::to_string(id));
-    return npc_items_[id];
+    auto& list = npc_items_[id];
+    list.set_network_send([this, id](std::int16_t item, std::uint8_t count, bool added) {
+        if (!multiplayer_ || !item_network_send_) return;
+        // PlayerAddItem on a remote human uses its local figure's +3528,
+        // while the message owner is that human's network GOBJ.
+        for (const auto& [remote, figure] : remote_player_figures_)
+            if (figure == id) { item_network_send_(remote, item, count, added); return; }
+        item_network_send_(id, item, count, added);
+    });
+    return list;
+}
+
+void MissionScriptHost::receive_net_item(Word actor, std::int16_t item, std::int8_t count, bool added) {
+    auto& list = item_list(actor);
+    if (added) list.add(item, count, true);
+    else list.remove(item, count, true);
 }
 
 void MissionScriptHost::reset_item_list(Word id) {
@@ -902,7 +1008,8 @@ void MissionScriptHost::reset_item_list(Word id) {
     npc_items_.erase(id);
 }
 
-bool MissionScriptHost::deliver_ai_notification(Word npc, std::uint32_t key, std::int32_t node) {
+bool MissionScriptHost::deliver_ai_notification(Word npc, std::uint32_t key, std::int32_t node,
+                                                std::optional<Word> who, bool has_who) {
     if (!started_) throw std::runtime_error("AI notification before the mission scripts started");
     const auto [label, receiver] = objects_.receiver(npc);
     if (label != "ai") throw std::runtime_error("AI notification to a record without an AI component: " + std::to_string(npc));
@@ -912,8 +1019,17 @@ bool MissionScriptHost::deliver_ai_notification(Word npc, std::uint32_t key, std
     const StageScope scope(stage_, std::string(type) + " -> " + std::to_string(npc));
     ScriptContext::Message message{type, {}};
     if (key == 0x004ff268U) {
-        // 0016f1c0: +24 = the local player component's actor (*004ffc0c +30).
-        message.getters.emplace("Who", Value(objects_.objects.resolve(objects_.player | 0x80000000U)));
+        // 0016f1c0 sends this console's player as +24. On another console's receive, use the wire subject;
+        // 00270390 writes a null GOBJ when its ID does not resolve.
+        Value who_value{RuntimeObjectHandle{}};
+        if (has_who) {
+            const Word subject=who ? *who : objects_.player;
+            const auto section=objects_.sections.find(subject);
+            if (section==objects_.sections.end()||(section->second!="npc"&&section->second!="remote_player"))
+                throw std::runtime_error("AIActivatedMsg subject record that is not an actor: " + std::to_string(subject));
+            who_value=objects_.objects.resolve(subject | 0x80000000U);
+        }
+        message.getters.emplace("Who", std::move(who_value));
         message.getters.emplace("GetGOBJ", message.getters.at("Who"));   // GetGOBJ(AIGOBJMsg) 0026eff0: the same +24
     } else if (key == 0x004ff270U) {
         // 0016f0e0 does not write +24: Who(AIGOBJMsg) is not answered.
@@ -930,18 +1046,30 @@ bool MissionScriptHost::deliver_ai_notification(Word npc, std::uint32_t key, std
     return context_.deliver(receiver, std::move(message));
 }
 
-bool MissionScriptHost::deliver_new_awareness(Word npc, std::optional<Word> who, std::uint8_t cause) {
+namespace {
+// AIGOBJ Who/GetGOBJ (0026efe0/0026eff0) retain a remote human's object identity.
+// Registering its player controller changes the script section, not its actor class.
+bool hosted_human_section(const std::string& section) {
+    return section == "npc" || section == "remote_player";
+}
+}
+
+bool MissionScriptHost::deliver_new_awareness(Word npc, std::optional<Word> who, std::uint8_t cause, bool has_who) {
     if (!started_) throw std::runtime_error("AI notification before the mission scripts started");
     const auto [label, receiver] = objects_.receiver(npc);
     if (label != "ai") throw std::runtime_error("AI notification to a record without an AI component: " + std::to_string(npc));
-    const Word object = who ? *who : objects_.player;
-    const auto section = objects_.sections.find(object);
-    if (section == objects_.sections.end() || section->second != "npc")
-        throw std::runtime_error("AINewAwarenessMsg about a record that is not an actor: " + std::to_string(object));
+    Value who_value{RuntimeObjectHandle{}};
+    if (has_who) {
+        const Word object = who ? *who : objects_.player;
+        const auto section = objects_.sections.find(object);
+        if (section == objects_.sections.end() || !hosted_human_section(section->second))
+            throw std::runtime_error("AINewAwarenessMsg about a record that is not an actor: " + std::to_string(object));
+        who_value = objects_.objects.resolve(object | 0x80000000U);
+    }
     const StageScope scope(stage_, "AINewAwarenessMsg -> " + std::to_string(npc));
     // 0016cf10 (004ff298, vtable 004dcc90): +24 the object, read by Who (0026efe0).
     ScriptContext::Message message{"AINewAwarenessMsg", {}};
-    message.getters.emplace("Who", Value(objects_.objects.resolve(object | 0x80000000U)));
+    message.getters.emplace("Who", std::move(who_value));
     message.getters.emplace("Cause", Word{cause});   // 0026eee0: lbu +28 (Checkpoint 132sx8)
     message.getters.emplace("GetGOBJ", message.getters.at("Who"));   // GetGOBJ(AIGOBJMsg) 0026eff0: the same +24
     return context_.deliver(receiver, std::move(message));
@@ -956,7 +1084,7 @@ bool MissionScriptHost::deliver_ai_weapon_fired(Word npc, bool has_target, std::
         const Word object = target ? *target : objects_.player;
         const auto section = objects_.sections.find(object);
         // An actor, or a node (SetTarget(NPC, Node) then ForceWeaponFire: the shot's target is the node object).
-        if (section == objects_.sections.end() || (section->second != "npc" && section->second != "node"))
+        if (section == objects_.sections.end() || (!hosted_human_section(section->second) && section->second != "node"))
             throw std::runtime_error("AIWeaponFiredMsg target record that is neither an actor nor a node: " + std::to_string(object));
         who = objects_.objects.resolve(object | 0x80000000U);
     }
@@ -982,7 +1110,9 @@ namespace {
 // damage), a population / event object (a GOB's blast, 0021a200 with the object as the source) or a node
 // (a script CreateBlast 0021a170 on a Node GOBJ: STREETS OnDamageMsg #800 blasts at node 136626).
 bool hosted_attacker_section(const std::string& section) {
-    return section == "npc" || section == "fire" || section == "object" || section == "event_object" ||
+    // 003cc800 / cGOBJ_SOBJ_toInt returns a remote human's identity too.
+    // register_remote_player changes its section, not its ability to attack.
+    return section == "npc" || section == "remote_player" || section == "fire" || section == "object" || section == "event_object" ||
            section == "event_light" || section == "node" || section == "tank";
 }
 }
@@ -1021,7 +1151,7 @@ bool MissionScriptHost::deliver_ai_unconscious(Word npc, bool has_who, std::opti
     if (has_who) {
         const Word object = who ? *who : objects_.player;
         const auto section = objects_.sections.find(object);
-        if (section == objects_.sections.end() || section->second != "npc")
+        if (section == objects_.sections.end() || !hosted_human_section(section->second))
             throw std::runtime_error("AIUnconsciousMsg source record that is not an actor: " + std::to_string(object));
         value = objects_.objects.resolve(object | 0x80000000U);
     }
@@ -1036,7 +1166,7 @@ bool MissionScriptHost::deliver_ai_pickupable_awareness(Word npc, std::optional<
     if (label != "ai") throw std::runtime_error("AI notification to a record without an AI component: " + std::to_string(npc));
     const Word object = who ? *who : objects_.player;
     const auto section = objects_.sections.find(object);
-    if (section == objects_.sections.end() || section->second != "npc")
+    if (section == objects_.sections.end() || !hosted_human_section(section->second))
         throw std::runtime_error("AIPickupableAwarenessMsg about a record that is not an actor: " + std::to_string(object));
     const StageScope scope(stage_, "AIPickupableAwarenessMsg -> " + std::to_string(npc));
     // 0016cd7c (004ff2a8, vtable 004dcbd0): +24 the dead object, read by Who (0026efe0).
@@ -1046,34 +1176,44 @@ bool MissionScriptHost::deliver_ai_pickupable_awareness(Word npc, std::optional<
     return context_.deliver(receiver, std::move(message));
 }
 
-bool MissionScriptHost::deliver_ai_body_moved(Word npc, std::optional<Word> who, bool picked_up) {
+bool MissionScriptHost::deliver_ai_body_moved(Word npc, std::optional<Word> who, bool picked_up, bool has_who) {
     if (!started_) throw std::runtime_error("AI notification before the mission scripts started");
     const auto [label, receiver] = objects_.receiver(npc);
     if (label != "ai") throw std::runtime_error("AI notification to a record without an AI component: " + std::to_string(npc));
-    const Word object = who ? *who : objects_.player;
-    const auto section = objects_.sections.find(object);
-    if (section == objects_.sections.end() || section->second != "npc")
-        throw std::runtime_error("AIBodyMovedMsg carrier record that is not an actor: " + std::to_string(object));
+    Value who_value{RuntimeObjectHandle{}};
+    if (has_who) {
+        const Word object = who ? *who : objects_.player;
+        const auto section = objects_.sections.find(object);
+        if (section == objects_.sections.end() || !hosted_human_section(section->second))
+            throw std::runtime_error("AIBodyMovedMsg carrier record that is not an actor: " + std::to_string(object));
+        who_value = objects_.objects.resolve(object | 0x80000000U);
+    }
     const StageScope scope(stage_, "AIBodyMovedMsg " + std::to_string(picked_up ? 1 : 0) + " -> " + std::to_string(npc));
     // 0026edb0: +24 through 003cc800; 0026ed90: lbu +28.
     ScriptContext::Message message{"AIBodyMovedMsg", {}};
-    message.getters.emplace("Who", Value(objects_.objects.resolve(object | 0x80000000U)));
+    message.getters.emplace("Who", std::move(who_value));
+    message.getters.emplace("GetGOBJ", message.getters.at("Who"));
     message.getters.emplace("PickedUp", Value(Word{picked_up ? 1U : 0U}));
     return context_.deliver(receiver, std::move(message));
 }
 
-bool MissionScriptHost::deliver_ai_disguise_taken(Word npc, std::optional<Word> who) {
+bool MissionScriptHost::deliver_ai_disguise_taken(Word npc, std::optional<Word> who, bool has_who) {
     if (!started_) throw std::runtime_error("AI notification before the mission scripts started");
     const auto [label, receiver] = objects_.receiver(npc);
     if (label != "ai") throw std::runtime_error("AI notification to a record without an AI component: " + std::to_string(npc));
-    const Word object = who ? *who : objects_.player;
-    const auto section = objects_.sections.find(object);
-    if (section == objects_.sections.end() || section->second != "npc")
-        throw std::runtime_error("AIDisguiseTakenMsg taker record that is not an actor: " + std::to_string(object));
+    Value who_value{RuntimeObjectHandle{}};
+    if (has_who) {
+        const Word object = who ? *who : objects_.player;
+        const auto section = objects_.sections.find(object);
+        if (section == objects_.sections.end() || !hosted_human_section(section->second))
+            throw std::runtime_error("AIDisguiseTakenMsg taker record that is not an actor: " + std::to_string(object));
+        who_value = objects_.objects.resolve(object | 0x80000000U);
+    }
     const StageScope scope(stage_, "AIDisguiseTakenMsg -> " + std::to_string(npc));
     // 00252300..00252318 (004ff2b8, vtable 004dcc50): +24 the taker, read by Who (0026efe0).
     ScriptContext::Message message{"AIDisguiseTakenMsg", {}};
-    message.getters.emplace("Who", Value(objects_.objects.resolve(object | 0x80000000U)));
+    message.getters.emplace("Who", std::move(who_value));
+    message.getters.emplace("GetGOBJ", message.getters.at("Who"));
     return context_.deliver(receiver, std::move(message));
 }
 
@@ -1138,21 +1278,36 @@ bool MissionScriptHost::deliver_ni_notice(Word object, std::int32_t value_24) {
 }
 
 bool MissionScriptHost::deliver_beam(Word object) {
+    return deliver_beam(object,capture_human_seen_subject(objects_.player));
+}
+
+bool MissionScriptHost::deliver_beam(Word object, RuntimeObjectHandle who) {
     if (!started_) throw std::runtime_error("BeamMsg before the mission scripts started");
     const auto [label, receiver] = objects_.receiver(object);
     if (label != "event_object") throw std::runtime_error("BeamMsg to a record that is not an NIE: object: " + std::to_string(object));
     const StageScope scope(stage_, "BeamMsg -> " + std::to_string(object));
-    // 0023af48: +24 = the controller's actor (slot 0: the local player).
-    return context_.deliver(receiver, ScriptContext::Message{"BeamMsg", {{"Who", Value(objects_.objects.resolve(objects_.player | 0x80000000U))}}});
+    // 00282850 projects +24; a removed incarnation stays null at the script pump.
+    return context_.deliver(receiver, ScriptContext::Message{"BeamMsg", {{"Who", Value(objects_.objects.alive(who)?who:RuntimeObjectHandle{})}}});
 }
 
-bool MissionScriptHost::deliver_human_seen(Word object) {
+RuntimeObjectHandle MissionScriptHost::capture_human_seen_subject(std::optional<Word> who) const {
+    if (!who || !objects_.sections.contains(*who)) return {};
+    return objects_.objects.resolve(*who | 0x80000000U);
+}
+
+bool MissionScriptHost::deliver_human_seen(Word object, std::optional<Word> who) {
+    return deliver_human_seen(object, capture_human_seen_subject(who));
+}
+
+bool MissionScriptHost::deliver_human_seen(Word object, RuntimeObjectHandle who) {
     if (!started_) throw std::runtime_error("HumanSeenMsg before the mission scripts started");
     const auto [label, receiver] = objects_.receiver(object);
     if (label != "event_object") throw std::runtime_error("HumanSeenMsg to a record that is not an NIE: object: " + std::to_string(object));
     const StageScope scope(stage_, "HumanSeenMsg -> " + std::to_string(object));
-    // 0017e310..0017e388: +24 the seen actor, byte +20; no getters are hosted (ZURICH's handler reads none).
-    return context_.deliver(receiver, ScriptContext::Message{"HumanSeenMsg", {}});
+    // 0017a050: Who(cHumanSeenMsg) projects the captured +24 GOBJ. A
+    // freed old incarnation cannot become a newly reused object at pump.
+    Value subject{objects_.objects.alive(who) ? who : RuntimeObjectHandle{}};
+    return context_.deliver(receiver, ScriptContext::Message{"HumanSeenMsg", {{"Who", std::move(subject)}}});
 }
 bool MissionScriptHost::deliver_spawned_npc(Word generator, std::optional<Word> npc) {
     if (!started_) throw std::runtime_error("SpawnedNPCMsg before the mission scripts started");
@@ -1192,6 +1347,7 @@ void MissionScriptHost::flush_spawned_npc(Word npc) { objects_.flush_spawned_npc
 void MissionScriptHost::delete_spawned_npc(Word npc) {
     objects_.delete_spawned_npc(npc);
     spawned_plus_c_.erase(npc);
+    npc_items_.erase(npc); // 001b57c0 destroys +3528; a reused ID gets a new list.
     entities_.holders.erase(npc);
 }
 void MissionScriptHost::drop_spawned_npc_from_groups(Word npc) {
@@ -1211,6 +1367,26 @@ bool MissionScriptHost::deliver_link_message(Word npc, bool enable) {
     const char* type = enable ? "EnableMsg" : "DisableMsg";
     const StageScope scope(stage_, std::string(type) + " -> " + std::to_string(npc));
     return context_.deliver(receiver, ScriptContext::Message{type, {}});
+}
+
+bool MissionScriptHost::deliver_actor_base_message(Word network_key, const std::function<bool()>& component) {
+    if (!started_) throw std::runtime_error("Actor Message before the mission scripts started");
+    if (!component) throw std::runtime_error("Actor Message without its script projection service");
+    const StageScope scope(stage_, "Message -> actor network key " + std::to_string(network_key));
+    return context_.deliver_resolved([&] {
+        Word id = network_key;
+        const auto spawned = std::find_if(spawned_plus_c_.begin(), spawned_plus_c_.end(),
+                                         [&](const auto& entry) { return entry.second == network_key; });
+        if (spawned != spawned_plus_c_.end()) id = spawned->first;
+        const bool has_component = component();
+        const auto section = objects_.sections.find(id);
+        if (section == objects_.sections.end())
+            throw std::runtime_error("Receiver outside the population: " + std::to_string(id));
+        if (section->second != "npc" && section->second != "remote_player")
+            throw std::runtime_error("Actor Message to a non-actor script receiver: " + std::to_string(id));
+        if (has_component) return objects_.receiver(id).second;
+        return ScriptContext::Receiver{objects_.objects.resolve(id | 0x80000000U), id, "GOBJ"};
+    }, {"Message", {}});
 }
 
 bool MissionScriptHost::deliver_box_trigger(Word npc, Word action, Word data, Word box) {
@@ -1253,6 +1429,18 @@ bool MissionScriptHost::deliver_timer_expired(std::int32_t value) {
     // 00244fa0's cTimerExpiredMsg (key 004f7a08, vtable 004dba00): byte +20 the kind, word +24 the value.
     // IsPersonal 0022f1b0: sltu(0, word +24) - 1 for the personal timer +6ac (value 1), 0 for +6c4.
     return context_.deliver(receiver, ScriptContext::Message{"TimerExpiredMsg", {{"IsPersonal", Value(Word{value != 0 ? 1U : 0U})}}});
+}
+
+bool MissionScriptHost::deliver_net_timer_expired(Word target, std::uint8_t value) {
+    if (!started_) throw std::runtime_error("TimerExpiredMsg before the mission scripts started");
+    if (!has_receiver(target)) return false;
+    const auto [label, receiver] = objects_.receiver(target);
+    const auto* handle = std::get_if<RuntimeObjectHandle>(&receiver.object);
+    if (!handle || !objects_.objects.alive(*handle)) return false;
+    const StageScope scope(stage_, "TimerExpiredMsg -> " + std::to_string(target));
+    // 0022f210 supplies byte +24; 0022f1b0 tests whether the word is nonzero.
+    return context_.deliver(receiver, ScriptContext::Message{"TimerExpiredMsg",
+        {{"IsPersonal", Value(Word{value != 0 ? 1U : 0U})}}});
 }
 
 bool MissionScriptHost::deliver_out_of_ammo() {
@@ -1346,7 +1534,7 @@ bool MissionScriptHost::deliver_object_damage(Word object, std::optional<Word> a
 }
 
 std::size_t MissionScriptHost::pump(std::int32_t milliseconds) {
-    if (!started_) throw std::runtime_error("Script event pump before the mission scripts started");
+    if (!init_run_) throw std::runtime_error("Script event pump before the mission scripts started");
     const StageScope scope(stage_, "event pump");
     return context_.schedules().advance(milliseconds);
 }
@@ -1494,6 +1682,12 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         if (!handle || handle->kind != RuntimeObjectHandle::Kind::world_object || !objects_.objects.alive(*handle))
             throw std::runtime_error(name + " without a live world object");
         if (!add) {
+            // 00274b60's optional int is quiet: any nonzero value suppresses the send.
+            const bool quiet = arguments.size() == 2 && std::get<Word>(arguments.at(1)) != 0;
+            if (net_hud_ && !quiet) {
+                NetHudMessage m;m.kind=NetHudMessage::Kind::remove_objective;m.object=handle->id;
+                net_hud_->send(m);
+            }
             applied = objectives_.remove_hud_objective(handle->id);
             return std::nullopt;
         }
@@ -1765,6 +1959,26 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         else
             require_signature(script, function, 4, {"object:GOBJ"});
         const auto& localization = objectives_.inputs().localization;
+        // Only the GOBJ overloads call 0045e930 / 0045e730. Their multiplayer
+        // send is independent of whether this console currently has a HUD.
+        const bool gobj_form = display ? !text_form : !function.parameters.empty();
+        std::optional<Word> route_object;
+        if (gobj_form && !null_handle(arguments.at(0))) {
+            const auto* handle = std::get_if<RuntimeObjectHandle>(&arguments.at(0));
+            if (!handle || !objects_.objects.alive(*handle))
+                throw std::runtime_error(name + " without a live GOBJ");
+            route_object = objects_.objects.id_word(*handle) & 0x7fffffffU;
+        }
+        const auto* key = display && gobj_form ? std::get_if<std::string>(&arguments.at(1)) : nullptr;
+        if (display && gobj_form && !key)
+            throw std::runtime_error(name + " without a key string");
+        const auto button = display ? (text_form
+            ? static_cast<std::uint8_t>(arguments.size() > 1 ? number(arguments.at(1)) : 1)
+            : static_cast<std::uint8_t>(number(arguments.at(2)))) : std::uint8_t{0};
+        if (gobj_form && interact_network_route_ &&
+            !interact_network_route_(route_object,
+                display ? std::optional<std::string_view>(*key) : std::nullopt, button))
+            return std::nullopt;
         if (!hud_object_ || !game_screen_interact_ || (display && !text_form && !localization)) {
             applied = false;
             return std::nullopt;
@@ -1776,13 +1990,10 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         if (text_form) {
             const auto* text = std::get_if<std::string>(&arguments.at(0));
             if (!text) throw std::runtime_error(name + " without a text string");
-            const std::uint8_t button = arguments.size() > 1 ? static_cast<std::uint8_t>(number(arguments.at(1))) : 1;
             game_screen_display_interact_text(game_screen_interact_, true, *text, button);
             return std::nullopt;
         }
-        const auto* key = std::get_if<std::string>(&arguments.at(1));
-        if (!key) throw std::runtime_error(name + " without a key string");
-        game_screen_display_interact(game_screen_interact_, true, *key, static_cast<std::uint8_t>(number(arguments.at(2))),
+        game_screen_display_interact(game_screen_interact_, true, *key, button,
                                      [&](const std::string& text_key) -> std::optional<std::string> {
                                          if (const auto resolved = localization->resolve(text_key))
                                              return std::string(*resolved);
@@ -1954,7 +2165,7 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
     // 003c9420 / 003c9d60): not reached in solo play.
     if (name == "game::SmokeToronto3") {
         require_signature(script, function, 4, {});
-        applied = world_.start_atmosphere_effect({0x15, -1, 20.0F, 0.0F, 40.0F, std::bit_cast<float>(0x3ecccccdU)});
+        applied = receive_atmosphere_effect(0);
         return std::nullopt;
     }
     // Checkpoint 132ms2: game::FogMyanmar() 00232710 -> 00232a90: the same
@@ -1962,7 +2173,7 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
     // 0.0, 40.0, 0.4)); the multiplayer message (+40 = 4) is not reached solo.
     if (name == "game::FogMyanmar") {
         require_signature(script, function, 4, {});
-        applied = world_.start_atmosphere_effect({0x14, -1, 20.0F, 0.0F, 40.0F, std::bit_cast<float>(0x3ecccccdU)});
+        applied = receive_atmosphere_effect(4);
         return std::nullopt;
     }
     // Checkpoint 132ms2: the weather natives, each `jal worker; return 0`:
@@ -1975,14 +2186,8 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
     //   RainTokyo    002326d0 -> 002328f0: group (10, 20, 0.5), (0x17,  300, 0, 25, 45, 1.0)
     if (name == "game::SnowBelarus2" || name == "game::RainLorelei" || name == "game::RainTokyo") {
         require_signature(script, function, 4, {});
-        MissionScriptWorld::AtmosphereEffect effect{};
-        if (name == "game::SnowBelarus2")
-            effect = {0x16, 1200, 0.0F, 15.0F, 45.0F, std::bit_cast<float>(0x3ecccccdU), 10.0F, 20.0F, 0.5F};
-        else if (name == "game::RainLorelei")
-            effect = {0x18, 500, 0.0F, 25.0F, 45.0F, 1.0F, 20.0F, 40.0F, 1.0F};
-        else
-            effect = {0x17, 300, 0.0F, 25.0F, 45.0F, 1.0F, 10.0F, 20.0F, 0.5F};
-        applied = world_.start_atmosphere_effect(effect);
+        applied = receive_atmosphere_effect(name == "game::SnowBelarus2" ? 3 :
+                                            name == "game::RainLorelei" ? 2 : 1);
         return std::nullopt;
     }
     // Checkpoint 132ms2: the GameCamera stack natives on the game world
@@ -2219,7 +2424,7 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         // BELARUS2's C-4 as the second agent, Who of its trigger) keeps its list in item_list; other GOBJs throw.
         // 134lt5: so does another console's human, the Who of a joiner's routed hotbox (133lt4's remote player object):
         // Script_PlayerAddItem (player_7.c, matched) adds to any human's own inventory (cInventory_Add on +3528), the host's
-        // copy of the remote human here, with no network message (TORONTO3's box 402143 on a joiner).
+        // copy of the remote human here (TORONTO3's box 402143 on a joiner).
         const auto npc_actor = [this](Word id) {
             for (const auto& [npc, plus_c] : spawned_plus_c_)
                 if (plus_c == id) return true;
@@ -2360,16 +2565,39 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
     // multiplayer replication (005721c8 set -> 002d7290) is not sent in solo.
     // The inputs are read before the ID is allocated, so a throw leaves the
     // ID counter as it was.
-    // game::ActivateBodyToss(GOBJ, bool) 00476740 (checkpoint 132zf7, MALL's
+    // game::ActivateBodyToss(GOBJ) 00476810 / (GOBJ, bool) 00476740 (MALL's
     // OnAiActivatedMsg): s1 = 003cc820(object), the message key 00588038
     // (vtable 004e1ae0, +24 = sltu(0, flag), +7c 0x40, +80 8) through
     // 003c9420(msg, s1, 0), returns 0. Without hosted NPCs the call is deferred.
+    if (name == "game::EnableSuperJump") {
+        const bool one_arg=function.parameters.size()==1;
+        if(one_arg)require_signature(script,function,4,{"object:GOBJ"});
+        else require_signature(script,function,4,{"object:GOBJ","primitive:1"});
+        const auto* object=std::get_if<RuntimeObjectHandle>(&arguments.at(0));
+        if(!object||object->kind!=RuntimeObjectHandle::Kind::world_object||
+           !objects_.objects.alive(*object))
+            throw std::runtime_error("EnableSuperJump without a live GOBJ");
+        const bool enabled=one_arg||number(arguments.at(1))!=0;
+        // 003c9420 sends constructor kind 5 to peers, then queues its local copy.
+        if(multiplayer_&&super_jump_network_send_)super_jump_network_send_(object->id,enabled);
+        applied=world_.queue_super_jump(object->id,enabled);
+        return std::nullopt;
+    }
     if (name == "game::ActivateBodyToss") {
-        require_signature(script, function, 4, {"object:GOBJ", "primitive:1"});
+        const bool one_arg = function.parameters.size() == 1;
+        if (one_arg) require_signature(script, function, 4, {"object:GOBJ"});
+        else require_signature(script, function, 4, {"object:GOBJ", "primitive:1"});
         const auto* handle = std::get_if<RuntimeObjectHandle>(&arguments.at(0));
         if (!handle || !objects_.objects.alive(*handle)) throw std::runtime_error(name + " without a live object");
-        auto* npcs = world_.npcs();
-        applied = npcs && npcs->activate_body_toss(handle->id, number(arguments.at(1)) != 0);
+        const bool active = one_arg || number(arguments.at(1)) != 0;
+        if (multiplayer_ && body_toss_network_send_)
+            body_toss_network_send_(handle->id, active);
+        if (handle->id == objects_.player) applied = world_.activate_local_player_body_toss(active);
+        else if (remote_players_.contains(handle->id)) applied = true; // 002d83b0: cNetPlayer consumes nothing.
+        else {
+            auto* npcs = world_.npcs();
+            applied = npcs && npcs->activate_body_toss(handle->id, active);
+        }
         return std::nullopt;
     }
     if (name == "game::MakeNPCInteractable") {
@@ -2384,11 +2612,14 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         const auto inputs = npcs->interactable_box_inputs(handle->id);
         if (!inputs) throw std::runtime_error(name + " on an NPC the world does not host: " + std::to_string(handle->id));
         const auto bounds = npc_interactable_bounds(inputs->translation, inputs->bounds_minimum, inputs->bounds_maximum, true);
+        if (multiplayer_ && !npc_interactable_send_)
+            throw std::runtime_error(name + ": unhosted cNetNPCMsgs 0x2a sender");
         const auto box = create_world_object(0xf4);
         if (!objects_.sections.emplace(box.id, "hotbox").second)
             throw std::runtime_error(name + ": hotbox ID already in the population: " + std::to_string(box.id));
         if (!world_.add_npc_hotbox(box.id, handle->id, bounds))
             throw std::runtime_error(name + ": the world does not host run-time hotboxes");
+        if (multiplayer_) npc_interactable_send_(handle->id, box.id); // 001704a8..001704d8, after runtime append
         return Value{box};
     }
     // Checkpoint 132sx11: AddWeapon(Player, int) 00175bf0 and RemoveWeapon(Player, int)
@@ -2432,10 +2663,18 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         script.type_key(function.parameters[0]) == "object:Player") {
         require_signature(script, function, 4, {"object:Player", "primitive:1"});
         const auto* handle = std::get_if<RuntimeObjectHandle>(&arguments.at(0));
-        if (!handle || handle->kind != RuntimeObjectHandle::Kind::player || handle->id != objects_.player ||
-            !objects_.objects.alive(*handle))
-            throw std::runtime_error("SetMaxActiveNpcCount(Player) requires the local player's component");
-        player_max_active_npc_count_ = static_cast<std::int32_t>(number(arguments.at(1)));
+        if (!handle || handle->kind != RuntimeObjectHandle::Kind::player ||
+            !objects_.objects.alive(*handle) ||
+            (handle->id != objects_.player && !remote_players_.contains(handle->id)))
+            throw std::runtime_error("SetMaxActiveNpcCount(Player) requires a live Player component");
+        const auto count=static_cast<std::int32_t>(number(arguments.at(1)));
+        if(handle->id==objects_.player)player_max_active_npc_count_=count;
+        else{
+            // 00175980 checks the target controller's +14 local byte: a
+            // cNetPlayer queues kind 8 to its owner without storing here.
+            if(!player_max_active_npc_count_send_){applied=false;return std::nullopt;}
+            player_max_active_npc_count_send_(handle->id,count);
+        }
         applied = true;
         return std::nullopt;
     }
@@ -2717,13 +2956,6 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
             applied = npcs->reset_npc(handle->id);
             return std::nullopt;
         }
-        if (ai_deactivate_gobj) {
-            // 001573d0: +141 bit 7 (radius-controlled) returns; in single
-            // player (005721c8 clear) the actor's +60(1) (001b5190), which
-            // reaches 00157ad0 through 003928d0.
-            if (!(component->flags_141 & 0x80U)) applied = npcs->deactivate_actor(handle->id);
-            return std::nullopt;
-        }
         if (name == "GetClosestPlayer") {
             // 001493f0 -> virtual +f0 = 0014afd0: 003ce850(actor +30, null),
             // then 003cc800 (identity): the closest player's actor.
@@ -2735,19 +2967,24 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
             return std::nullopt;
         }
         if (name == "SetTeam") {
-            set_npc_team(*component, word_signed(number(arguments.at(1))));  // 0016abe0 -> +a0
+            const auto team=word_signed(number(arguments.at(1)));
+            if(!npcs->set_team(handle->id,team))set_npc_team(*component,team); // 0016abe0 -> +a0
             return std::nullopt;
         }
         if (ai_team) return Word(static_cast<std::uint32_t>(npc_team(*component)));   // 0016abb0 -> +68
         if (name == "SetSkill") {
-            set_npc_skill(*component, real(1));                              // 00149ae0 -> 0022f2d0
+            if(!npcs->set_skill(handle->id,real(1)))set_npc_skill(*component,real(1)); // 00149ae0 -> 0022f2d0
             return std::nullopt;
         }
-        if (name == "SetFiringThreshold") return bits(set_npc_firing_threshold(*component, real(1)));   // 00149b10 -> +16c
+        if (name == "SetFiringThreshold") {
+            const float value=real(1);
+            const auto answer=npcs->set_firing_threshold(handle->id,value);
+            return bits(answer?*answer:set_npc_firing_threshold(*component,value)); // 00149b10 -> +16c
+        }
         if (name == "GetTravelSpeed")                                         // 00149d10: lbu of the enum word, +148
             return bits(npc_travel_speed(static_cast<std::uint8_t>(number(arguments.at(1)) & 0xffU)));
         if (name == "SetTravelSpeed") {
-            set_npc_travel_speed(*component, real(1));                       // 00149db0 -> +140 = 0014d6f0
+            applied=npcs->set_travel_speed(handle->id,real(1));             // 00149db0 -> +140; cNetNPC 0x12
             return std::nullopt;
         }
         if (name == "SetNotGasable") {
@@ -2755,7 +2992,7 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
             return std::nullopt;
         }
         if (name == "SetAggressiveness") {
-            set_npc_aggressiveness(*component, real(1));                     // 00149f70 -> +110 = 0014b600: +6c = the float
+            applied = npcs->owner_method_002d63e0(handle->id,0x08,bits(real(1))); // 00149f70 -> +110, cNetNPC mode-8 when remote
             return std::nullopt;
         }
         if (ai_force_fire_item) {
@@ -2886,7 +3123,7 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
                 applied = npcs->set_mode_at_node(handle->id, number(arguments.at(1)) & 0xffU, node_index(2));
                 return std::nullopt;
             }
-            npc_set_mode(*component, number(arguments.at(1)) & 0xffU);           // 0014a4f0: lbu, +dc = 0014bcf0(mode, 0)
+            applied = npcs->set_mode(handle->id, number(arguments.at(1)) & 0xffU); // 0014a4f0: lbu, +dc(mode, 0)
             return std::nullopt;
         }
         if (name == "MoveToNode") {
@@ -2951,6 +3188,23 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
                 throw std::runtime_error(name + " of a GOBJ that is not an actor (not hosted): " + std::to_string(object->id));
             return object->id;
         };
+        if(ai_deactivate_gobj){
+            // 0014a080 -> 001573d0; the receiver flag gate precedes target reads.
+            if(component->flags_141&0x80U)return std::nullopt;
+            MissionScriptNpcs::GobjTarget target;
+            const auto* object=std::get_if<RuntimeObjectHandle>(&arguments.at(1));
+            if(!null_handle(arguments.at(1))){
+                if(!object||object->kind!=RuntimeObjectHandle::Kind::world_object||!objects_.objects.alive(*object))
+                    throw std::runtime_error("Deactivate(NPC,GOBJ) without a live GOBJ");
+                const auto section=objects_.sections.find(object->id);
+                if(object->id==objects_.player||remote_players_.contains(object->id)||
+                    (section!=objects_.sections.end()&&section->second=="npc")){
+                    target.kind=MissionScriptNpcs::GobjTarget::Kind::actor;target.actor=actor_object(1);
+                }else{target.kind=MissionScriptNpcs::GobjTarget::Kind::object;target.object=object->id;}
+            }
+            applied=npcs->deactivate_for_object(handle->id,target);
+            return std::nullopt;
+        }
         if (name == "AddAwareness") {
             // 0016c9d0(p, object, 1, 0.0) with any GOBJ: a node object (vtable
             // 004d95b0) and a population GOB are hosted as well.
@@ -2965,7 +3219,8 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
                 applied = npcs->add_awareness_object(handle->id, object->id);
                 return std::nullopt;
             }
-            applied = npcs->add_awareness(handle->id, actor_object(1));         // 0014a410 -> +e4 = 0014a450
+            const auto actor=actor_object(1);
+            applied = npcs->add_awareness(handle->id,actor,object->id);          // 0014a410 -> +e4; cNetNPC sends GOBJ +c
             return std::nullopt;
         }
         if (name == "SetTarget") {
@@ -3062,8 +3317,11 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
             else if (section != objects_.sections.end() && section->second == "sound" && objects_.objects.alive(*object))
                 applied = look ? npcs->request_look_at_sound(handle->id, object->id, duration)
                                : npcs->request_facial_sound(handle->id, object->id, duration);    // a SND: +c0 0014d340
-            else applied = look ? npcs->request_look_at(handle->id, actor_object(1), duration)
-                                : npcs->request_facial(handle->id, actor_object(1), duration);
+            else {
+                const auto actor=actor_object(1);
+                applied = look ? npcs->request_look_at(handle->id,actor,object->id,duration)
+                               : npcs->request_facial(handle->id,actor,object->id,duration);
+            }
             return std::nullopt;
         }
         if (name == "ResumeAILookAt") {
@@ -3082,15 +3340,15 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         }
         // Checkpoint 132sx8: the component writers (npc_ai.hpp).
         if (name == "SetAimMode") {
-            request_npc_weapon_draw(*component, static_cast<std::uint8_t>(number(arguments.at(1)) & 0xffU), 100);   // 0014a190: lbu, +114 -> +bc
+            applied = npcs->owner_method_002d63e0(handle->id,0x09,number(arguments.at(1))); // 0014a190: lbu, +114 -> +bc(...,100)
             return std::nullopt;
         }
         if (name == "SetAimSubtarget") {
-            npc_set_aim_subtarget(*component, static_cast<std::int8_t>(number(arguments.at(1)) & 0xffU));   // 0014a150: lb, +118
+            applied = npcs->owner_method_002d63e0(handle->id,0x0a,number(arguments.at(1))); // 0014a150: lb, +118
             return std::nullopt;
         }
         if (name == "ResumeAIAiming") {
-            npc_resume_ai_aiming(*component);                                   // 0014a100 -> +11c = 0014a130
+            applied = npcs->owner_method_002d63e0(handle->id,0x0b,0);        // 0014a100 -> +11c = 0014a130
             return std::nullopt;
         }
         if (name == "ResumeAITravelSpeed") {
@@ -3335,21 +3593,21 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         else if (name == "SetFiringCone") tank.set_firing_cone(real(1));                   // 00282d40
         else if (name == "SetWeapon") tank.set_weapon(word_signed(number(arguments.at(1))));   // 00282dc0
         else if (name == "Move") tank.move(real(1), *host);                                // 00282e10
-        else if (name == "ResumeAiming") tank.resume_aiming();                             // 00283020
-        else if (name == "ClearEnemy") tank.clear_enemy();                                 // 00282ff0
-        else if (name == "StopFiring") tank.stop_firing();                                 // 00282af0
+        else if (name == "ResumeAiming") tank.resume_aiming(host);                         // 00283020
+        else if (name == "ClearEnemy") tank.clear_enemy(host);                             // 00282ff0
+        else if (name == "StopFiring") tank.stop_firing(host);                             // 00282af0
         else if (name == "Reset") tank.reset(*host);                                       // 00282bb0
         else if (name == "NetCreate") tank.net_create(*host);                              // 00282c00
         else if (name == "AimAt") {                                                        // 002830f0
             const auto* who = std::get_if<RuntimeObjectHandle>(&arguments.at(1));
             if (!who) throw std::runtime_error("AimAt(Tank, GOBJ) without an object");
             if (!objects_.objects.alive(*who)) {
-                tank.aim_at({});                                         // a null GOBJ: 00285590(tank, 0)
+                tank.aim_at({},host);                                   // a null GOBJ: 00285590(tank, 0)
                 return std::nullopt;
             }
             const auto target = world_.tank_target(who->id);
             if (!target) throw std::runtime_error("AimAt(Tank, GOBJ) 002830f0: the target " + std::to_string(who->id) + " is not hosted");
-            tank.aim_at(*target);
+            tank.aim_at(*target,host);
         } else if (name == "SetHitpoints") {                             // 00282d00: 003cc990(body, hp, 0)
             object_health_40_[tank.body()] = gobj_set_hit_points(word_signed(number(arguments.at(1))));
         } else if (name == "GetHitpoints") {                             // 00282ab0: cvt.w.s(body +40)
@@ -3475,10 +3733,19 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
             else generator_disable_network(*generator, -1, net);
         } else if (enable) generator_enable(*generator);
         else if (disable) generator_disable(*generator);
-        else if (name == "Pause") generator_pause(*generator);
-        else if (name == "Unpause") generator_unpause(*generator);
-        else if (name == "ResetPulse") generator_reset_pulse(*generator);
-        else generator_set_min_spawn_distance(*generator, std::bit_cast<float>(number(arguments.at(1))));
+        else {
+            if (name == "Pause") generator_pause(*generator);
+            else if (name == "Unpause") generator_unpause(*generator);
+            else if (name == "ResetPulse") generator_reset_pulse(*generator);
+            else generator_set_min_spawn_distance(*generator, std::bit_cast<float>(number(arguments.at(1))));
+            // 134x3c: with 005721c8 set each queues its cGeneratorDataMessage to every peer after the field write.
+            if (generators->network_host) {
+                const auto net = generators->network_host();
+                if (name == "Pause" || name == "Unpause") generator_send_pause_state(*generator, net);
+                else if (name == "ResetPulse") generator_send_reset_pulse(*generator, net);
+                else generator_send_min_spawn_distance(*generator, net);
+            }
+        }
         return std::nullopt;
     }
     // Enable / Disable(FireObj) 00261d60 / 00261d30: `lw a0,(a0)`, virtual
@@ -3620,6 +3887,21 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         if (section == objects_.sections.end() || section->second != "event_object")
             throw std::runtime_error(name + "(NIEventOBJ) on a record that is not an NIE: object: " + std::to_string(handle->id));
         applied = world_.enable_event_object(handle->id, name == "Enable");
+        return std::nullopt;
+    }
+    // 00237780 / 00237650: `lw a0,(a0)`, kind 5 and +140 camera guard,
+    // cGameCamera_PushCurrent / RemoveCamera, then host cNICameraMsg. Both
+    // script natives return 0 even when the kind guard rejects the object.
+    if ((name == "ActivateCamera" || name == "DeactivateCamera") &&
+        function.parameters.size() == 1 && script.type_key(function.parameters[0]) == "object:NIEventOBJ") {
+        require_signature(script, function, 4, {"object:NIEventOBJ"});
+        const auto* handle = std::get_if<RuntimeObjectHandle>(&arguments.at(0));
+        if (!handle || handle->kind != RuntimeObjectHandle::Kind::world_object || !objects_.objects.alive(*handle))
+            throw std::runtime_error(name + "(NIEventOBJ) without a live event object");
+        const auto section = objects_.sections.find(handle->id);
+        if (section == objects_.sections.end() || section->second != "event_object")
+            throw std::runtime_error(name + "(NIEventOBJ) on a record that is not an NIE: object: " + std::to_string(handle->id));
+        applied = world_.event_camera(handle->id, name == "DeactivateCamera");
         return std::nullopt;
     }
     // Checkpoint 132zf9 (BELARUS1 MILL, ZURICH init::StartLevel): SetEndState(NIEventOBJ) 00237870, its one
@@ -4093,7 +4375,23 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         const auto* object = std::get_if<RuntimeObjectHandle>(&arguments.at(1));
         if (!object || object->kind != RuntimeObjectHandle::Kind::world_object || !objects_.objects.alive(*object))
             throw std::runtime_error("game::SpawnParticle without a live world object (002307b0 calls its virtual +e4)");
-        applied = world_.spawn_particle(object->id, static_cast<std::int8_t>(number(arguments.at(0)) & 0xffU));
+        const auto index=static_cast<std::int8_t>(number(arguments.at(0)) & 0xffU);
+        if(object->id==objects_.player){
+            const auto p=world_.player_position_e4();
+            if(!p)throw std::runtime_error("game::SpawnParticle: the world has no player actor");
+            applied=world_.spawn_actor_particle(object->id,*p,index);
+        }else if(remote_players_.contains(object->id)){
+            const auto p=world_.remote_player_position_e4(object->id);
+            if(!p)throw std::runtime_error("game::SpawnParticle: remote player has no live +e4");
+            applied=world_.spawn_actor_particle(object->id,*p,index);
+        }else if(const auto section=objects_.sections.find(object->id);
+                 section!=objects_.sections.end()&&section->second=="npc"){
+            auto* npcs=world_.npcs();
+            if(!npcs)throw std::runtime_error("game::SpawnParticle of an NPC while NPCs are not hosted");
+            const auto p=npcs->position_e4(object->id);
+            if(!p)throw std::runtime_error("game::SpawnParticle of an NPC the world does not host");
+            applied=world_.spawn_actor_particle(object->id,*p,index);
+        }else applied=world_.spawn_particle(object->id,index);
         return std::nullopt;
     }
     // Checkpoint 132sx5: game::SpawnLight(GOBJ, float, float) 00230610: lw +8
@@ -4116,6 +4414,14 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         if (object->id == objects_.player) {
             const auto p = world_.player_position_e4();
             if (!p) throw std::runtime_error("game::SpawnLight: the world has no player actor");
+            applied = world_.spawn_actor_light(object->id, *p, real(1), real(2));
+            return std::nullopt;
+        }
+        // A remote cNetPlayer is also a GOBJ with cHuman::GetPos +e4.
+        // Its script ID is already the raw +c NetMap key.
+        if (remote_players_.contains(object->id)) {
+            const auto p = world_.remote_player_position_e4(object->id);
+            if (!p) throw std::runtime_error("game::SpawnLight: remote player has no live +e4");
             applied = world_.spawn_actor_light(object->id, *p, real(1), real(2));
             return std::nullopt;
         }
@@ -4159,7 +4465,7 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
             if (!p) throw std::runtime_error("game::Shatter of an NPC the world does not host: " + std::to_string(other->id));
             at = *p;
         }
-        applied = world_.shatter(glass->id, at);
+        applied = world_.shatter(glass->id, at, other->id, other->id == objects_.player);
         return std::nullopt;
     }
     // game::RequestLevelEnd() = 0012f9a0: 0012fa60(G 004ffb50, 0), the solo
@@ -4486,15 +4792,25 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         const auto* handle = std::get_if<RuntimeObjectHandle>(&arguments.at(0));
         if (!handle || !objects_.objects.alive(*handle))
             throw std::runtime_error(name + ": GObj_IdentityB without a live object (the original reads +4c of null)");
+        const bool body_message = name == "game::SwitchBodies" || name == "game::RestoreBody";
+        const bool human_message = body_message || name == "game::ForceHolster";
         std::optional<Word> npc;
         if (handle->kind == RuntimeObjectHandle::Kind::player) {
-            if (handle->id != objects_.player) throw std::runtime_error(name + ": a player handle of another record");
+            if (handle->id != objects_.player) {
+                if (!human_message || !remote_players_.contains(handle->id))
+                    throw std::runtime_error(name + ": a player handle of another record");
+                npc = handle->id;
+            }
         } else if (handle->kind == RuntimeObjectHandle::Kind::world_object) {
             const auto section = objects_.sections.find(handle->id);
             if (section == objects_.sections.end())
                 throw std::runtime_error(name + ": GOBJ outside the population (its class +4c is not hosted): " +
                                          std::to_string(handle->id));
-            if (section->second != "npc") {                         // not the actor class: return 0
+            // A remote cNetPlayer is also a cHuman actor. Keep its network
+            // GOBJ identity for body messages and ForceHolster; the latter
+            // resolves its local figure for the inventory leaf below.
+            if (section->second != "npc" && !(human_message && section->second == "remote_player" &&
+                                                remote_players_.contains(handle->id))) { // not the actor class: return 0
                 if (name == "game::GetActiveWeapon") return Word{0xffffffffU};   // 001855e4: -1
                 return std::nullopt;
             }
@@ -4532,10 +4848,21 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         if (name == "game::ForceHolster") {
             if (npc) {
                 auto* npcs = world_.npcs();
-                applied = npcs && npcs->component(*npc) && npcs->force_holster(*npc);
+                Word figure = *npc;
+                if (remote_players_.contains(*npc)) {
+                    const auto found = remote_player_figures_.find(*npc);
+                    if (found == remote_player_figures_.end())
+                        throw std::runtime_error("game::ForceHolster on a remote player without its local figure");
+                    figure = found->second;
+                }
+                applied = npcs && npcs->component(figure) && npcs->force_holster(figure);
             } else {
                 applied = world_.force_holster_player();
             }
+            // 00185410 does not test whether 00143cc0 changed the selected
+            // weapon; the host sends even when the slot was already empty.
+            if (multiplayer_ && force_holster_network_send_)
+                force_holster_network_send_(handle->id);
             return std::nullopt;
         }
         if (name == "game::RestoreBody") {
@@ -4710,15 +5037,42 @@ RuntimeObjectHandle MissionScriptHost::create_world_object(Word category) {
     return objects_.objects.create_world_object(category, 1);
 }
 
-std::int32_t ScriptFrameClock::delta(double elapsed_seconds) {
+void MissionScriptHost::register_received_npc_hotbox(Word public_id) {
+    if (objects_.objects.registered(public_id) || objects_.sections.contains(public_id))
+        throw std::runtime_error("00170360: received NPC hotbox ID already registered");
+    const auto constructed = create_world_object(0xf4);
+    // 00170360 constructs through 00170e20/0040c240, then overwrites +c
+    // and +10 with the wire ID. The temporary key is not a public GOBJ.
+    objects_.objects.remove(constructed.id);
+    objects_.objects.register_world_object(public_id, 1);
+    objects_.sections.emplace(public_id, "hotbox");
+}
+
+void MissionScriptHost::register_received_tank(Word public_id,Word body_id){
+    if(objects_.objects.registered(public_id)||objects_.sections.contains(public_id))
+        throw std::runtime_error("00283e10: received tank ID already registered");
+    const auto body=objects_.objects.resolve(body_id|0x80000000U);
+    if(!objects_.objects.alive(body)||objects_.sections.find(body_id)==objects_.sections.end()||
+       objects_.sections.at(body_id)!="event_object")
+        throw std::runtime_error("00283e10: received tank body NIE is absent");
+    auto* tanks=world_.tanks();auto* host=world_.tank_host();
+    if(!tanks||!host)throw std::runtime_error("00283e10: received tank world is absent");
+    tanks->create(public_id,body_id,world_.tank_handle(public_id),*host);
+    objects_.objects.register_world_object(public_id,1);
+    objects_.sections.emplace(public_id,"tank");
+}
+
+std::int32_t ScriptFrameClock::delta(double elapsed_seconds, bool paused) {
     if (!std::isfinite(elapsed_seconds) || elapsed_seconds < 0) throw std::runtime_error("Script clock: bad elapsed time");
-    const auto now = static_cast<std::int64_t>(std::floor(elapsed_seconds * 1000.0));
+    const auto milliseconds = std::floor(elapsed_seconds * 1000.0);
+    if (!std::isfinite(milliseconds) || milliseconds >= 0x1p63)
+        throw std::runtime_error("Script clock: absolute time out of range");
+    const auto now = static_cast<std::int64_t>(milliseconds);
     const auto previous = last_.value_or(now);
-    last_ = now;
-    const auto difference = now - previous;
-    if (difference < 0) return 0;
+    const auto difference = std::max<std::int64_t>(0, now - previous);
     if (difference > 0x7fffffff) throw std::runtime_error("Script clock: delta out of range");
-    return static_cast<std::int32_t>(difference);
+    last_ = now;
+    return paused ? 0 : static_cast<std::int32_t>(difference);
 }
 
 }

@@ -54,6 +54,10 @@ struct ServerConfig {
     // 133on1 (ONLINE.md §8.4): the original clients' SCE-RT port (0: none); an original session's login ConnectInfo
     // names it, since the original moves from the MAS to the MLS address it is given (0044ce60).
     std::uint16_t original_port = 0;
+    // 134on7 (ONLINE.md §8.7, online_rt.hpp nat_service_answer): the UDP port of the NAT service an original MGCL host
+    // resolves its public address with before its ServerAuthentication (0: none; the MGCL SessionBegin answer then
+    // names no NAT service and the original host cannot create a game). omega_server opens it next to original_port.
+    std::uint16_t nat_port = 0;
     std::uint16_t default_game_port = 47525;  // kLanGamePort: the host's in-level port if it reports none
     int max_players = 4;                       // kLanMaxClients
     // PORT-ONLY (132md4, ONLINE.md §6.9): who may create or join a game by the mods its client reports
@@ -69,6 +73,7 @@ struct ServerConfig {
     std::uint64_t login_lockout = 300;  // lock that name on that address this long; 4x login_failures from one
                                         // address (any names) lock the address
     int registrations_per_hour = 20;  // new accounts per address per hour
+    bool player_registration_enabled = true; // web player registration; the original account-registration wire is unchanged
     // PORT-ONLY anti-abuse (checkpoint 132on2h, ONLINE.md §6.16, ONLINE_DEPLOY.md §4). 0 turns a limit off. The rates
     // are token buckets: the burst at once, then refilled at the rate. Every refusal is logged with "abuse:".
     int login_attempts_per_ip = 30;       // login + account-creation attempts per address per minute (any outcome) ...
@@ -161,15 +166,78 @@ public:
 
     // One admin console line (the server's stdin, or ext::AdminCommand from an admin). Returns the output text.
     std::string admin_command(std::string_view line, std::string_view who);
+    // PORT-ONLY: optional fixed DNAS helper bridge. An empty request reads its
+    // cached status; status/start/stop/restart enqueue work outside this loop.
+    void set_dnas_control(std::function<std::string(std::string_view)> control) { dnas_control_ = std::move(control); }
+    std::string dnas_status() const { return dnas_control_ ? dnas_control_({}) : "unavailable"; }
     // Where admin edits of the policy / announcements are saved (empty: not saved).
     void set_policy_file(std::string path, int backups = 0) { policy_file_ = std::move(path), policy_backups_ = backups; }
     // Checkpoint 132on2d: the statistics store (each account's record, the finished games). Memory only until
     // replaced; flush_stats() writes pending changes (the server saves at most every 30 seconds, and at the end).
     StatsStore& stats() { return stats_; }
+    const StatsStore& stats_view() const { return stats_; }        // 134web1: read-only, for the web admin
+    const AccountStore& accounts_view() const { return accounts_; }  // 134web1
     void flush_stats();
+    std::string delete_account(std::uint32_t id, std::string_view name, std::string_view who);
+    void recover_deleted_accounts();
 
     std::vector<ServerPlayer> players() const;
     const std::map<std::uint32_t, ServerGame>& games() const { return games_; }
+
+    // PORT-ONLY (134web1, ONLINE_DEPLOY.md §14): what the web admin page shows of each connection (logged in or
+    // not), read on the server's own thread.
+    struct AdminSessionView {
+        std::uint32_t conn = 0;
+        std::uint32_t account_id = 0;  // 0: not logged in
+        std::string name;
+        ClientKind kind = ClientKind::Port;
+        bool helloed = false;
+        Platform platform = Platform::Unknown;  // the hello's platform byte (ps2 for an original session)
+        std::string os;                         // the hello's optional os text (134web1; empty: none sent)
+        std::uint32_t build = 0;
+        std::string platform_label;             // platform_label(): what the page shows
+        std::uint32_t peer_ip = 0;
+        std::uint64_t connected_at = 0;         // clock seconds
+        std::uint32_t world_id = 0;
+        std::uint32_t channel_id = 0;           // an original client's lobby channel (0: none)
+        std::string channel_name;
+        bool in_lobby = false;                  // a port session's lobby chat (in_channel)
+        bool admin = false;
+        std::string note;                       // set_conn_note (the original client's RT connect: version, app id)
+    };
+    std::vector<AdminSessionView> admin_sessions() const;
+    // A line the transport knows about a connection (omega_server_main: the RT connect's client version, target and
+    // software id of an original session). Ignored for an unknown connection.
+    void set_conn_note(std::uint32_t conn, std::string note);
+    std::uint64_t started_at() const { return started_at_; }
+    std::uint64_t stop_due() const { return stop_.due; }  // with lifecycle_pending() != None
+    // PORT-ONLY (134web1): the web admin's sign-in. An empty `name` checks `password` against admin_token (the
+    // failed-login throttle under the name "<admin token>" per address, as ext::AdminCommand's `token`); else the
+    // account `name` must exist, have that password and be an admin (the login rate buckets login_attempts_per_ip /
+    // login_attempts_per_account and the failed-login throttle of the account login, keyed name@address; the
+    // PBKDF2 work through the hash runner). `done` runs on the server's thread, maybe later; never after this
+    // server is destroyed (the caller drops what is pending then).
+    struct AdminSignIn {
+        bool ok = false;
+        std::string who;    // the account name, or "token" (the audit name)
+        std::string error;  // why not (generic for a wrong name or password)
+    };
+    void admin_sign_in(std::uint32_t ip, const std::string& name, const std::string& password,
+                       std::function<void(AdminSignIn)> done);
+    // The public player portal uses the same AccountStore and password runner as
+    // the original client's account messages. These calls neither create a
+    // game connection nor mark the account present in the lobby.
+    struct PlayerSignIn {
+        bool ok = false;
+        std::uint32_t account_id = 0;
+        std::string name, error;
+        bool throttled = false;
+    };
+    using PlayerSignInDone = std::function<void(PlayerSignIn)>;
+    void player_sign_in(std::uint32_t ip, const std::string& name, const std::string& password,
+                        PlayerSignInDone done);
+    void player_register(std::uint32_t ip, const std::string& name, const std::string& password,
+                         std::uint32_t accepted_policy, PlayerSignInDone done);
     std::size_t channel_count() const { return channels_.size(); }  // 134on4: the original clients' lobby channels
     const ServerConfig& config() const { return config_; }
     // PORT-ONLY: the cheat permission a player gets: allow_cheats, but never in a world with an original (PS2)
@@ -189,6 +257,7 @@ public:
     // Checkpoint 132on2g: the contacts, invitations and recent players (saved at each change when it has a file), and
     // the chat filter's word list.
     SocialStore& social() { return social_; }
+    const SocialStore& social_view() const { return social_; }
     ChatFilter& chat_filter() { return chat_filter_; }
 
     // Checkpoint 132on2g: the graceful stop. The admin `shutdown [seconds|now|cancel] [reason]` / `restart [seconds]
@@ -236,6 +305,8 @@ public:
     std::size_t password_jobs_pending() const { return hash_pending_; }
 
 private:
+    std::set<std::uint32_t> cleaned_deletions_;
+    std::uint64_t deletion_retry_at_ = 0;
     struct Conn {
         std::uint32_t id = 0;
         std::uint32_t peer_ip = 0;
@@ -269,6 +340,8 @@ private:
         // 134on4: the session ran the original wire's SessionBegin (3); its 27 is then GetMyIP (ONLINE.md §8.5).
         bool medius_session = false;
         std::string mgcl_key;  // 134on4 batch 3: the MGCL session this connection speaks for (a game host's)
+        std::uint64_t connected_at = 0;  // 134web1: clock seconds at on_connect (the web admin's "connected since")
+        std::string note;                // 134web1: set_conn_note
         Platform platform() const { return kind == ClientKind::Original ? Platform::Ps2 : hello.platform; }
         bool has(std::uint32_t c) const { return kind == ClientKind::Port && helloed && (hello.caps & c) == c; }
     };
@@ -473,6 +546,7 @@ private:
     std::size_t tick_next_ = 0;
     std::uint64_t ticks_ = 0, tick_frames_ = 0;
     std::function<std::string()> process_info_;
+    std::function<std::string(std::string_view)> dnas_control_;
     HashRunner hash_runner_;
     std::size_t hash_pending_ = 0;
     std::uint64_t hash_jobs_ = 0;

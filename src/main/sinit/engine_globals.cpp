@@ -1,6 +1,8 @@
 #include "engine_globals.hpp"
 
 #include <map>
+#include <algorithm>
+#include <cctype>
 
 namespace omega {
 
@@ -58,8 +60,14 @@ const std::vector<Word>* engine_enum(const std::string& name) {
         {"WpnDamageType", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}}, // 004d7848
         {"testEnum", {12, 13, 5}}, // 004d1110
     };
-    const auto found = tables.find(name);
-    return found == tables.end() ? nullptr : &found->second;
+    // 003e0ce0 compares enum names using String_CompareNoCase.
+    for (const auto& [registered, values] : tables) {
+        if (registered.size() == name.size() &&
+            std::equal(registered.begin(), registered.end(), name.begin(),
+                [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); }))
+            return &values;
+    }
+    return nullptr;
 }
 
 }

@@ -55,8 +55,11 @@ struct LoadingScreenAssets {
 // 001350e0's LOADING.HOG choice and 00166430(app, 0, path) for `level`.
 std::unique_ptr<LoadingScreenAssets> build_loading_screen(DiscImage& disc, const std::string& level);
 
+// Extra GUI units per side under wide, excluding an explicitly zoomed picture.
+std::uint32_t loading_text_expansion(unsigned width, unsigned height);
 // One thread frame at the clock `ticks` (the frame's clock reads all answer it).
-GuiDrawList loading_frame(LoadingScreenAssets& assets, IeDrawState& state, std::uint64_t ticks);
+GuiDrawList loading_frame(LoadingScreenAssets& assets, IeDrawState& state, std::uint64_t ticks,
+                         std::uint32_t text_expand = 0);
 
 struct LoadingHostOptions {
     bool hidden = false;                       // no window (frames still run)

@@ -313,9 +313,11 @@ GuiDrawBatch GuiDrawList::take() {
     GuiDrawBatch b;
     b.strips = std::move(old.strips);
     b.vertices = std::move(old.vertices);
+    b.triangle_indices = std::move(old.triangle_indices);
     b.breaks = std::move(old.breaks);
     b.strips.clear();
     b.vertices.clear();
+    b.triangle_indices.clear();
     b.breaks.clear();
     return b;
 }

@@ -62,9 +62,14 @@ void AnimatedCharacter::replace_parts(std::vector<AnimatedCharacterPart> parts){
 void AnimatedCharacter::require_idle()const{check(!candidate_,"Animated character frame already active");}
 void AnimatedCharacter::write_node_locals(std::span<const std::optional<std::array<float,12>>> rows,const std::optional<RootVector>& root_translation){
     require_idle();
+    if(deferred_skinning_){
+        // The model write already rolls back on failure; no later skinning can reject here.
+        model_.write_node_locals(skeleton_,rows,root_translation);
+        geometry_stale_=true;
+        return;
+    }
     auto next=model_.clone_for_transaction();
     next.write_node_locals(skeleton_,rows,root_translation);
-    if(deferred_skinning_){model_=std::move(next);geometry_stale_=true;return;}   // 132vt2d: skinned at the next geometry()
     auto next_geometry=build_geometry(next.player(),morph_);
     model_=std::move(next);geometry_=std::move(next_geometry);
 }
@@ -241,7 +246,7 @@ std::vector<ActorAttachmentChange> AnimatedCharacter::step_impl(const AnimationG
         next_heading=actor_curves->heading;next_curves=actor_curves->state;
         next_model.update_actor_curves(*next_heading,*next_curves,actor_curves->root,actor_curves->position_enabled,elapsed,attachments);
     }
-    next_model.step(graph,skeleton_,clips,elapsed,constraint);
+    next_model.step_staged(graph,skeleton_,clips,elapsed,constraint);
     auto resolved=input;
     check(resources.grip_map||(!resources.equipment[0]&&!resources.equipment[1]),"Character equipment requires a grip map");
     if(resources.grip_map&&resolved.expressions_enabled)

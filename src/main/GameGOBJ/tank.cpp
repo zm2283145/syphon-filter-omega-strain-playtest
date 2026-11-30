@@ -202,7 +202,7 @@ std::uint64_t tank_target_search(const TankTurret& t, TankHost& h) {
     return chosen;
 }
 
-void tank_turret_fire(TankTurret& t, std::uint64_t tank, TankHost& h) {
+void tank_turret_fire(TankTurret& t, std::uint64_t tank, TankHost& h,std::uint32_t tank_id) {
     if (!t.weapon_set) fail("00286690 fires without a weapon record (+68 null: SetWeapon was not called)");
     const TankWeapon record = need(h.weapon, "the weapon record 00147840 (+68)")(t.weapon_6c);
     t.fire_timer_10 = fdiv(f32(0x3f800000U), record.rate_a4);     // 1 / +a4
@@ -226,11 +226,15 @@ void tank_turret_fire(TankTurret& t, std::uint64_t tank, TankHost& h) {
     need(h.set_speed, "0023e3d0 (002867ec)")(t.flash_8, f32(0x40400000U));   // 3.0
     need(h.reset, "the NIE vt+11c (00286800)")(t.flash_8);
     need(h.play, "the NIE vt+114 (00286814)")(t.flash_8);
+    // 00286690 sends the low-rate shot only after its local bullet and flash.
+    if(h.multiplayer&&h.local_authority&&record.rate_a4<=1.0F)
+        need(h.net_update,"the cNetUpdateTankMsg subtype 3 send (00286870)")(
+            tank_id,3,-1,0.0F);
 }
 
-BulletObjectShooter tank_bullet_shooter() {
+BulletObjectShooter tank_bullet_shooter(bool multiplayer,bool local_authority) {
     BulletObjectShooter s;
-    s.owned_14 = true;                                              // 003cb0e0 (single player: 00284234 not reached)
+    s.owned_14 = !multiplayer||local_authority;                      // TankObj_Init: joiner clears +14
     s.position_e4 = {0.0F, 0.0F, 0.0F, 1.0F};                       // 003cd260 with +50 null: vf0 (003cd3ec)
     return s;
 }
@@ -319,21 +323,30 @@ void Tank::move(float speed, TankHost& host) {
     need(host.set_speed, "0023e3d0 (00282e3c)")(body_, speed);
     need(host.play, "the NIE vt+114 (00282e4c)")(body_);
     if (turret_) need(host.stop, "the NIE vt+118 (00282e6c)")(turret_->yaw_0);
+    if(host.multiplayer&&host.local_authority)
+        need(host.net_update,"the cNetUpdateTankMsg subtype 1 send (00285710)")(id_,1,-1,speed);
 }
-void Tank::set_enemy(const TankObjectRef& enemy) {
+void Tank::set_enemy(const TankObjectRef& enemy,TankHost* host) {
     if (turret_) {
         turret_->stopped_54 = false;
         turret_->enemy_5c = enemy.object ? enemy : TankObjectRef{};
     }
     auto_70_ = false;
+    if(host&&host->multiplayer&&host->local_authority)
+        need(host->net_update,"the cNetUpdateTankMsg subtype 0 send (00285590)")(
+            id_,0,enemy.object?enemy.id:-1,0.0F);
 }
-void Tank::aim_at(const TankObjectRef& enemy) { set_enemy(enemy); }
-void Tank::resume_aiming() {
+void Tank::aim_at(const TankObjectRef& enemy,TankHost* host) { set_enemy(enemy,host); }
+void Tank::resume_aiming(TankHost* host) {
     if (turret_) turret_->stopped_54 = false;
     auto_70_ = true;
+    if(host&&host->multiplayer&&host->local_authority)
+        need(host->net_update,"the cNetUpdateTankMsg subtype 2 send (002854d0)")(id_,2,-1,0.0F);
 }
-void Tank::stop_firing() {
+void Tank::stop_firing(TankHost* host) {
     if (turret_) turret_->stopped_54 = true;
+    if(host&&host->multiplayer&&host->local_authority)
+        need(host->net_update,"the cNetUpdateTankMsg subtype 4 send (00285410)")(id_,4,-1,0.0F);
 }
 void Tank::reset(TankHost& host) {
     need(host.reset, "the NIE vt+11c (00282bcc)")(body_);
@@ -343,19 +356,35 @@ void Tank::net_create(TankHost& host) const {
     need(host.net_create, "the cNetCreateTankMsg queue 003c9420 (00282c5c)")(body_, static_cast<std::int32_t>(id_));
 }
 
+void Tank::receive_net_update(std::uint8_t subtype,std::int32_t object_id,float value,TankHost& host) {
+    // 00283910 consumes the body before this switch. Native receiver paths
+    // 0/1/2/4 re-enter the ordinary methods and may resend on authority.
+    switch(subtype){
+    case 0:aim_at(object_id==-1?TankObjectRef{}:
+                  need(host.net_object,"the cNetMsg_GetGOBJ lookup (00283910)")(object_id),&host);break;
+    case 1:move(value,host);break;
+    case 2:resume_aiming(&host);break;
+    case 3:if(turret_){turret_->stopped_54=false;tank_turret_fire(*turret_,handle_,host,id_);}break;
+    case 4:stop_firing(&host);break;
+    default:break;
+    }
+}
+
 void Tank::update(float dt, TankHost& host) {
     if (turret_) {
         auto& t = *turret_;
         if (!(t.fire_timer_10 <= 0.0F)) t.fire_timer_10 = sub(t.fire_timer_10, dt);
         const bool aligned = tank_turret_aim(t, dt, host);
-        if (enemy_valid(t, host) && !t.stopped_54 && aligned && t.fire_timer_10 <= 0.0F)
-            tank_turret_fire(t, handle_, host);            // 00285918 (solo)
+        if (enemy_valid(t, host) && !t.stopped_54 && aligned && t.fire_timer_10 <= 0.0F &&
+            (!host.multiplayer||host.local_authority||
+             !(need(host.weapon,"the weapon record +a4 (002858fc)")(t.weapon_6c).rate_a4<=1.0F)))
+            tank_turret_fire(t, handle_, host,id_);        // 00285810: low-rate shot belongs to authority
         if (!(retarget_74_ <= 0.0F)) retarget_74_ = sub(retarget_74_, dt);
         else if (auto_70_) {
             retarget_74_ = f32(0x40400000U);                        // 0048b3d8 (3.0)
             const std::uint64_t found = tank_target_search(t, host);
             set_enemy(found ? TankObjectRef{found, need(host.object_id, "the target's +c (002855c4)")(found)}
-                            : TankObjectRef{});
+                            : TankObjectRef{},&host);
             auto_70_ = true;
         }
     }

@@ -89,8 +89,10 @@ std::vector<ExpandedCollisionTriangle> finalize_collision_triangles(std::span<co
 void finalize_collision_triangles(std::span<const CollisionTriangleDraft> drafts,std::vector<ExpandedCollisionTriangle>& result){
     if(drafts.size()>1000000)throw std::runtime_error("Collision triangle collection exceeds bounded extent");
     result.clear();result.reserve(drafts.size());
-    for(const auto& draft:drafts){
-      try{
+    for(const auto& draft:drafts)result.push_back(finalize_collision_triangle(draft));
+}
+ExpandedCollisionTriangle finalize_collision_triangle(const CollisionTriangleDraft& draft){
+    try{
         ExpandedCollisionTriangle triangle;static_cast<CollisionTriangleDraft&>(triangle)=draft;
         RootVector a{},b{};
         for(unsigned lane=0;lane<4;++lane){
@@ -101,11 +103,10 @@ void finalize_collision_triangles(std::span<const CollisionTriangleDraft> drafts
             const auto j=(lane+1)%3,k=(lane+2)%3;
             triangle.normal[lane]=scale(sub(mul(a[j],b[k]),mul(a[k],b[j])),draft.coefficient);
         }
-        triangle.normal[3]=0;result.push_back(std::move(triangle));
-      }catch(const std::runtime_error& error){
+        triangle.normal[3]=0;return triangle;
+    }catch(const std::runtime_error& error){
         throw std::runtime_error(std::string(error.what())+" (normal of COL geometry "+std::to_string(draft.source.geometry)
             +" triangle "+std::to_string(draft.source.triangle)+", object "+std::to_string(draft.source.object)+")");
-      }
     }
 }
 }

@@ -29,6 +29,9 @@
 
 namespace omega {
 
+// Original node Euler constructor; not the element rotation constructor.
+std::array<float,16> ie_node_rotation_003ed040(const std::array<float,3>& angles);
+
 // The renderer state the draw reads and writes (V = 005381f0).
 struct IeDrawState {
     // V+a80 + 64 * depth (row-major; the VU products 003ed1b0 / 003e8800).

@@ -38,6 +38,7 @@ struct NpcPerception {
     std::int32_t region_18{-1};              // +18 the target's region
     std::int32_t priority_1c{};              // +1c target priority
     std::uint8_t flags_21{};                 // +21 bit 0: NewAwareness and candidates for non-enemy players
+    std::array<std::uint8_t,14> transfer_padding_22{};
     std::uint64_t target_40{};               // +40 / +44 the target (weak handle)
     std::int32_t target_id_44{-1};
     std::uint64_t candidate_48{};            // +48 / +4c the last visibility candidate

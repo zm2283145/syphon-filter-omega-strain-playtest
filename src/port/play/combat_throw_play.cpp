@@ -184,7 +184,7 @@ struct CombatThrows::Impl final:AreaWorld {
         const auto& st=ignitions.at(a);
         if(!st.source_3480)return std::nullopt;
         const auto v=actor_of(st.source_3480);
-        if(!v||static_cast<std::uint32_t>(s.object_ids.at(*v))!=st.source_key_3484)return std::nullopt;
+        if(!v||static_cast<std::uint32_t>(actor_gobj_id(*v))!=st.source_key_3484)return std::nullopt;
         return v;
     }
     // A request of virtual +100 by `source` (0: none) with its controller and +e4.
@@ -343,6 +343,9 @@ struct CombatThrows::Impl final:AreaWorld {
         for(std::size_t a=0;a<aw().size();++a)if(aw().actor(a).handle()==object)return a;
         return std::nullopt;
     }
+    std::int32_t actor_gobj_id(std::size_t a) const{
+        return s.actor_gobj_id?s.actor_gobj_id(a):s.object_ids.at(a);
+    }
     std::size_t index(std::uint64_t object) const{
         if(const auto a=actor_of(object))return *a;
         fail("object "+std::to_string(object)+" is not an actor of the world (its class is not hosted)");
@@ -350,7 +353,7 @@ struct CombatThrows::Impl final:AreaWorld {
     // ActorWorld never frees an actor: a handle resolves while its +c matches.
     bool resolves(const ObjectWeakHandle& h) const{
         const auto a=actor_of(h.object);
-        return a&&s.object_ids.at(*a)==h.id;
+        return a&&actor_gobj_id(*a)==h.id;
     }
 
     // AreaWorld over the actors (00259880's reads and calls).
@@ -441,8 +444,8 @@ struct CombatThrows::Impl final:AreaWorld {
         ThrowLaunchActor l;
         l.hand_frame=actor.skeleton_node_world_matrix(hand_node);                         // 00132a30 / 00133ed0
         l.actor_matrix=rows_of(root_placement_matrix(actor.floor_root_placement()));       // virtual +f4
-        l.ai_controller=!actor.player_controller();                                        // +58 virtual +58
-        l.owner={actor.handle(),s.object_ids.at(a)};
+        l.ai_controller=actor.damage_controller().virtual_58;                              // +58 virtual +58
+        l.owner={actor.handle(),actor_gobj_id(a)};
         const auto in=throw_launch_input(state,arc,l,[this](std::uint32_t word)->std::optional<ThrowLaunchTarget>{
             if(word==*c.none_word)return std::nullopt;
             const auto o=s.find(static_cast<std::int32_t>(word));                         // 0040c540
@@ -480,6 +483,7 @@ struct CombatThrows::Impl final:AreaWorld {
         if(v.slot6_item!=-1)v.record_100=static_cast<std::int8_t>(s.database->record(v.slot6_item).byte(0x100));
         v.controller_player=actor.player_controller();v.byte_14=actor.byte_14()!=0;
         std::vector<GogglesEvent> ev;
+        v.position_e4=actor.published()?actor.position_e4():actor.component();
         switch_actor_ir(actor.item_actions(),ir,v,ev);
         for(const auto& e:ev){
             // 00142e00(inventory, 6, ir): the byte 003855d0 reads to draw the light part (Checkpoint 132cp10).
@@ -516,7 +520,7 @@ struct CombatThrows::Impl final:AreaWorld {
     }
 
     // 001960c0 -> 00197560 for hold class 1, 00197140 for hold class 7.
-    void start(std::size_t a,std::int32_t hold_class,const ActorFireRequest& r){
+    void start(std::size_t a,std::int32_t hold_class,const ActorFireRequest& r,bool replicate=true){
         if(hold_class!=1&&hold_class!=7)fail("the throw start of hold class "+std::to_string(hold_class)+" is not hosted");
         // The request's name word (payload +0): the target's +c, -1 without one.
         if(r.target_id==-1&&*c.none_word!=0xffffffffU)fail("a request without a target carries -1, which is not the configured none word *004bdd00");
@@ -531,14 +535,19 @@ struct CombatThrows::Impl final:AreaWorld {
             :start_actor_grenade_throw(actor.item_actions(),secondary,s.combat->inventory(a).busy_ef,actor.handle(),
                 static_cast<std::uint32_t>(r.target_id),r.point,r.power);
         frame.starts.emplace_back(a,st);
+        if(replicate&&hold_class==7&&st.star_message&&actor.byte_14()!=0&&c.net_star)
+            c.net_star(a,static_cast<std::uint32_t>(r.target_id),r.point);
+        if(replicate&&hold_class==1&&st.accepted&&actor.byte_14()!=0&&c.net_grenade)
+            c.net_grenade(a,static_cast<std::uint32_t>(r.target_id),r.point,r.power);
     }
 
     // The services of the stun 00184ce0 and its countdown for actor a.
     ActorStunHost stun_host(std::size_t a){
         ActorStunHost h;
-        // 004ef078 with transport 0: the network replication (its receiver
-        // 00184f90 is a network factory; no local delivery, as 004eeee8).
-        h.replicate=[](std::uint8_t,float,float){};
+        // 004ef078: the kind-5 generic ID 8 goes to the shocked human.
+        // 00184f90 applies it with notify=0, so a receipt cannot echo.
+        h.replicate=[this,a](std::uint8_t lethal,float duration,float value){
+            if(c.net_shock)c.net_shock(a,lethal,duration,value);};
         h.effect=[this,a](std::uint32_t kind,std::uint32_t on,float f12){set_effect(a,kind,on,f12);};
         h.sound=[this,a](std::uint32_t d){frame.stun_sounds.push_back({a,d,true});};
         h.stop_sound=[this,a](std::uint32_t d){frame.stun_sounds.push_back({a,d,false});};
@@ -587,7 +596,7 @@ struct CombatThrows::Impl final:AreaWorld {
         h.create_light=[this,a,record,create](float f12,float f13){
             const auto o=create();
             auto& z=effect_objects[o];
-            z.zone=make_fire_zone(aw().actor(a).handle(),static_cast<std::uint32_t>(s.object_ids.at(a)),f12,f13);
+            z.zone=make_fire_zone(aw().actor(a).handle(),static_cast<std::uint32_t>(actor_gobj_id(a)),f12,f13);
             z.registered=true;registration.push_back(o);
             z.active=true;
             record("light",o,0,0,f12,f13);return o;};
@@ -630,7 +639,7 @@ struct CombatThrows::Impl final:AreaWorld {
             set_actor_effect(slots,kind,on_,value,effect_host(a));
             if(!slots.burning_326a)st.burning_326a=0;                      // 00185d40 k 0 off: +326a = 0
         };
-        h.key_of=[this](std::uint64_t o){return static_cast<std::uint32_t>(s.object_ids.at(index(o)));};
+        h.key_of=[this](std::uint64_t o){return static_cast<std::uint32_t>(actor_gobj_id(index(o)));};
         h.start_sound=[this,a](std::string_view name){frame.effect_calls.push_back({a,"fire_sound:"+std::string(name)});};
         h.stop_sound=[this,a](std::string_view name){frame.effect_calls.push_back({a,"fire_sound_stop:"+std::string(name)});};
         h.networked=[]{return false;};
@@ -703,7 +712,7 @@ struct CombatThrows::Impl final:AreaWorld {
 
     // 001960c0's melee branch (001963ac..001963c4): 001414d0(inventory,
     // &sp+9f), then 00196480(actor, target, sp+9f).
-    void melee(std::size_t a){
+    void melee(std::size_t a,std::optional<MeleeTarget> received=std::nullopt){
         auto& actor=aw().actor(a);
         const auto human=[this](std::uint64_t o)->SoloActorSimulation&{return aw().actor(index(o));};
         MeleeTargetHost th;
@@ -719,7 +728,7 @@ struct CombatThrows::Impl final:AreaWorld {
             if(!b)fail("001414d0: a listed object "+std::to_string(o)+" that is neither an actor, a node nor a hosted GOB");
             return *b;
         };
-        th.object_id=[this,base](std::uint64_t o){return actor_of(o)?s.object_ids.at(*actor_of(o)):base(o).id;};
+        th.object_id=[this,base](std::uint64_t o){return actor_of(o)?actor_gobj_id(*actor_of(o)):base(o).id;};
         th.player=[this,human](std::uint64_t o){return actor_of(o)&&human(o).player_controller();};   // +58 0: not a player
         th.life_state=[this,human,base](std::uint64_t o){return actor_of(o)?human(o).life_state():base(o).life_108;};
         th.actor_class_4c=[this](std::uint64_t o){return actor_of(o).has_value();};      // every actor of the world is human
@@ -733,16 +742,16 @@ struct CombatThrows::Impl final:AreaWorld {
             return t.physical().integrator.velocity;
         };
         CombatMeleeStart rec;
-        rec.choice=choose_melee_target(th);
+        rec.choice=received?*received:choose_melee_target(th);
         MeleeAttackInput in;
         in.actor=actor.handle();
         in.target=rec.choice.target;
-        in.target_id=rec.choice.target?s.object_ids.at(index(rec.choice.target)):-1;
+        in.target_id=rec.choice.target?th.object_id(rec.choice.target):-1;
         in.takedown=rec.choice.takedown;
         in.hold_class=static_cast<std::uint32_t>(weapon_held_class(s.combat->inventory(a),*s.database));   // 001437a0(+3524)
         in.secondary=actor.eligible();                                                     // +3314 exists while activated
         in.attacker_physical=actor.eligible();
-        in.target_physical=rec.choice.target&&human(rec.choice.target).eligible();
+        in.target_physical=rec.choice.target&&actor_of(rec.choice.target)&&human(rec.choice.target).eligible();
         if(actor.byte_14()){
             // *004ffbd0 is the hotbox tracker (0024a3ac / 0024ecdc pass it to
             // 001714c0 / 00171260); its +24 is the tracker timer.
@@ -791,7 +800,11 @@ struct CombatThrows::Impl final:AreaWorld {
         // (003c9950..003c997c); only 00196480 and the network factory 00197380
         // reference its key 004eeee8, no handler loads it, so the queued
         // delivery has no effect. MeleeAttackResult::replicated records it.
-        h.replicate=[](std::uint64_t,std::uint64_t,bool){};
+        h.replicate=[this,a,target_id=static_cast<std::uint32_t>(in.target_id)](std::uint64_t,std::uint64_t,bool takedown){
+            // 001b9bd0 packs the target GOBJ's raw +c, including a
+            // nonhuman target on the ordinary (non-takedown) branch.
+            if(c.net_melee)c.net_melee(a,target_id,takedown);
+        };
         rec.result=start_melee_attack(actor.item_actions(),in,h);
         frame.melee.emplace_back(a,std::move(rec));
     }
@@ -808,7 +821,7 @@ struct CombatThrows::Impl final:AreaWorld {
         if(!obj.record_0)fail("the air taser object +0 names no record (no hold class 5 item was set)");
         AirTaserContext ctx;
         ctx.owner=actor.handle();
-        ctx.owner_id=s.object_ids.at(a);
+        ctx.owner_id=actor_gobj_id(a);
         ctx.owned_14=actor.byte_14()!=0;
         ctx.record=&s.database->record(*obj.record_0);
         ctx.range_3c=ctx.record->far_3c();
@@ -824,6 +837,10 @@ struct CombatThrows::Impl final:AreaWorld {
         const auto base=[this](std::uint64_t o)->std::optional<CombatThrowSession::BaseObject>{
             return s.base_object?s.base_object(o):std::nullopt;};
         AirTaserHost h;
+        if(c.net_taser)h.replicate=[this,a](std::uint8_t mode,std::uint64_t target,bool aim_view,
+                                           std::int32_t subtarget,const RootVector& point){
+            c.net_taser(a,mode,target,aim_view,subtarget,point);
+        };
         h.controller_matrix=[this,a](bool aim_view){
             const auto f=s.actors->shot_frame(a,false,aim_view);
             return AirTaserMatrix{f[0],f[1],f[2],f[3]};
@@ -845,7 +862,7 @@ struct CombatThrows::Impl final:AreaWorld {
             AirTaserObjectFacts f;
             if(const auto i=actor_of(o)){
                 auto& t=aw().actor(*i);
-                f.id_c=s.object_ids.at(*i);
+                f.id_c=actor_gobj_id(*i);
                 f.actor_4c=true;                                                           // every actor of the world is human
                 f.state_320c=t.actions().highest_action;
                 f.invulnerable_33a4=t.health().invulnerable_33a4;
@@ -914,7 +931,7 @@ struct CombatThrows::Impl final:AreaWorld {
         };
         // 0012f2b0 is o + 0xc and 00174080 a word compare: the object's +c is the id.
         h.registered=[this,base](std::uint64_t o,std::int32_t id){
-            if(const auto i=actor_of(o))return s.object_ids.at(*i)==id;
+            if(const auto i=actor_of(o))return actor_gobj_id(*i)==id;
             const auto b=base(o);
             return b&&b->id==id;
         };
@@ -977,6 +994,37 @@ struct CombatThrows::Impl final:AreaWorld {
         if(before==0)return;                                                               // 00263080's first test
         omega::air_taser_release(obj,taser_context(a,obj),taser_host(a));
         if(obj.state_8!=before)taser_event(a,"release",obj.victim_2c,obj.state_8,obj.frame_60[3],obj.shock_b4,before);
+    }
+    void receive_taser(std::size_t a,std::uint8_t mode,std::uint64_t target,bool aim_view,
+                       std::int32_t subtarget,const RootVector& point){
+        auto& obj=taser_object(a);
+        const auto ctx=taser_context(a,obj);
+        auto h=taser_host(a);
+        // 0027bb70 calls 00263080 directly for mode 2 (and mode 1/null).
+        // That release sends when the owner has +14 and multiplayer is on.
+        if(mode==2||(mode==1&&!target))omega::air_taser_release(obj,ctx,h);
+        else if(mode==1)omega::air_taser_begin_shock(obj,target,subtarget,point,ctx,h);
+        else if(mode==0)omega::air_taser_fire(obj,target,aim_view,subtarget,point,ctx,h);
+    }
+    void receive_grenade(std::size_t a,std::uint32_t target_id,const RootVector& point,float arc){
+        ActorFireRequest r;
+        r.target_id=static_cast<std::int32_t>(target_id);
+        r.point=point;r.power=arc;
+        // 0027c070 calls 00197560 directly. An accepted start on a +14
+        // owner in multiplayer queues the same replication as local input.
+        start(a,1,r);
+    }
+    void receive_star(std::size_t a,std::uint32_t target_id,const RootVector& point){
+        ActorFireRequest r;
+        r.target_id=static_cast<std::int32_t>(target_id);
+        r.point=point;
+        // 00197440 calls 00197140 directly: an accepted start on an actor
+        // whose +14 is set queues the same replication as a local request.
+        start(a,7,r);
+    }
+    void receive_melee(std::size_t a,std::uint64_t target,bool takedown){
+        if(target&&takedown&&!actor_of(target))fail("00196480: a takedown target without a hosted human actor");
+        melee(a,MeleeTarget{target,takedown});
     }
 
     // What 001cb160 does after its state step: the completion posts (001d79b0
@@ -1192,6 +1240,7 @@ CombatThrows::CombatThrows(CombatThrowSession session,CombatThrowConfig config)
 
     Impl* self=impl_.get();
     ThrowWorldHost h;
+    h.schedule_delete=m.c.schedule_projectile_delete;
     h.los=[self](const RootVector& o,const RootVector& d){return projectile_world_los(self->aw().collision(),o,d);};
     h.scan=[self](BulletHitRequest& q){
         std::vector<CombatEvent> hits;
@@ -1313,7 +1362,7 @@ void CombatThrows::bullet_blast(const BulletBlastCall& call,const BulletObjectSh
         auto& actor=m.aw().actor(m.index(call.source.object));
         r.source=BlastSource{call.source,actor.byte_14()!=0,actor.published_position()};
     }
-    r.damage=call.damage;r.kind=call.kind;r.point=call.point;r.skip_humans=call.skip_humans;
+    r.damage=call.damage;r.kind=call.kind;r.point=call.point;r.skip_humans=call.skip_humans;r.quiet=call.local;
     r.strength=call.strength;r.inner=call.inner;r.outer=call.outer;
     m.c.explode(r);   // t1 (local) 1: single player sends no network message
 }
@@ -1357,6 +1406,19 @@ std::optional<std::uint64_t> CombatThrows::projectile_by_id(std::int32_t id) con
     return std::nullopt;
 }
 void CombatThrows::air_taser_release(std::size_t actor){impl_->taser_release(actor);}
+void CombatThrows::receive_taser(std::size_t owner,std::uint8_t mode,std::uint64_t target,
+                                bool aim_view,std::int32_t subtarget,const RootVector& point){
+    impl_->receive_taser(owner,mode,target,aim_view,subtarget,point);
+}
+void CombatThrows::receive_grenade(std::size_t owner,std::uint32_t target_id,const RootVector& point,float arc){
+    impl_->receive_grenade(owner,target_id,point,arc);
+}
+void CombatThrows::receive_star(std::size_t owner,std::uint32_t target_id,const RootVector& point){
+    impl_->receive_star(owner,target_id,point);
+}
+void CombatThrows::receive_melee(std::size_t owner,std::uint64_t target,bool takedown){
+    impl_->receive_melee(owner,target,takedown);
+}
 
 bool CombatThrows::shock_to_death(std::size_t actor){
     auto& m=*impl_;
@@ -1366,6 +1428,11 @@ bool CombatThrows::shock_to_death(std::size_t actor){
     if(!(m.stuns[actor].elapsed_33bc<0.0f))return false;                        // c.olt.s +33bc, 0
     start_actor_stun(m.stuns[actor],1,1,shock_to_death_duration,stun_lethal_damage,m.stun_host(actor));   // 00184ce0, f13 = 0x461c4000
     return true;
+}
+void CombatThrows::receive_shock(std::size_t actor,std::uint8_t lethal,float duration,float value){
+    auto& m=*impl_;
+    if(actor>=m.stuns.size())fail("cNetShockMsg 00184f90: target actor outside the human world");
+    start_actor_stun(m.stuns[actor],lethal,0,duration,value,m.stun_host(actor));
 }
 void CombatThrows::add_level_fire_zone(const FireZone& zone){
     auto& m=*impl_;

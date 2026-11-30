@@ -175,7 +175,6 @@ private:
     std::unique_ptr<AgentPreviewRenderer> preview_;
     std::optional<FrontendLights> lights_;
     std::map<std::string, std::int32_t> figure_slots_;
-    std::vector<GuiVertex> figure_unique_;      // port-only scratch: each mesh vertex transformed once
     std::vector<std::uint8_t> figure_done_;
     const FrontendLights& lights();
     std::unique_ptr<WeaponDatabase> weapon_db_;

@@ -16,6 +16,14 @@
 #include <optional>
 
 namespace omega {
+// cNetNPCMsgs_DoNPCMethod 002d63e0, non-IsNPC selector 0x0e. The three
+// payload words retain their wire bits: a==0 stops head look; a!=0,b==0
+// names a GOBJ by ID (only when 0040c540 finds it); otherwise they are the
+// x/y/z float bit patterns of a point with w=1. The result is the actor's
+// transport-0 0x3d message, for its normal 001a92a0 queue, never an NPC send.
+// The caller applies the 002d63e0 role gate and supplies the live GOBJ lookup.
+std::optional<NpcAiSend> npc_remote_look_action_002d63e0(std::uint32_t a,std::uint32_t b,std::uint32_t c,
+    const std::function<bool(std::int32_t id)>& object_present);
 // The cNetHuman's aim fields (+1e0 and +1e4 set); +21 is the +1e4 block's ready byte.
 struct NpcRemoteAim {
     bool aiming_20{},firing_21{};
@@ -98,14 +106,13 @@ bool npc_remote_fire_gate(std::uint16_t maximum,std::uint16_t& current,bool& res
 // 134lt11 (research/NET_INLEVEL.md, "The NPC ownership transfer"): cNetworkTransferNpc (0x2e0 bytes, DWARF
 // types\cNetworkTransferNpc.h), the payload at +30 of cNPC::GetCopyMsg 00158350's 0x310 cNetCopyMsg (vtable 004de110).
 // PORT-ONLY boundary: the port's AI component is not a byte block, so these two functions read and write its named
-// fields at the original's offsets. Everything else keeps the original's byte layout:
-//   +000 cNpcTransfer (0xf0)            controller +60..+14f (a raw quadword copy; +f8 / +fc and +142..+14f are
-//                                       padding, +144 reportToHitThreshold is read by no ported code: packed 0)
+// fields at the original's offsets, including retained bytes in the raw-copy ranges:
+//   +000 cNpcTransfer (0xf0)            controller +60..+14f (includes +144 reportToHitThreshold, initially 2.0)
 //   +0f0 cAiTransfer (0x14)             controller +44..+57 (state machine +44 / +48 / +4c / +50, team +54)
 //   +110 cAiTargetTransfer (0x30)       the cAITarget +1ac: +00 last seen, +10 / +14 the view cone, +18 the node
 //                                       group, +1c the priority, +20 / +21 the flag bytes (+22..+2f padding)
-//   +140 cPathNavigatorTransfer (0x70)  the path follower +1b0: +00 / +10 / +20 vectors, +30 pathSaveDestination
-//                                       (written by no ported code: packed 0), +40..+5c, +60 the flag byte
+//   +140 cPathNavigatorTransfer (0x70)  the path follower +1b0: +00 / +10 / +20 / +30 vectors, +40..+5c,
+//                                       +60 the flag byte and +61..+6f retained bytes
 //   +1b0 cPathTransfer (0x20)           the follower's +74 cPath: +00 the destination, +10 its node, +14 / +18 the
 //                                       first and last node (00161610 takes them from the node list when it has one)
 //   +1d0 targetGobjId                   the cAITarget's +40 handle's ID (-1 when null or stale)
@@ -125,11 +132,12 @@ struct NpcTransferLink {
 };
 // 00148b50 (npc_8.c): the sender's Get. A follower without a cPath first gets one (0x30, cPath_ctor 00161930 with
 // its +78), as the original does; a buffer whose +0 no route has written is packed as zero (PORT-ONLY: the original
-// copies the heap block's bytes). The bytes not listed above keep `out`'s content (the message constructor's).
+// copies the heap block's bytes). Awareness assignment preserves destination padding; missing slots write only
+// their invalid ID. Navigator fields are read after the target callback, as in retail.
 void npc_transfer_get_00148b50(NpcTransferBytes& out,NpcAiComponent& c,const NpcPerception& p,const NpcTransferLink& link);
 // 001489d0 (npc_8.c): the receiver's Put: cNpcTransfer, 0016efe0, 0016e890 (+40 from the ID, then each live
 // awareness record pushed to the front of +30, so their order reverses), 001613e0, the cPath (0x30) when missing,
-// then 001614c0: the 0x20 copy, the node array (+24 * 4) when missing and, with +14 >= 0, cPathSystem_RestorePath
+// then 001614c0: the 0x20 copy (including retained +1c), the node array (+24 * 4) when missing and, with +14 >= 0, cPathSystem_RestorePath
 // 0015f3d0(the route manager, +14, +18, path) (npc_route_rebuild; a null manager throws).
 void npc_transfer_put_001489d0(const NpcTransferBytes& in,NpcAiComponent& c,NpcPerception& p,const NpcTransferLink& link,
     NpcRouteManager* routes);

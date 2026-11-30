@@ -26,6 +26,22 @@
 
 namespace omega {
 
+void PreparedObjectCulls::reset(std::size_t count) {
+    entries_.assign(count, {});
+}
+
+void PreparedObjectCulls::prepare(WorkerPool& pool, std::size_t count,
+                                const std::function<std::optional<ObjectCull>(std::size_t)>& evaluate) {
+    reset(count);
+    pool.for_each(count, [&](std::size_t index) {
+        try {
+            entries_[index].value = evaluate(index);
+        } catch (...) {
+            entries_[index].error = std::current_exception();
+        }
+    });
+}
+
 #if OMEGA_MESH_NEON
 namespace {
 bool mesh_neon_mode() {
@@ -312,6 +328,22 @@ void prepare_particle_groups(WorkerPool& pool, std::vector<ParticleGroup>& group
         if (it.sprite_error) std::rethrow_exception(it.sprite_error);
         if (it.sprites) it.group->sprites.push_back(std::move(*it.sprites));
     }
+}
+
+std::vector<particle::ParticleSpriteBatch> take_particle_sprites(std::vector<ParticleGroup>& groups) {
+    std::vector<particle::ParticleSpriteBatch> sprites;
+    std::size_t count = 0;
+    for (const auto& group : groups) {
+        if (group.sprites.size() > sprites.max_size() - count)
+            throw std::length_error("take_particle_sprites: too many batches");
+        count += group.sprites.size();
+    }
+    sprites.reserve(count);
+    for (auto& group : groups) {
+        for (auto& batch : group.sprites) sprites.push_back(std::move(batch));
+        group.sprites.clear();
+    }
+    return sprites;
 }
 
 std::vector<particle::ParticleSpriteBatch> prepare_particle_sprites(WorkerPool& pool,
@@ -726,4 +758,3 @@ void append_actor_pieces(WorkerPool& pool, Mesh& mesh, std::span<const Mesh* con
 }
 
 }  // namespace omega
-

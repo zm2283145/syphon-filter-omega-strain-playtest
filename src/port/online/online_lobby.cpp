@@ -6,20 +6,28 @@
 namespace omega::online {
 
 bool OnlineLobby::start() {
+    // PORT-ONLY (134p5n1): each step is traced (net_trace: the PS5 log), so a hang names its step.
+    net_trace("start: connecting to " + options_.server + " (timeout " + std::to_string(options_.timeout_ms) + " ms)");
     end();
     error_.clear();
     if (!client_.connect(options_.server, &error_, options_.timeout_ms)) {
         if (error_.empty()) error_ = "cannot connect to " + options_.server;
+        net_trace("start: connect failed: " + error_);
         return false;
     }
+    net_trace("start: connected");
     if (options_.hello) {
         client_.hello(options_.platform, options_.build, options_.caps);
         if (options_.mod_report) client_.send_ext(ext::ModReport, encode_mod_report(options_.mod_report()));
+        net_trace("start: hello sent");
     }
     // 0044c620: SessionBegin's MessageID is the lobby's serial; 00446d00 copies the response's SessionKey (+15) to
     // lobby +2429 and tests its status (+2c).
     client_.send_medius(mid::SessionBegin, request::session_begin("sb" + std::to_string(++message_serial_)));
+    net_trace("start: SessionBegin sent, waiting for its response");
     const auto r = client_.wait_for(mid::SessionBeginResponse, options_.timeout_ms);
+    net_trace(r ? "start: SessionBegin response (" + std::to_string(r->body.size()) + " bytes)"
+                : "start: no SessionBegin response (" + (client_.connected() ? std::string("timed out, still connected") : std::string("connection closed")) + ")");
     if (!r || r->body.size() < msize::SessionBeginResponse) {
         error_ = "no SessionBegin response from " + options_.server;
         client_.disconnect();
@@ -34,7 +42,10 @@ bool OnlineLobby::start() {
     // 133on1: SFOLobby_Authenticate 0044d510 ends with 0044d3d0: SetLocalizationParams (163) waited for its answer
     // (164, 00445f40); no answer is error 2, a status other than 0 error 1 (either fails the connect).
     client_.send_medius(mid::SetLocalizationParams, request::set_localization(session_key_));
+    net_trace("start: SetLocalizationParams sent, waiting for its response");
     const auto loc = client_.wait_for(mid::SetLocalizationParamsResponse, options_.timeout_ms);
+    net_trace(loc ? "start: SetLocalizationParams response (" + std::to_string(loc->body.size()) + " bytes)"
+                  : "start: no SetLocalizationParams response (" + (client_.connected() ? std::string("timed out, still connected") : std::string("connection closed")) + ")");
     if (!loc || loc->body.size() < msize::SetLocalizationParamsResponse ||
         get_i32(loc->body, kStatusOffset) != status::Success) {
         error_ = !loc ? "no SetLocalizationParams response from " + options_.server
@@ -44,6 +55,7 @@ bool OnlineLobby::start() {
         return false;
     }
     started_ = true;
+    net_trace("start: done");
     return true;
 }
 

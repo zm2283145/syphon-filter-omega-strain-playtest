@@ -12,7 +12,7 @@
 // at +70 (vtable 004dad90), runs 001811c0, and limits each boom point with the
 // sweep 0020d680. The shake amplitude +b20 (the tremor manager's 002726f0,
 // tremor.hpp) draws its random offsets from the game random 00127dd0; the
-// delayed shake curve +b58 is hosted only at rest.
+// delayed shake curve +b58 counts down +b90 and fades using duration +b94.
 // Below 1.1170107 rad the zoom body +170 (camera_zoom.hpp) supplies the field
 // of view; its gather and sweep are host services.
 #include "camera_curves.hpp"
@@ -41,7 +41,8 @@ struct CameraRigState {
     AnimationVectorCurveState boom_9d0;      // damping 15
     CameraScalarCurve fov_a90;               // damping 15, retimed to 0.15 each update
     CameraScalarCurve shake_b20;             // amplitude (002726f0 target, 0.35 s)
-    CameraScalarCurve shake_b58;             // delayed amplitude (0017dea0); only rest is hosted
+    CameraScalarCurve shake_b58;             // delayed amplitude (0017dea0)
+    float shake_delay_b90{},shake_fade_b94{}; // pulse countdown and fade duration
     AnimationVectorCurveState shake_ba0;     // retimed to 0.01 each update
     RootVector target_orientation_ad0{0,0,0,1};
     RootVector target_pivot_ae0{0,0,0,1};
@@ -89,7 +90,7 @@ struct CameraCollisionHost {
 // (0017c540: 0020d3e0 on the transform just sent, then 001811c0 on the zoom
 // query, and the field of view +178 replaces +c64 below). A positive shake
 // amplitude (+b20 + +b58) draws two game randoms (00127dd0, `random`, required
-// then); a non-zero +b58 is not hosted.
+// then).
 void update_camera_rig(CameraRigState&, float elapsed, const CameraCollisionHost* host = nullptr,
     const CameraZoomHost* zoom = nullptr, const std::function<std::uint32_t()>* random = nullptr);
 // 0017dd20: the rotation rows of the Euler angles (x, y, z) (+3c = 1 and the

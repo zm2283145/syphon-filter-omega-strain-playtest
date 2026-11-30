@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -87,6 +88,9 @@ public:
     bool set_accepted_policy(std::uint32_t id, std::uint32_t version);
     const std::vector<Account>& accounts() const { return accounts_; }
 
+    bool erase(std::uint32_t id);
+    const std::set<std::uint32_t>& deleted_ids() const { return deleted_ids_; }
+
     static bool valid_name(std::string_view name);
     static bool valid_password(std::string_view password);
 
@@ -100,6 +104,7 @@ private:
     std::uint64_t backup_interval_ = 0;
     std::vector<Account> accounts_;
     std::uint32_t next_id_ = 1;
+    std::set<std::uint32_t> deleted_ids_;
 };
 
 }  // namespace omega::online

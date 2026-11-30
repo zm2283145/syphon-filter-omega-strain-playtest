@@ -6,7 +6,8 @@
 namespace omega {
 // Teleport Message handler 001bc4b0 arithmetic (ACTOR_TELEPORT.md §2). The
 // owning actor applies these to its roots, model anchors and other fields.
-// Every result is checked: nonfinite or subnormal arithmetic throws.
+// Translation uses VU signed-zero flushing for denormal operands/results;
+// nonfinite values throw. Rotation still rejects unsupported subnormals.
 enum class ActorTeleportMode : std::uint8_t {
     translate=0,   // row 3 is the target flor position
     rotate=1,      // rows 0-2 are the absolute rotation

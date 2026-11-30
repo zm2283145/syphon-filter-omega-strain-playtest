@@ -132,6 +132,9 @@ std::unique_ptr<SoloActorSimulation> ActorWorld::make(std::size_t index,const So
         water_.get(),water_actors_.get(),default_water_sink_.get()};
     std::unique_ptr<SoloActorSimulation> actor(new SoloActorSimulation(link,config,animation,std::move(tuning),initial,controller,present));
     actor->set_movement_world(movement_.get());
+    actor->set_human_flag_sink([this,index](std::uint8_t selector,std::uint8_t value){
+        if(human_flag_sink_)human_flag_sink_(index,selector,value);
+    });
     if(step_dt_)actor->set_step_dt(*step_dt_);
     actor->set_actor_peers([this](std::uint64_t h)->SoloActorSimulation*{
         if(h<SoloCollisionWorld::actor_handle||h-SoloCollisionWorld::actor_handle>=actors_.size())return nullptr;
@@ -186,6 +189,10 @@ void ActorWorld::set_carry_hooks(SoloActorSimulation::CarryHooks hooks){carry_ho
 std::size_t ActorWorld::size() const{return actors_.size();}
 SoloActorSimulation& ActorWorld::actor(std::size_t index){return *actors_.at(index);}
 const SoloActorSimulation& ActorWorld::actor(std::size_t index) const{return *actors_.at(index);}
+std::uint64_t ActorWorld::incarnation(std::size_t index) const{
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(serials_.at(index)))<<32)|
+        static_cast<std::uint32_t>(index+1);
+}
 const SoloCollisionWorld& ActorWorld::collision() const{return *world_;}
 void ActorWorld::set_collision_owner(std::uint64_t handle,const CollisionMatrix& matrix){
     const auto prior=world_->owner(handle);

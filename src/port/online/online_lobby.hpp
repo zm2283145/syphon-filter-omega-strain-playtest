@@ -46,6 +46,12 @@ public:
     explicit OnlineLobby(Options options) : options_(std::move(options)) {}
 
     const Options& options() const { return options_; }
+    // PORT-ONLY profile choice on ONLINECN, before a TCP session exists.
+    bool set_server(std::string server) {
+        if (session() || server.empty()) return false;
+        options_.server = std::move(server);
+        return true;
+    }
     // 002ca710's stand-in: connect, hello and SessionBegin. False (and last_error) on any failure.
     bool start();
     void end();  // 00429500(0)

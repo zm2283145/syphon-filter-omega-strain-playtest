@@ -60,6 +60,7 @@ bool AccountStore::valid_password(std::string_view password) {
 void AccountStore::load() {
     accounts_.clear();
     next_id_ = 1;
+    deleted_ids_.clear();
     if (file_.empty() || !std::filesystem::exists(file_)) return;
     std::ifstream in(file_, std::ios::binary);
     if (!in) throw std::runtime_error("accounts: cannot read " + file_.string());
@@ -68,6 +69,14 @@ void AccountStore::load() {
     while (std::getline(in, line)) {
         ++number;
         if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("# deleted-id ", 0) == 0) {
+            const auto text = line.substr(13);
+            if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) throw std::runtime_error("accounts: invalid deleted id");
+            const auto value = std::stoull(text);
+            if (!value || value >= UINT32_MAX) throw std::runtime_error("accounts: invalid deleted id");
+            deleted_ids_.insert(static_cast<std::uint32_t>(value));
+            next_id_ = std::max(next_id_, static_cast<std::uint32_t>(value + 1));
+        }
         if (line.empty() || line[0] == '#') continue;
         const auto f = split_tabs(line, 11);
         if (f.size() != 11 || f[0] != "account")
@@ -94,6 +103,7 @@ void AccountStore::load() {
         next_id_ = std::max(next_id_, a.id + 1);
         accounts_.push_back(std::move(a));
     }
+    std::erase_if(accounts_, [this](const Account& a) { return deleted_ids_.contains(a.id); });
 }
 
 void AccountStore::save() const {
@@ -101,11 +111,19 @@ void AccountStore::save() const {
     std::ostringstream out;
     out << "# omega_server accounts (PORT-ONLY). Passwords are salted PBKDF2-HMAC-SHA-256 digests.\n";
     out << "# account\tid\tname\tsalt\tdigest\titerations\tadmin\tban_until\tcreated\taccepted_policy\tban_reason\n";
+    for (const auto id : deleted_ids_) out << "# deleted-id " << id << '\n';
     for (const auto& a : accounts_)
         out << "account\t" << a.id << '\t' << a.name << '\t' << a.salt_hex << '\t' << a.digest_hex << '\t'
             << a.iterations << '\t' << (a.admin ? 1 : 0) << '\t' << a.ban_until << '\t' << a.created << '\t'
             << a.accepted_policy << '\t' << one_line(a.ban_reason) << '\n';
     write_file_atomic(file_, out.str(), backups_, backup_interval_);
+}
+
+bool AccountStore::erase(std::uint32_t id) {
+    if (!find(id)) return false;
+    deleted_ids_.insert(id);
+    std::erase_if(accounts_, [id](const Account& a) { return a.id == id; });
+    return true;
 }
 
 void AccountStore::hash_into(Account& a, std::string_view password) const {
@@ -139,6 +157,7 @@ CreateResult AccountStore::create_with_digest(std::string_view name, const HashP
                                               std::uint32_t* id_out) {
     if (!valid_name(name)) return CreateResult::BadName;
     if (find(name)) return CreateResult::NameTaken;  // (taken while the digest was computed)
+    if (next_id_ == UINT32_MAX || digest.size() != 32) return CreateResult::BadName;
     Account a;
     a.id = next_id_++;
     a.name = std::string(name);

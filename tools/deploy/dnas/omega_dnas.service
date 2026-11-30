@@ -1,0 +1,16 @@
+[Unit]
+Description=Omega Strain DNASrep companion
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/omega-dnas-service start
+ExecStop=/usr/local/sbin/omega-dnas-service stop
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

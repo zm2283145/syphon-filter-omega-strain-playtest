@@ -21,7 +21,7 @@ BlastRequest projectile_blast_request(const ProjectileBlastCall& c,std::optional
     if(c.owner.object!=0&&(!owner||!(owner->handle==c.owner)))fail("the blast source does not match the projectile's owner");
     if(c.owner.object==0&&owner)fail("a null blast source with source fields");
     BlastRequest r;
-    r.source=owner;r.damage=c.damage;r.kind=true;r.point=c.point;r.skip_humans=false;
+    r.source=owner;r.damage=c.damage;r.kind=true;r.point=c.point;r.skip_humans=false;r.quiet=true;
     r.strength=c.strength;r.inner=c.inner;r.outer=c.outer;
     return r;
 }
@@ -60,7 +60,17 @@ ThrowWorldFrame ThrowWorld::update(float dt){
         const auto& record=db_.record(item.projectile.record_120);
         if(record.hold_class_f0()==7&&!config_.scan_aim_view_byte)fail("a hold-7 projectile needs the scan request's +d byte");
         auto step=update_thrown_projectile(item.projectile,dt,config_.gravity,record,ph,config_.scan_aim_view_byte.value_or(false));
-        for(auto& e:step.events)out.projectile_events.emplace_back(item.projectile.object,std::move(e));
+        for(auto& e:step.events){
+            if(e.kind==ThrownProjectileEvent::Kind::retire&&host_.schedule_delete){
+                retired_->push_back(item);
+                const auto object=item.projectile.object;
+                host_.schedule_delete(e.amount,[weak=std::weak_ptr(retired_),object]{
+                    if(const auto retired=weak.lock())
+                        std::erase_if(*retired,[object](const ThrownItem& t){return t.projectile.object==object;});
+                });
+            }
+            out.projectile_events.emplace_back(item.projectile.object,std::move(e));
+        }
         if(step.detonated)out.detonated.push_back(item.projectile.object);
     }
     std::erase_if(projectiles_,[](const ThrownItem& t){return t.projectile.motion.retired;});
@@ -75,6 +85,17 @@ ThrowWorldFrame ThrowWorld::update(float dt){
     std::erase_if(areas_,[](const AreaEffect& a){return a.done_d4;});
     areas_.insert(areas_.end(),created.begin(),created.end());
     return out;
+}
+
+const ThrownProjectile* ThrowWorld::sound_projectile(std::uint32_t id) const{
+    for(const auto* list:{&projectiles_,static_cast<const std::vector<ThrownItem>*>(retired_.get())})
+        for(const auto& item:*list)if(static_cast<std::uint32_t>(item.projectile.id_c)==id)return &item.projectile;
+    return nullptr;
+}
+const ThrownProjectile* ThrowWorld::sound_projectile_object(std::uint64_t object) const{
+    for(const auto* list:{&projectiles_,static_cast<const std::vector<ThrownItem>*>(retired_.get())})
+        for(const auto& item:*list)if(item.projectile.object==object)return &item.projectile;
+    return nullptr;
 }
 
 ThrowWorldFrame ThrowWorld::finish_areas(){

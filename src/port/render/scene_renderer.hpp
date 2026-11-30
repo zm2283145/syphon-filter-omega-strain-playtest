@@ -13,10 +13,12 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 namespace omega {
+class WorkerPool;
 
 // Explicit view (e.g. the native game camera): eye, forward and up vectors in
 // world space and the vertical half angle of the perspective projection.
@@ -193,7 +195,8 @@ public:
     // coordinates. Absent entries draw unshifted.
     void set_surface_uv_offsets(std::vector<std::array<float, 2>> offsets) { surface_uv_offsets_ = std::move(offsets); }
     // Images for overlay materials (by material texture index); empty = untextured.
-    void set_overlay_textures(const std::vector<Texture>& textures);
+    // Optional synchronous pure-compute pool; GPU work stays on the calling thread.
+    void set_overlay_textures(const std::vector<Texture>& textures, WorkerPool* workers = nullptr);
     // Images of the type-3 shadow projector slots (ShadowPassSlot::texture),
     // stored with their raw GS alpha byte when the decode kept one.
     void set_projector_textures(const std::vector<Texture>& textures);
@@ -378,10 +381,10 @@ private:
     // The CPU-side sources reset_device re-uploads (shared-display renderers).
     const std::vector<Texture>* textures_source_{};
     const std::vector<Texture>* overlay_source_{};
-#if defined(OMEGA_PS5)
-    // Port-only (132ps5d, research/PS5.md "Overlay images"): the GPU textures of the last set_overlay_textures, by a
-    // digest of the uploaded image, reused by the next call for an equal image.
-    std::map<std::uint64_t, Ptr<gfx::Texture>> overlay_cache_;
+#if defined(OMEGA_PS5) || defined(__vita__)
+    // Only the last overlay list is retained; no CPU image copies or historical GPU textures.
+    using OverlayTextureKey = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, bool, std::uint64_t>;
+    std::map<OverlayTextureKey, Ptr<gfx::Texture>> overlay_cache_;
 #endif
     const std::vector<Texture>* projector_source_{};
     std::vector<MeshVertex> collision_points_;

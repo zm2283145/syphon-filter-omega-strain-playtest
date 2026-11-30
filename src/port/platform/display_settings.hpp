@@ -37,6 +37,8 @@
 //                                  enhanced 60 Hz gameplay; front-end/menu timing remains the native 60 Hz
 //   resolution=native|window        issue #4: native 640 x 448 picture density (default), or the window's client
 //                                  resolution times render_scale
+//   vita_performance=0|1            Vita-only reduced rendering: no dynamic shadows/projected blood, heat haze
+//                                  or light coronas; default 0. Physics, AI, lighting and gameplay timing stay intact.
 // Most are presentation-only. gameplay_fps intentionally selects the original gameplay step or the enhanced one.
 
 #include "frame_fit.hpp"
@@ -75,6 +77,7 @@ struct DisplaySettings {
     PcRenderer renderer = PcRenderer::d3d11;  // 132vk1
     GameplayFrameRate gameplay_fps = GameplayFrameRate::native;
     InternalResolution resolution = InternalResolution::native;
+    bool vita_performance = false;
 };
 
 // Throws on a malformed value (the message names the key).

@@ -58,17 +58,25 @@ void CombatWorld::reset_inventory(std::size_t i,bool with_object){
     check_events(events);
 }
 
+void CombatWorld::add_default_inventory_object(std::size_t i){
+    if(i>=inventories_.size())throw std::runtime_error("Combat world: no inventory to promote");
+    std::vector<WeaponInventoryEvent> events;
+    inventory_ops(i,false,events,false).add_default_object();
+    check_events(events);
+}
+
 WeaponInventory& CombatWorld::inventory(std::size_t actor){return inventories_.at(actor);}
 const WeaponInventory& CombatWorld::inventory(std::size_t actor) const{return inventories_.at(actor);}
 WeaponAimState& CombatWorld::aim(std::size_t actor){return aims_.at(actor);}
 
-WeaponInventoryOps CombatWorld::inventory_ops(std::size_t actor,bool increased_ammo,std::vector<WeaponInventoryEvent>& events){
+WeaponInventoryOps CombatWorld::inventory_ops(std::size_t actor,bool increased_ammo,std::vector<WeaponInventoryEvent>& events,
+                                               bool send_network){
     auto& host=inventory_hosts_.at(actor);
-    host=inventory_host(actor,increased_ammo);
+    host=inventory_host(actor,increased_ammo,send_network);
     return WeaponInventoryOps(inventories_.at(actor),db_,host,events);
 }
 
-WeaponInventoryHost CombatWorld::inventory_host(std::size_t actor,bool increased_ammo){
+WeaponInventoryHost CombatWorld::inventory_host(std::size_t actor,bool increased_ammo,bool send_network){
     WeaponInventoryHost host;host.player=actors_.player(actor);host.byte_14=actors_.byte_14(actor);host.increased_ammo=increased_ammo;
     // actor +60 +2410: models are attached only from record +13c, a runtime
     // resource the native loader leaves 0 without the weapon model library
@@ -79,6 +87,8 @@ WeaponInventoryHost CombatWorld::inventory_host(std::size_t actor,bool increased
         host.apply=[this,actor](const WeaponInventoryEvent& e){apply_event(actor,e);};
     }else host.attached=[](std::uint8_t){return false;};
     host.position_c0=[this,actor]{return actors_.eye_c0(actor,-1);};
+    if(send_network&&inventory_network_&&host.player)
+        host.network=[this,actor](std::uint8_t op,std::uint8_t slot,std::int32_t value){inventory_network_(actor,op,slot,value);};
     return host;
 }
 
@@ -191,7 +201,7 @@ WeaponDischargeHost CombatWorld::discharge_host(std::size_t actor,std::vector<Co
         effects_.launch(ObjectWeakHandle{actors_.object(actor),actors_.object_id(actor)},r,point,arc);};
     if(air_taser_.fire)h.air_taser=[this,actor](std::uint64_t target,bool aim_view,std::int32_t subtarget){
         return air_taser_.fire(actor,target,aim_view,subtarget);};
-    h.player=actors_.player(actor);h.ai=!h.player;h.byte_14=actors_.byte_14(actor);
+    h.player=actors_.player(actor);h.ai=actors_.npc(actor);h.byte_14=actors_.byte_14(actor);h.multiplayer=multiplayer_;
     return h;
 }
 
@@ -206,6 +216,7 @@ std::uint64_t CombatWorld::request_bullet(const ShotRequest& r,const BulletObjec
 
 BulletPoolHost CombatWorld::pool_host(std::vector<CombatEvent>& events){
     BulletPoolHost h;
+    h.tracer=tracers_;
     h.static_hit=[this](const RootVector& s,const RootVector& d,std::uint64_t x){return actors_.static_hit(s,d,x);};
     h.static_material=[this](const BulletStaticHit& hit){return actors_.static_material(hit);};
     h.object_id=[this](std::uint64_t o){

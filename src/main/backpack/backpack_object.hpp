@@ -232,13 +232,12 @@ void backpack_object_hide(WeaponBackpack& bp,std::vector<BackpackObjectEvent>& e
 // box +94 = bp +c).
 void backpack_object_turn_on(WeaponBackpack& bp,std::uint32_t bp_address,BackpackTransform& transform,
     const BackpackDropActor& actor,const BackpackObjectHost& host,std::vector<BackpackObjectEvent>& events);
-// 002561d0(bp, m, 1) (the constructor's and 001a3250's placement): the
-// transform's vt+c 00131c10 (+10..+4f = m), the region (00224ac0, else
-// 002248a0) into +2f8 and +2f4, the downward line of sight (003c9e30 /
-// 003caa50 vt+c / 003c9d60) with the lift attach, then 00171050 when +2fc is
-// set.
+// 002561d0(bp, m, drop): both flags copy the matrix through the transform's
+// virtual +c (00131c10) and update an existing box. Only drop=1 (constructor
+// and 001a3250) selects a region, tests downward LOS and attaches a lift rider.
+// 001a3200 calls with drop=0 every eligible human frame.
 void backpack_object_place(WeaponBackpack& bp,std::uint32_t bp_address,BackpackTransform& t,const std::array<float,16>& m,
-    const BackpackObjectHost& host,std::vector<BackpackObjectEvent>& events);
+    const BackpackObjectHost& host,std::vector<BackpackObjectEvent>& events,bool drop=true);
 // The backpack's vt+a8 00256670(bp, v) (the lift's rider pass with s3 = 0):
 // 003cdbe0 -> the transform's vt+24 001bc330: +40.xyz += v.xyz (vadd.xyz,
 // w kept; no transform: nothing), then 00171050(*004ffbd0, +2fc, bp, 0)

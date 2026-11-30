@@ -1,13 +1,101 @@
-"""Port-only (checkpoint 132vt1, research/VITA.md "Packaging"): draws the PS Vita LiveArea images of the native
-port's .vpk files (icon0 128x128, bg 840x500, startup 280x158, 8-bit palette PNGs as the Vita requires) and the
-LiveArea template.xml. Everything is drawn here from a small built-in 5x7 font: no disc-derived art.
+"""Prepare Vita LiveArea artwork and the compatible a1 template.
 
-Usage: python tools/vita_livearea.py --out DIR --title "OMEGA STRAIN" --subtitle "NATIVE PORT"
+App artwork is validated and copied with --artwork DIR; helper apps retain generated labels.
+--convert-ps5 DIR converts the approved PS5 icon and illustrated pic0.dds into the three Vita images.
+Conversion alone requires Pillow; normal packaging and validation use only the Python standard library.
 """
 import argparse
 import os
 import struct
 import zlib
+from pathlib import Path
+
+IMAGE_SIZES = {'icon0.png': (128, 128), 'bg.png': (840, 500), 'startup.png': (280, 158)}
+PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
+IDAT_CHUNK_BYTES = 65536
+
+
+def png_chunk(kind, data):
+    body = kind + data
+    return struct.pack('>I', len(data)) + body + struct.pack('>I', zlib.crc32(body) & 0xffffffff)
+
+
+def write_indexed_png(path, width, height, pixels, palette):
+    if len(pixels) != width * height or len(palette) != 768:
+        raise ValueError('LiveArea PNG needs one byte per pixel and a 256-colour RGB palette')
+    raw = b''.join(b'\0' + pixels[y * width:(y + 1) * width] for y in range(height))
+    data = PNG_SIGNATURE
+    data += png_chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 3, 0, 0, 0))
+    data += png_chunk(b'PLTE', palette)
+    compressed = zlib.compress(raw, 9)
+    for offset in range(0, len(compressed), IDAT_CHUNK_BYTES):
+        data += png_chunk(b'IDAT', compressed[offset:offset + IDAT_CHUNK_BYTES])
+    data += png_chunk(b'IEND', b'')
+    Path(path).write_bytes(data)
+
+
+def validate_livearea_png(path, size):
+    """Match goldenballoon-vita's opaque, 8-bit indexed, non-interlaced LiveArea images."""
+    data = Path(path).read_bytes()
+    if not data.startswith(PNG_SIGNATURE):
+        raise ValueError(f'{path}: not a PNG')
+    chunks = []
+    offset = len(PNG_SIGNATURE)
+    while offset < len(data):
+        if len(data) - offset < 12:
+            raise ValueError(f'{path}: truncated PNG chunk')
+        length, = struct.unpack_from('>I', data, offset)
+        end = offset + 12 + length
+        if end > len(data):
+            raise ValueError(f'{path}: truncated PNG payload')
+        kind = data[offset + 4:offset + 8]
+        payload = data[offset + 8:offset + 8 + length]
+        crc, = struct.unpack_from('>I', data, end - 4)
+        if crc != zlib.crc32(kind + payload) & 0xffffffff:
+            raise ValueError(f'{path}: PNG CRC mismatch')
+        chunks.append((kind, payload))
+        offset = end
+    kinds = [kind for kind, _ in chunks]
+    if (len(kinds) < 4 or kinds[:2] != [b'IHDR', b'PLTE'] or kinds[-1] != b'IEND'
+            or any(kind != b'IDAT' for kind in kinds[2:-1])):
+        raise ValueError(f'{path}: expected only IHDR, PLTE, IDAT and IEND (no transparency or extra metadata)')
+    if len(chunks[0][1]) != 13:
+        raise ValueError(f'{path}: invalid PNG header')
+    header = struct.unpack('>IIBBBBB', chunks[0][1])
+    if header != (*size, 8, 3, 0, 0, 0):
+        raise ValueError(f'{path}: expected {size[0]}x{size[1]}, 8-bit indexed, non-interlaced PNG; got {header}')
+    if len(chunks[1][1]) != 768 or chunks[-1][1]:
+        raise ValueError(f'{path}: expected a 256-colour palette and an empty IEND')
+    if any(not payload or len(payload) > IDAT_CHUNK_BYTES for _, payload in chunks[2:-1]):
+        raise ValueError(f'{path}: IDAT chunks must contain 1..65536 bytes')
+    width, height = size
+    expected_bytes = (width + 1) * height
+    decoder = zlib.decompressobj()
+    compressed = b''.join(payload for kind, payload in chunks if kind == b'IDAT')
+    try:
+        pixels = decoder.decompress(compressed, expected_bytes + 1)
+    except zlib.error as error:
+        raise ValueError(f'{path}: invalid PNG image data') from error
+    if (not decoder.eof or decoder.unused_data or decoder.unconsumed_tail or len(pixels) != expected_bytes
+            or any(pixels[y * (width + 1)] > 4 for y in range(height))):
+        raise ValueError(f'{path}: invalid PNG scanlines')
+    return data
+
+
+def convert_ps5_artwork(source, output):
+    from PIL import Image as PillowImage, ImageOps
+
+    for name, size in IMAGE_SIZES.items():
+        original = Path(source) / ('icon0.png' if name == 'icon0.png' else 'pic0.dds')
+        with PillowImage.open(original) as image:
+            rgba = image.convert('RGBA')
+            opaque = PillowImage.new('RGBA', rgba.size, (*PALETTE[0], 255))
+            opaque.alpha_composite(rgba)
+            fitted = ImageOps.fit(opaque.convert('RGB'), size, method=PillowImage.Resampling.LANCZOS)
+            indexed = fitted.quantize(colors=256, method=PillowImage.Quantize.MEDIANCUT)
+            path = Path(output) / name
+            write_indexed_png(path, *size, indexed.tobytes(), bytes(indexed.getpalette()))
+            validate_livearea_png(path, size)
 
 FONT = {
     'A': ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
@@ -78,17 +166,8 @@ class Image:
             x += 6 * scale
 
     def png(self, path):
-        def chunk(kind, data):
-            body = kind + data
-            return struct.pack('>I', len(data)) + body + struct.pack('>I', zlib.crc32(body) & 0xffffffff)
-        raw = b''.join(b'\0' + bytes(self.pixels[y * self.width:(y + 1) * self.width]) for y in range(self.height))
-        data = b'\x89PNG\r\n\x1a\n'
-        data += chunk(b'IHDR', struct.pack('>IIBBBBB', self.width, self.height, 8, 3, 0, 0, 0))
-        data += chunk(b'PLTE', b''.join(bytes(c) for c in PALETTE))
-        data += chunk(b'IDAT', zlib.compress(raw, 9))
-        data += chunk(b'IEND', b'')
-        with open(path, 'wb') as f:
-            f.write(data)
+        palette = b''.join(bytes(c) for c in PALETTE).ljust(768, b'\0')
+        write_indexed_png(path, self.width, self.height, bytes(self.pixels), palette)
 
 
 def scale_for(image_width, string, fraction):
@@ -125,13 +204,26 @@ TEMPLATE = """<?xml version="1.0" encoding="utf-8"?>
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', required=True)
-    parser.add_argument('--title', required=True)
-    parser.add_argument('--subtitle', required=True)
+    parser.add_argument('--title', default='OMEGA STRAIN')
+    parser.add_argument('--subtitle', default='NATIVE PORT')
+    artwork = parser.add_mutually_exclusive_group()
+    artwork.add_argument('--artwork', help='copy and validate the three approved Vita PNGs from this directory')
+    artwork.add_argument('--convert-ps5', help='convert PS5 shell art into the three Vita PNGs (requires Pillow)')
     args = parser.parse_args()
+    images = []
+    if args.artwork:
+        images = [(name, validate_livearea_png(Path(args.artwork) / name, size))
+                  for name, size in IMAGE_SIZES.items()]
     os.makedirs(args.out, exist_ok=True)
-    draw(128, 128, args.title, args.subtitle).png(os.path.join(args.out, 'icon0.png'))
-    draw(840, 500, args.title, args.subtitle).png(os.path.join(args.out, 'bg.png'))
-    draw(280, 158, args.title, args.subtitle).png(os.path.join(args.out, 'startup.png'))
+    if args.convert_ps5:
+        convert_ps5_artwork(args.convert_ps5, args.out)
+        return
+    if images:
+        for name, data in images:
+            (Path(args.out) / name).write_bytes(data)
+    else:
+        for name, size in IMAGE_SIZES.items():
+            draw(*size, args.title, args.subtitle).png(os.path.join(args.out, name))
     with open(os.path.join(args.out, 'template.xml'), 'w', encoding='utf-8', newline='\n') as f:
         f.write(TEMPLATE)
 

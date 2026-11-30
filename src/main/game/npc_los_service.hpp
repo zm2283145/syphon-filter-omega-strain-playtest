@@ -28,6 +28,7 @@
 // The geometric query itself is the host's (NpcLosTrace): the native world
 // LOS host (world_los.hpp trace_world_los) answers it in play.
 #include "animation_root.hpp"
+#include "collision_triangles.hpp"
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -38,11 +39,15 @@ namespace omega {
 
 // The result message 005435a8 as its receivers read it. The point is
 // meaningful only on a hit; on a miss 0013ae20 copies its uninitialized stack
-// buffer, which no N5c receiver reads (nullopt here).
+// buffer, which no N5c receiver reads (nullopt here). The blocking face is
+// reconstructed from its source locator by 003c26d0 / 001e60c0; missing on
+// misses and on isolated point-only trace probes.
 struct NpcLosResult {
     std::uint8_t hit_30{};
     std::optional<RootVector> point_40;
     std::uint32_t serial_c0{};
+    std::optional<ExpandedCollisionTriangle> blocking_face_50;
+    std::uint64_t blocking_object{}; // native resolved face owner; never a PS2 pointer
 };
 using NpcLosReceiver=std::function<void(const NpcLosResult&)>;
 
@@ -53,6 +58,7 @@ struct NpcLosRequest {
     std::uint64_t object_50{},object_54{};      // excluded objects (0: none)
     std::uint32_t mask_58{};
     std::uint8_t mode_5c{};                     // 1 / 2 (0 is the immediate path, world_los.hpp)
+    NpcLosResult* result_2c{};                  // optional caller storage; must outlive the queued request
 };
 struct NpcLosEntry {
     RootVector origin_00{},displacement_10{};
@@ -61,6 +67,8 @@ struct NpcLosEntry {
     std::uint32_t serial_d0{};
     std::uint64_t object_d4{},object_d8{};
     std::uint32_t mask_dc{};
+    NpcLosResult* result_28{};                  // null selects this entry's result_memory
+    NpcLosResult result_memory{};
 };
 inline constexpr std::size_t npc_los_pool_size=30;
 struct NpcLosService {
@@ -77,11 +85,24 @@ struct NpcLosQuery {
     std::array<std::uint64_t,2> objects{};
     std::uint8_t object_count{};
 };
+struct NpcLosTraceHit {
+    RootVector point{};
+    std::optional<ExpandedCollisionTriangle> face;
+    std::uint64_t object{};
+};
+using NpcLosDetailedTrace=std::function<std::optional<NpcLosTraceHit>(const NpcLosQuery&)>;
+// Point-only adapter retained for isolated AI/route probes without a geometry host.
 using NpcLosTrace=std::function<std::optional<RootVector>(const NpcLosQuery&)>;
 
 // 0013a480 for a request with +5c != 0 (mode 0 throws: the immediate path is
 // answer_los_request). Returns 1 when the request was queued.
 bool npc_los_request(NpcLosService& service,const NpcLosRequest& request);
+// 0013a480 mode 0: completes synchronously, serial 0, no serial-output write.
+// Caller result storage is written before the optional transport-1 receiver.
+bool answer_immediate_los_request(const NpcLosRequest&,const NpcLosDetailedTrace&);
+// General original request dispatcher; modes 1/2 retain their queued behavior.
+bool handle_los_request(NpcLosService&,const NpcLosRequest&,const NpcLosDetailedTrace&);
 // 0013acd0 (the frame update).
 void update_npc_los_service(NpcLosService& service,const NpcLosTrace& trace);
+void update_npc_los_service_detailed(NpcLosService& service,const NpcLosDetailedTrace& trace);
 }

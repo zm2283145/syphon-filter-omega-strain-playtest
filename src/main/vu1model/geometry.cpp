@@ -360,21 +360,19 @@ Mesh decode_vum(std::span<const std::uint8_t> bytes) {
             const auto target = read_u32(bytes, cursor);
             if (!target) break;
             const auto count = read_u32(bytes, cursor + 4);
-            if (!count || count > 1000000 - payload_words)
+            if (count > 1000000 - payload_words)
                 throw std::runtime_error("VUMS color patch payload exceeds supported limits");
             payload_words += count;
             checked_bytes(bytes, cursor + 8, std::size_t(count) * 4);
             std::vector<Word> colors;
             for (Word j = 0; j < count; ++j) {
-                const auto color = read_u32(bytes, cursor + 8 + std::size_t(j) * 4);
-                if (color >> 24) throw std::runtime_error("Unsupported VUMS patch color format");
-                colors.push_back(color);
+                colors.push_back(read_u32(bytes, cursor + 8 + std::size_t(j) * 4));
             }
             bool matched = false;
             for (const auto& span : color_spans) {
                 if (target < span.offset || (target - span.offset) % 3) continue;
                 const auto first = (target - span.offset) / 3;
-                if (first >= span.count || count > span.count - first) continue;
+                if (first > span.count || count > span.count - first) continue;
                 set.spans.push_back({target, span.first_vertex + static_cast<Word>(first), colors});
                 matched = true;
             }
@@ -460,6 +458,25 @@ bool toggle_color_patch(std::uint32_t& bits_68, const ColorPatchSet& set, std::u
         }
     }
     return true;
+}
+
+std::size_t sync_color_patch_copies(std::span<const std::uint32_t> changed,
+    std::span<const std::array<std::uint8_t, 3>> colours, std::span<const ColorPatchVertexCopy> copies) {
+    if (!std::is_sorted(changed.begin(), changed.end()) || (!changed.empty() && changed.back() >= colours.size()))
+        throw std::runtime_error("003767e0: invalid changed colour vertex list");
+    for (const auto& copy : copies)
+        if (copy.first_vertex > colours.size() || copy.vertices.size() > colours.size() - copy.first_vertex)
+            throw std::runtime_error("003767e0: local colour copy outside the scene");
+    std::size_t written = 0;
+    for (const auto& copy : copies) {
+        const auto end = copy.first_vertex + copy.vertices.size();
+        for (auto v = std::lower_bound(changed.begin(), changed.end(), copy.first_vertex); v != changed.end() && *v < end; ++v) {
+            auto& target = copy.vertices[*v - copy.first_vertex];
+            for (std::size_t c = 0; c < 3; ++c) target.color[c] = float(colours[*v][c]) / 128.0F;
+            ++written;
+        }
+    }
+    return written;
 }
 
 void write_model(std::ostream& out, const std::string& name, const Mesh& mesh, const CollisionMesh& collision) {

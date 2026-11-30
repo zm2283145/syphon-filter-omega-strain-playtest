@@ -28,11 +28,18 @@ PlayTeardownReport run_lan_play_level_teardown(lan::LanNetCore& core, const Game
     network.quit_latch_5721d8 = static_cast<std::uint8_t>(live.read(dme::kQuitRequest, 1));
     network.popup_kind_5723b0 = static_cast<std::uint8_t>(live.read(0x5723b0, 1));
     network.network_5721b8 = static_cast<std::uint8_t>(live.read(0x5721b8, 1));
-    network.call = [&core](LevelLoadMemory&, std::uint32_t address,
+    const auto copy_mode_globals = [](LevelLoadMemory& to, const LevelLoadMemory& from) {
+        for (const auto global : {dme::kNetworkGame, dme::kQuitRequest, 0x5721b8U})
+            to.write(global, 1, from.read(global, 1));
+    };
+    network.call = [&core, &copy_mode_globals](LevelLoadMemory& mirror, std::uint32_t address,
                            std::initializer_list<std::uint32_t> args) -> std::uint32_t {
         // PlayTeardownNetwork's memory is the G/world mirror. The DME natives
         // must read and write the core's live network memory instead.
+        const bool message_cleanup = address == 0x3e9c20 || address == 0x3c8c70;
+        if (message_cleanup) copy_mode_globals(core.memory(), mirror);
         const auto result = core.call(core.memory(), address, args);
+        if (message_cleanup) copy_mode_globals(mirror, core.memory());
         if (address == 0x42b2d0 && result != 0)
             throw std::runtime_error("LAN level teardown: cDME_Restart did not free all network objects");
         return result;

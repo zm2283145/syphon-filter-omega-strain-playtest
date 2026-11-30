@@ -332,8 +332,12 @@ std::vector<GuiTriangleVertex> gui_triangles(const GuiDrawBatch& b, const GuiVie
     return out;
 }
 
-void gui_triangles_append(const GuiDrawBatch& b, const GuiViewProjection* view, std::vector<GuiTriangleVertex>& out) {
+void gui_triangles_append(const GuiDrawBatch& b, const GuiViewProjection* view, std::vector<GuiTriangleVertex>& out,
+                          std::vector<std::size_t>* figure_offsets) {
     if (!is_ie_batch(b)) throw std::runtime_error("gui_triangles: not a 00371200 batch");
+    const bool indexed = !b.triangle_indices.empty();
+    if (indexed && (!is_figure_batch(b) || b.shared_vertices))
+        throw std::runtime_error("GUI triangle indices require an ordinary figure batch");
     if (b.perspective && !view)
         throw std::runtime_error("00371200 batch under the perspective camera record (+61, 003ed240) without its projection");
     if ((is_figure_batch(b) || b.flush == 0x26cdb4) != b.clip.has_value())
@@ -353,15 +357,20 @@ void gui_triangles_append(const GuiDrawBatch& b, const GuiViewProjection* view, 
         }
         return;
     }
-    if (b.vertices.size() % 3 != 0) throw std::runtime_error("00371200 batch with a partial triangle");
+    const std::size_t vertex_count = indexed ? b.triangle_indices.size() : b.vertices.size();
+    if (vertex_count % 3 != 0) throw std::runtime_error("00371200 batch with a partial triangle");
     std::size_t total = 0;
     for (const std::int32_t n : b.strips) {
         if (n < 0) throw std::runtime_error("GUI batch with a negative strip count");
         total += static_cast<std::size_t>(n);
     }
-    if (total != b.vertices.size()) throw std::runtime_error("GUI batch strip counts disagree with its vertices");
+    if (total != vertex_count) throw std::runtime_error("GUI batch strip counts disagree with its vertices");
     const bool textured = (b.render_mode & 1) != 0;
-    out.reserve(out.size() + b.vertices.size());
+    out.reserve(out.size() + vertex_count);
+    std::vector<std::size_t> local_offsets;
+    auto& offsets = figure_offsets ? *figure_offsets : local_offsets;
+    constexpr std::size_t missing = static_cast<std::size_t>(-1);
+    if (indexed) offsets.assign(b.vertices.size(), missing);
     const auto& m = b.matrix;
     // 132ws8: VU1 program 2 (00538080 entry 2 = 0x156, microcode set 0) runs a 00371200 batch in clip mode 2
     // (0037c870 sets VU data 0.x bit 0 for 00371200's flag 0x40000; the common setup 0x00..0xb8 then skips the
@@ -375,7 +384,16 @@ void gui_triangles_append(const GuiDrawBatch& b, const GuiViewProjection* view, 
     const bool ortho_cull = b.flush == 0x371200 && !b.clip && !b.perspective;
     bool outside = false;
     std::size_t corner = 0;
-    for (const GuiVertex& v : b.vertices) {
+    for (std::size_t n = 0; n < vertex_count; ++n) {
+        const std::size_t k = indexed ? b.triangle_indices[n] : n;
+        const GuiVertex& v = b.vertices.at(k);
+        if (indexed) {
+            if (offsets[k] != missing) {
+                out.push_back(out[offsets[k]]);
+                continue;
+            }
+            offsets[k] = out.size();
+        }
         std::array<float, 4> p{};
         for (int c = 0; c < 4; ++c)
             p[c] = v.pos[0] * m[c] + v.pos[1] * m[4 + c] + v.pos[2] * m[8 + c] + v.pos[3] * m[12 + c];
@@ -795,7 +813,7 @@ void GuiRenderer::draw(const GuiDrawList& list, const gfx::Texture* target, unsi
                 wide_anchor = g.port_anchor;
                 wide_menu_tag = wide_menu ? g.port_menu : 0;
                 triangle_scratch.clear();
-                gui_triangles_append(g, view, triangle_scratch);
+                gui_triangles_append(g, view, triangle_scratch, &figure_offsets_);
                 for (const GuiTriangleVertex& t : triangle_scratch)
                     vertices.push_back({t.pos[0], t.pos[1], t.uv[0], t.uv[1], t.colour[0], t.colour[1], t.colour[2],
                                         t.colour[3], t.depth[0], t.depth[1]});

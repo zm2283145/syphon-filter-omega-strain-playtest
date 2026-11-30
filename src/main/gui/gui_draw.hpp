@@ -102,6 +102,9 @@ struct GuiDrawBatch {
     // the first starts with a copy of the previous strip's last two vertices.
     std::vector<std::int32_t> strips;
     std::vector<GuiVertex> vertices;
+    // Port-only figure triangle list: shared mesh vertices, expanded in this order after projection.
+    // Empty keeps the ordinary expanded representation; strip counts refer to corners, not unique vertices.
+    std::vector<std::uint32_t> triangle_indices;
     // Checkpoint 122b: the flush that receives the batch (00370550 for
     // font strings, 00371200 for IE node triangles, ie_draw.hpp), the top
     // of the matrix stack (V+a80 + 64 * V+a74, rows; a vertex p maps to

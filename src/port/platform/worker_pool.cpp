@@ -2,6 +2,7 @@
 
 #include "float_environment.hpp"
 #include "thread_roles.hpp"
+#include "cpu_capture.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -54,7 +55,7 @@ WorkerPool::WorkerPool(unsigned workers) {
     threads_.reserve(workers);
     for (unsigned k = 0; k < workers; ++k)
         threads_.emplace_back([this, k] {
-            enter_thread_role(ThreadRole::worker, "worker " + std::to_string(k + 1));  // Vita: core 2 (no-op elsewhere)
+            enter_thread_role(ThreadRole::worker, "worker " + std::to_string(k + 1));
             loop();
         });
 }
@@ -77,10 +78,19 @@ unsigned WorkerPool::default_workers(unsigned hardware_threads) {
     return std::min(hardware_threads - 1, 7U);
 }
 
+unsigned WorkerPool::default_workers() {
+#if defined(__vita__)
+    return default_workers(vita_user_core_count());
+#else
+    return default_workers(std::thread::hardware_concurrency());
+#endif
+}
+
 std::size_t WorkerPool::work(Job& job) {
     std::size_t ran = 0;
     for (;;) {
-        const std::size_t i = job.next.fetch_add(1);
+        // The batch mutex publishes jobs and joins workers; these counters only distribute and check indices.
+        const std::size_t i = job.next.fetch_add(1, std::memory_order_relaxed);
         if (i >= job.count) return ran;
         ++ran;
         try {
@@ -92,7 +102,7 @@ std::size_t WorkerPool::work(Job& job) {
                 job.error_index = i;
             }
         }
-        job.done.fetch_add(1);
+        job.done.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -130,6 +140,7 @@ void WorkerPool::loop() {
         }
         {
             ThreadBusyScope busy_time;
+            OMEGA_CPU_CAPTURE("worker.batch");
             const FloatControlsScope caller_mode(job->float_controls);  // 132vs3: the caller's rounding / denormal flush
 #if defined(OMEGA_ZONE_PROFILE)
             const std::uint64_t joined = profile_now_us();
@@ -162,6 +173,7 @@ bool WorkerPool::take_task(Task& out) {
 }
 
 void WorkerPool::run_task(Task& task) {
+    OMEGA_CPU_CAPTURE("worker.task");
     {
         ThreadBusyScope busy_time;
         const FloatControlsScope caller_mode(task.float_controls);
@@ -282,7 +294,8 @@ void WorkerPool::for_each_beside(std::size_t count, const std::function<void(std
     g_profile.call_us.fetch_add(end - job.start_us, std::memory_order_relaxed);
     g_profile.tail_us.fetch_add(end - tail_start, std::memory_order_relaxed);
 #endif
-    if (job.done.load() != count) throw std::logic_error("WorkerPool: a job index did not run");
+    if (job.done.load(std::memory_order_relaxed) != count)
+        throw std::logic_error("WorkerPool: a job index did not run");
     if (job.error) std::rethrow_exception(job.error);
     if (first_error) std::rethrow_exception(first_error);
 }

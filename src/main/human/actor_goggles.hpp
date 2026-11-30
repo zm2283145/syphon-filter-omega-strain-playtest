@@ -60,6 +60,7 @@ struct GogglesEvent {
         loop_stop,       // 0020eba0(request, a = 004f1fd0, actor), +20 = 1, to 004ffb50 transport 0
     } kind{};
     std::int32_t a{},b{};
+    RootVector position{}; // switch sound: snapshot of the actor virtual +e4
     bool operator==(const GogglesEvent&) const=default;
 };
 // What 00199590 / 001b31b0 read besides the actor's bytes.
@@ -68,6 +69,7 @@ struct GogglesActorView {
     std::int8_t record_100{};             // lb of the slot-6 record's +100 (read only when the item is not -1)
     bool controller_player{};             // +58 non-null and its vcall +54
     bool byte_14{};                       // actor +14
+    RootVector position_e4{};            // switch sound position at dispatch
     std::uint8_t crosshair_346e{};        // +346e (0 outside the aim view, 00241ec0)
 };
 // 00199590(actor, ir): r = 0013fb50(+3524) (the slot-6 record, null for item

@@ -210,6 +210,25 @@ LevelLights load_level_lights(const LevelLightSources& src,const std::vector<Lev
     return out;
 }
 
+void note_level_light_patch_model(std::vector<LevelLightPatchCopies>& models,std::size_t model,
+    const std::string& name,std::span<const ColorPatchSet> patches,std::size_t first_patch,bool local_copy,
+    std::size_t mesh_count,std::size_t material_count){
+    if(mesh_count==0||material_count==0)return;   // 00377920 returns before light registration too
+    require(first_patch<=patches.size(),"00377920 colour patch range outside the scene table");
+    const auto count=patches.size()-first_patch;
+    for(auto& m:models){
+        if(m.model!=model)continue;
+        require(m.count==count,"00377920 shared model "+name+" decoded with different colour patch counts");
+        for(std::size_t i=0;i<count;++i)
+            require(patches[m.first_patch.front()+i].key==patches[first_patch+i].key,
+                "00377920 shared model "+name+" decoded with different colour patch keys");
+        m.first_patch.push_back(first_patch);
+        m.has_local_copies=m.has_local_copies||local_copy;
+        return;
+    }
+    if(count)models.push_back({model,name,{first_patch},count,local_copy});
+}
+
 bool register_level_light_patch(LevelLights& lights,std::uint32_t key,std::uint32_t model,std::uint32_t index){
     require(model!=0,"00371c30 with a null model");
     for(auto& l:lights.spot){
@@ -221,6 +240,20 @@ bool register_level_light_patch(LevelLights& lights,std::uint32_t key,std::uint3
         return false;
     }
     return false;
+}
+std::size_t unregister_level_light_patch(LevelLights& lights,std::uint32_t key,std::uint32_t model){
+    require(model!=0,"00371b90 with a null model");
+    for(auto& l:lights.spot){
+        if(static_cast<std::uint32_t>(l.id)!=key)continue;
+        std::size_t removed=0;
+        for(auto& s:l.patch_slots)if(s.model==model){
+            s={0,0xffffffffU};
+            --l.patch_models_5c;
+            ++removed;
+        }
+        return removed;
+    }
+    return 0;
 }
 void switch_level_light(LevelLights& lights,const LevelLightRef& ref,bool on,std::uint32_t object_id){
     auto& l=lights.light(ref);
@@ -309,18 +342,24 @@ std::uint32_t level_frame_mode(const LevelLights& lights){
 
 LevelFog renderer_fog(float n,float f,float d0,float d1){                       // 001339b0
     require(std::isfinite(n)&&std::isfinite(f)&&std::isfinite(d0)&&std::isfinite(d1),"fog values not finite");
-    require(f!=n,"fog near and far distances are equal (001339b0 divides by far - near)");
-    const float a=mul(255.0F,sub(1.0F,d0)),b=mul(255.0F,sub(1.0F,d1));            // f9, f8
+    // 001339b0 writes all registers even when far == near. Model finite EE
+    // arithmetic locally: flush subnormals and saturate overflow/division by zero.
+    const auto bounded=[](float x){return std::isinf(x)?std::copysign(std::numeric_limits<float>::max(),x):ftz(x);};
+    const auto fa=[&](float x,float y){return bounded(ftz(x)+ftz(y));};
+    const auto fs=[&](float x,float y){return bounded(ftz(x)-ftz(y));};
+    const auto fm=[&](float x,float y){return bounded(ftz(x)*ftz(y));};
+    const auto fd=[&](float x,float y){return bounded(fdiv(ftz(x),ftz(y)));};
+    const float a=fm(255.0F,fs(1.0F,d0)),b=fm(255.0F,fs(1.0F,d1));            // f9, f8
     LevelFog fog;
-    fog.base=fdiv(add(add(a,b),fdiv(mul(sub(b,a),add(f,n)),sub(f,n))),2.0F);        // +0x180
-    fog.scale=fdiv(mul(mul(f,n),sub(a,b)),sub(f,n));                                // +0x190
+    fog.base=fd(fa(fa(a,b),fd(fm(fs(b,a),fa(f,n)),fs(f,n))),2.0F);        // +0x180
+    fog.scale=fd(fm(fm(f,n),fs(a,b)),fs(f,n));                                // +0x190
     require(std::isfinite(fog.base)&&std::isfinite(fog.scale),"fog terms not finite");
     // 133pr1: 00133a3c..00133aa4, the GS / VU terms from the stored +0x180 / +0x190 and the same inputs.
-    const float dz=sub(f,n);                                                        // f6
-    fog.gs_1a0=add(8388608.0F,mul(16.0F,fog.base));                                 // +0x1a0
-    fog.gs_1a4=sub(fdiv(add(add(d0,d1),fdiv(mul(sub(d1,d0),add(f,n)),dz)),2.0F),1.0F);   // +0x1a4
-    fog.gs_1a8=fdiv(mul(mul(f,n),sub(d0,d1)),dz);                                   // +0x1a8
-    fog.gs_1ac=mul(16.0F,fog.scale);                                                // +0x1ac
+    const float dz=fs(f,n);                                                        // f6
+    fog.gs_1a0=fa(8388608.0F,fm(16.0F,fog.base));                                 // +0x1a0
+    fog.gs_1a4=fs(fd(fa(fa(d0,d1),fd(fm(fs(d1,d0),fa(f,n)),dz)),2.0F),1.0F);   // +0x1a4
+    fog.gs_1a8=fd(fm(fm(f,n),fs(d0,d1)),dz);                                   // +0x1a8
+    fog.gs_1ac=fm(16.0F,fog.scale);                                                // +0x1ac
     return fog;
 }
 LevelFog level_fog(const LevelLights& lights){
@@ -412,9 +451,8 @@ void update_level_fog(LevelLights& lights){
     // 133pr1: 00133420 writes the fog colour first (00538350..6c), then the two XLib_UpdateFogParms calls.
     lights.fog_colour=level_fog_colour(lights);
     lights.fog_180_written=true;
-    // 00538370 / 00538380 are persistent renderer registers. A degenerate environment update does not make the
-    // previous frame's valid terms unreadable: keep them until a later update produces replacements. TORONTO1's
-    // subway environment 332451 reaches an equal near/far transition after its ENV hotbox switches.
+    // Equal near/far still overwrites the registers through 001339b0's EE arithmetic.
+    // Retain the previous values only for unsupported nonfinite input states.
     try{lights.fog_180=level_fog(lights);}catch(const std::runtime_error&){}
 }
 std::optional<LevelFog> frame_fog(const LevelLights& lights){

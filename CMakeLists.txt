@@ -9,6 +9,50 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# Checkpoint 132on1 (port-only, research/ONLINE.md section 5): online play's server side (omega_server) and the
+# client transport. Standalone library (portable C++, no omega_core dependency) so the server can build alone.
+function(omega_add_server_targets)
+    add_library(omega_online STATIC src/port/online/online_hash.cpp src/port/online/online_protocol.cpp
+        src/port/online/online_accounts.cpp src/port/online/online_server.cpp src/port/online/online_tcp.cpp src/port/online/online_rt.cpp
+        src/port/online/online_rt_crypto.cpp src/port/online/online_dns.cpp
+        src/port/online/online_client.cpp src/port/online/online_lobby.cpp src/port/online/online_mod_report.cpp
+        src/port/online/online_stats.cpp src/port/online/online_files.cpp src/port/online/online_relay.cpp
+        src/port/online/online_upnp.cpp src/port/online/online_portmap.cpp src/port/online/online_social.cpp
+        src/port/online/online_web_admin.cpp src/port/online/online_web_admin_page.cpp
+        src/port/online/online_web_players.cpp src/port/online/online_web_players_page.cpp)
+    target_include_directories(omega_online PUBLIC src/port/online)
+    if(WIN32)
+        target_link_libraries(omega_online PUBLIC ws2_32 iphlpapi)
+        target_compile_definitions(omega_online PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    elseif(NOT VITA AND NOT OMEGA_PS5)
+        # 134az1: the password workers and the load simulator use std::thread (-pthread on Linux).
+        find_package(Threads REQUIRED)
+        target_link_libraries(omega_online PUBLIC Threads::Threads)
+    endif()
+    if(MSVC)
+        target_compile_options(omega_online PRIVATE /W4 /permissive- /EHsc)
+    endif()
+    add_executable(omega_server src/port/app/omega_server_main.cpp src/port/app/omega_server_load.cpp)
+    target_link_libraries(omega_server PRIVATE omega_online)
+    if(WIN32)
+        target_compile_definitions(omega_server PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+    if(MSVC)
+        target_compile_options(omega_server PRIVATE /W4 /permissive- /EHsc)
+    endif()
+endfunction()
+# 134az1 (research/ONLINE_DEPLOY.md section 1, Linux and the cloud VM): -DOMEGA_SERVER_ONLY=ON configures omega_server
+# and nothing else (no game, no tests, no game data), for a server host or a container:
+#   cmake -S . -B build-server -DOMEGA_SERVER_ONLY=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build-server
+option(OMEGA_SERVER_ONLY "Configure only omega_server (the port's lobby server), not the game" OFF)
+if(OMEGA_SERVER_ONLY)
+    if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+        set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+    endif()
+    omega_add_server_targets()
+    install(TARGETS omega_server RUNTIME DESTINATION bin)
+    return()
+endif()
 # Checkpoint 132vt1 (port-only): the PS Vita build (VitaSDK toolchain; research/VITA.md, tools/build_vita.ps1).
 if(VITA)
     include(cmake/vita/OmegaVita.cmake)
@@ -70,6 +114,11 @@ add_library(omega_core
     src/main/vu1model/material_anim.cpp
     src/main/population/population.cpp
     src/main/GameGOBJ/path_motion.cpp
+    src/main/GameGOBJ/pathed_lifecycle.cpp
+    src/main/gameobj/vum_lifecycle.cpp
+    src/main/gameobj/gobj_activation.cpp
+    src/main/gameobj/vum_template_cache.cpp
+    src/port/play/gob_target_lifecycle.cpp
     src/main/GameGOBJ/elevator_gobj.cpp
     src/main/GameGOBJ/tank.cpp
     src/main/GameGOBJ/sound_gobj.cpp
@@ -359,7 +408,8 @@ target_sources(omega_core PRIVATE src/port/platform/input_bindings.cpp src/port/
 target_sources(omega_core PRIVATE src/port/net/lan_wire.cpp src/port/net/lan_socket.cpp src/port/net/lan_loopback.cpp src/port/net/lan_impaired_socket.cpp
     src/port/net/lan_discovery.cpp src/port/net/lan_transport.cpp src/port/net/lan_migration.cpp
     src/port/net/lan_dme_commit.cpp src/port/net/lan_session.cpp
-    src/port/net/lan_mod_gate.cpp)
+    src/port/net/lan_mod_gate.cpp
+    src/port/net/original_wire.cpp src/port/net/original_transport.cpp)
 # Checkpoint 132ln5 (research/NET_INLEVEL.md): DME.cc's in-level game side, and the port-only LanDme (the DME API
 # stand-in) and LanNetCore (one network game's memory and host).
 target_sources(omega_core PRIVATE src/main/DME/dme_game.cpp src/main/DME/dme_library.cpp src/main/DME/net_registrations.cpp
@@ -373,33 +423,10 @@ if(WIN32)
     set_source_files_properties(src/port/platform/platform_movie_mf.cpp PROPERTIES COMPILE_DEFINITIONS "NOMINMAX;WIN32_LEAN_AND_MEAN")
     target_link_libraries(omega_core PUBLIC mfplat mfreadwrite mfuuid ole32 propsys)
 endif()
-# Checkpoint 132on1 (port-only, research/ONLINE.md section 5): online play's server side (omega_server) and the
-# client transport. Standalone library (portable C++, no omega_core dependency) so the server can build alone.
-add_library(omega_online STATIC src/port/online/online_hash.cpp src/port/online/online_protocol.cpp
-    src/port/online/online_accounts.cpp src/port/online/online_server.cpp src/port/online/online_tcp.cpp src/port/online/online_rt.cpp
-    src/port/online/online_rt_crypto.cpp src/port/online/online_dns.cpp
-    src/port/online/online_client.cpp src/port/online/online_lobby.cpp src/port/online/online_mod_report.cpp
-    src/port/online/online_stats.cpp src/port/online/online_files.cpp src/port/online/online_relay.cpp
-    src/port/online/online_upnp.cpp src/port/online/online_portmap.cpp src/port/online/online_social.cpp)
-target_include_directories(omega_online PUBLIC src/port/online)
-if(WIN32)
-    target_link_libraries(omega_online PUBLIC ws2_32 iphlpapi)
-    target_compile_definitions(omega_online PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-endif()
-if(MSVC)
-    target_compile_options(omega_online PRIVATE /W4 /permissive- /EHsc)
-endif()
+omega_add_server_targets()
 target_link_libraries(omega_core PUBLIC omega_online)
 # Checkpoint 132on2 (port-only, research/ONLINE.md section 9): the online lobby GuiOnlineConnect drives (FrontendLobby).
 target_sources(omega_core PRIVATE src/port/app/online_lobby_host.cpp src/port/app/online_relay_socket.cpp)
-add_executable(omega_server src/port/app/omega_server_main.cpp src/port/app/omega_server_load.cpp)
-target_link_libraries(omega_server PRIVATE omega_online)
-if(WIN32)
-    target_compile_definitions(omega_server PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-endif()
-if(MSVC)
-    target_compile_options(omega_server PRIVATE /W4 /permissive- /EHsc)
-endif()
 set_source_files_properties(src/main/guiManager/gui_runtime.cpp PROPERTIES COMPILE_OPTIONS
     "$<$<CXX_COMPILER_ID:MSVC>:/fp:strict>;$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>")
 # The GUI 2D draw path: widget draws, text layout, font strings to primitive batches
@@ -410,9 +437,12 @@ set_source_files_properties(src/main/gui/gui_draw.cpp src/main/gui/gui_decor.cpp
     PROPERTIES COMPILE_OPTIONS
     "$<$<CXX_COMPILER_ID:MSVC>:/fp:strict>;$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>")
 # Particle definitions, emitters and their draw (research/EFFECTS.md, Checkpoint 122d).
-target_sources(omega_core PRIVATE src/main/particle/particle_def.cpp src/main/particle/particle_emitter.cpp src/main/particle/particle_vu1.cpp src/main/particle/particle_asset.cpp src/main/particle/effect_service.cpp src/main/particle/smoke_field.cpp src/main/particle/weather_field.cpp)
+target_sources(omega_core PRIVATE src/main/particle/particle_def.cpp src/main/particle/particle_emitter.cpp src/main/particle/particle_vu1.cpp src/main/particle/particle_asset.cpp src/main/particle/effect_service.cpp src/main/particle/smoke_field.cpp src/main/particle/weather_field.cpp src/port/play/network_spec_fx.cpp)
 set_source_files_properties(src/main/particle/particle_def.cpp src/main/particle/particle_emitter.cpp src/main/particle/particle_vu1.cpp src/main/particle/particle_asset.cpp src/main/particle/effect_service.cpp src/main/particle/smoke_field.cpp src/main/particle/weather_field.cpp PROPERTIES COMPILE_OPTIONS
     "$<$<CXX_COMPILER_ID:MSVC>:/fp:strict>;$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>")
+# Checkpoint 134x1 (port-only): a stand-alone peer on the original in-level wire, for PCSX2 captures.
+add_executable(omega_rt_probe src/port/app/rt_probe_main.cpp)
+target_link_libraries(omega_rt_probe PRIVATE omega_core)
 add_executable(omega_collision src/port/app/collision_main.cpp)
 target_link_libraries(omega_collision PRIVATE omega_core)
 add_executable(omega_actor_physics src/port/app/actor_physics_main.cpp)
@@ -535,11 +565,16 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(omega_core_tests tests/native_tests.cpp tests/texture_tests.cpp tests/material_anim_tests.cpp tests/geometry_tests.cpp tests/population_tests.cpp tests/path_motion_tests.cpp tests/object_event_tests.cpp tests/objective_binding_tests.cpp tests/collision_face_tests.cpp tests/appearance_tests.cpp tests/animation_channel_tests.cpp tests/skeleton_tests.cpp tests/animation_clip_tests.cpp tests/skeleton_pose_tests.cpp)
+    add_executable(omega_core_tests tests/native_tests.cpp tests/texture_tests.cpp tests/material_anim_tests.cpp tests/geometry_tests.cpp tests/population_tests.cpp tests/path_motion_tests.cpp tests/pathed_lifecycle_tests.cpp tests/object_event_tests.cpp tests/objective_binding_tests.cpp tests/collision_face_tests.cpp tests/appearance_tests.cpp tests/animation_channel_tests.cpp tests/skeleton_tests.cpp tests/animation_clip_tests.cpp tests/skeleton_pose_tests.cpp)
     target_link_libraries(omega_core_tests PRIVATE omega_core)
+    target_sources(omega_core_tests PRIVATE tests/vum_lifecycle_tests.cpp)
+    target_sources(omega_core_tests PRIVATE tests/gobj_activation_tests.cpp)
+    target_sources(omega_core_tests PRIVATE tests/vum_template_cache_tests.cpp)
+    target_sources(omega_core_tests PRIVATE tests/model_release_tests.cpp)
     target_sources(omega_core_tests PRIVATE tests/animation_sampling_tests.cpp tests/script_scheduler_tests.cpp tests/script_schedule_vm_tests.cpp)
     target_sources(omega_core_tests PRIVATE tests/animation_pose_tests.cpp)
     target_sources(omega_core_tests PRIVATE tests/worker_pool_tests.cpp)   # 132mt3 (port-only)
+    target_sources(omega_core_tests PRIVATE tests/npc_asset_cache_tests.cpp)
     target_sources(omega_core_tests PRIVATE tests/small_alloc_tests.cpp)   # 132vc2 (port-only)
     target_sources(omega_core_tests PRIVATE tests/mod_tests.cpp tests/mod_audio_tests.cpp tests/mod_online_tests.cpp tests/mod_bank_sound_tests.cpp tests/mod_manager_tests.cpp tests/mod_archive_tests.cpp tests/mod_movie_tests.cpp tests/platform_movie_tests.cpp tests/mod_boundary_tests.cpp tests/mod_data_tests.cpp)   # 132md1 (port-only)
     target_sources(omega_core_tests PRIVATE tests/model_tests.cpp)   # 132md2 (port-only)
@@ -658,7 +693,9 @@ target_sources(omega_core_tests PRIVATE tests/gamepad_reports_tests.cpp tests/pa
 target_sources(omega_core_tests PRIVATE tests/coop_partner_tests.cpp tests/coop_breadcrumbs_tests.cpp tests/coop_command_menu_tests.cpp tests/interact_gobj_pairing_tests.cpp tests/host_window_tests.cpp tests/frame_pacer_tests.cpp tests/card_tools_tests.cpp)
 target_sources(omega_core_tests PRIVATE tests/port_cheats_tests.cpp)
 target_sources(omega_core_tests PRIVATE tests/online_server_tests.cpp)   # 132on1 (port-only)
-target_sources(omega_core_tests PRIVATE tests/lan_net_tests.cpp tests/lan_inlevel_tests.cpp tests/lan_envelope_wire_tests.cpp tests/lan_play_level_teardown_tests.cpp tests/dme_game_tests.cpp
+target_sources(omega_core_tests PRIVATE tests/online_player_auth_tests.cpp tests/online_web_players_tests.cpp)
+target_sources(omega_core_tests PRIVATE tests/online_web_admin_tests.cpp)   # 134web1 (port-only)
+target_sources(omega_core_tests PRIVATE tests/lan_net_tests.cpp tests/lan_inlevel_tests.cpp tests/lan_envelope_wire_tests.cpp tests/original_wire_tests.cpp tests/lan_play_level_teardown_tests.cpp tests/dme_game_tests.cpp
     tests/net_registry_tests.cpp tests/lan_mod_gate_tests.cpp tests/lan_teardown_services_tests.cpp)
 target_sources(omega_core_tests PRIVATE tests/input_device_tests.cpp tests/port_settings_page_tests.cpp)
     target_sources(omega_core_tests PRIVATE tests/vita_pad_map_tests.cpp)   # 132vt1 (port-only)

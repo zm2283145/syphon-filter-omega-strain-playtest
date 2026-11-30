@@ -102,4 +102,11 @@ void update_animation_player(AnimationPlayerState& state, const AnimationGraph& 
     const SkeletonDefinition& skeleton, const AnimationClipBank& clips,
     std::span<const AnimationRootRequest> roots, float elapsed,
     const RootMotionConstraint& constraint = {}, const AnimationAfterGraph& after_graph = {});
+namespace detail {
+// Caller-owned frame candidate only: the owner must discard it if any later stage throws.
+void update_animation_player_staged(AnimationPlayerState& state,const AnimationGraph& graph,
+    const SkeletonDefinition& skeleton,const AnimationClipBank& clips,
+    std::span<const AnimationRootRequest> roots,float elapsed,
+    const RootMotionConstraint& constraint,const AnimationAfterGraph& after_graph);
+}
 }

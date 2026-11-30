@@ -117,6 +117,9 @@ struct WeaponDischargeHost {
     bool player{};                   // controller +54
     bool ai{};                       // controller +58
     bool byte_14{true};              // actor +14
+    // 005721c8 (g_IsMultiplayer): 0013ff40 sends the player's cOutOfAmmoMsg only when it is clear
+    // (00140c74..00140cc4: player controller && !005721c8).
+    bool multiplayer{};
 };
 struct WeaponDischargeInput {
     std::uint64_t target{};          // 0 none

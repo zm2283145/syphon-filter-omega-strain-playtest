@@ -15,13 +15,16 @@
 #include "actor_hit_volumes.hpp"
 #include "animated_character.hpp"
 #include "geometry.hpp"
+#include "man_draw_gate.hpp"
 #include "particle_asset.hpp"
 #include "particle_emitter.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <optional>
 #include <span>
 #include <vector>
 #if defined(__vita__)
@@ -29,6 +32,29 @@
 #endif
 
 namespace omega {
+
+class WorkerPool;
+
+// Pure culls may be prepared out of order; errors are delivered only when that draw visits the result.
+class PreparedObjectCulls {
+public:
+    void reset(std::size_t count);
+    void prepare(WorkerPool& pool, std::size_t count,
+                 const std::function<std::optional<ObjectCull>(std::size_t)>& evaluate);
+    template<class Evaluate>
+    ObjectCull get(std::size_t index, Evaluate&& evaluate) {
+        auto& entry = entries_.at(index);
+        if (entry.error) std::rethrow_exception(entry.error);
+        if (!entry.value) entry.value = evaluate();
+        return *entry.value;
+    }
+private:
+    struct Entry {
+        std::optional<ObjectCull> value;
+        std::exception_ptr error;
+    };
+    std::vector<Entry> entries_;
+};
 
 #if defined(__vita__)
 // Port-only, PS Vita only (132vg2, research/VITA.md "Vita render path (132vg2)"): prepare_particle_groups' time
@@ -53,7 +79,6 @@ inline SceneCullStats g_scene_cull_stats;
 inline bool g_scene_cull = true;
 #endif
 
-class WorkerPool;
 namespace gfx {
 struct ReplacementDraw;
 }
@@ -85,6 +110,8 @@ struct ParticleGroup {
 // each in batch order (groups in order).
 void prepare_particle_groups(WorkerPool& pool, std::vector<ParticleGroup>& groups,
                              const std::vector<particle::DeferredProgram>& records, bool skip_heat_haze);
+// Moves the prepared batches into one draw, preserving group/batch order and every sprite payload.
+std::vector<particle::ParticleSpriteBatch> take_particle_sprites(std::vector<ParticleGroup>& groups);
 // Port-only (132vc1, research/VITA.md "Render pass on the Vita's cores (132vc1)"): prepare_particle_groups' timing,
 // totals since the start, kept only in the profile build (OMEGA_ZONE_PROFILE: the Vita's; zeros elsewhere).
 // Microseconds; program_us / sprite_us add every thread's time (the work), wall_us is the callers' (the wait).

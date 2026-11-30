@@ -7,10 +7,12 @@
 // the level's end state, with every service the natives reach answered at its
 // original call site in the original order:
 //   native   - a ported function (world_teardown.hpp, level_teardown_callees.hpp,
-//              video_frame.hpp 0036c960, static_instance.hpp 003d1020);
+//              video_frame.hpp 0036c960, static_instance.hpp 003d1020; the live
+//              LAN core also hosts the two raw callback flushes 003e9c20);
 //   port     - the port's counterpart runs here (PlayTeardownActions): the pad
 //              vibration stop 0026bd60 / 0026be70(0), the tremor list free
 //              00272920 and the vision effect resets 002609e0 / 00260990 / 0025fbb0;
+//              live LAN retained pending messages clear at 003c8c70;
 //   pass     - the level object the service destroys is, in the port, a local of
 //              omega_play's level pass, released when the pass ends (the next
 //              level's pass builds its own);
@@ -52,9 +54,13 @@ namespace omega {
 class LevelLoadMemory;
 
 // Original World_Teardown multiplayer globals and its external network
-// services. The callback is required for an MP run. It must dispatch each
-// address to the real session service, return the lobby pointer for 004294c0,
+// services, the core's two live 003e9c20 callback flushes and the retained
+// pending-message counterpart at 003c8c70. The callback
+// is required for an MP run. It must dispatch each address to the real session
+// or callback service, return the lobby pointer for 004294c0,
 // and may write the mirror (for example, 0042e6d0 can change G+1c7).
+// For callback/message cleanup, synchronize the three mirrored mode globals
+// in both directions so destructors see the original early/late teardown state.
 // There are no default or success-shaped network answers.
 struct PlayTeardownNetwork {
     std::uint8_t multiplayer_5721c8{1};

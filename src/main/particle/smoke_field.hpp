@@ -52,8 +52,8 @@ struct SmokeFieldHost {
     // 00236f20(+80) inline: the effect table entry's id (+0), or nullopt for
     // no entry (flag byte +4 clear or index >= 0x29).
     std::function<std::optional<std::int32_t>(std::int8_t)> effect_id;
-    // *(00159560(004ffc14)) vt+f4 (the player's 'flor' root world matrix,
-    // 00132280); nullopt when the camera object is null.
+    // 00234c40: the current g_CameraObject front entry's virtual matrix;
+    // nullopt when the camera object is null.
     std::function<std::optional<SmokeMatrix>()> camera;
     std::function<std::uint32_t()> random;  // 00127dd0
     // 0036b180(0x70) then 003a2dd0(mem, id, &identity with row 3 = position, 1.0).

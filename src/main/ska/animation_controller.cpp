@@ -268,7 +268,9 @@ void clear_motions(AnimationController& controller,const MotionDeliveryHooks& ho
     auto next=controller;next.effects.clear();cancel(next,next.active,delivery);cancel(next,next.queued,delivery);
     next.active.clear();next.queued.clear();controller=std::move(next);
 }
-void update_animation_controller(AnimationController& controller,AnimationPlayerState& player,
+namespace {
+template<bool staged>
+void update_controller_frame(AnimationController& controller,AnimationPlayerState& player,
     const AnimationGraph& graph,const SkeletonDefinition& skeleton,const AnimationClipBank& clips,
     float dt,const RootMotionConstraint& constraint,const MotionDeliveryHooks& hooks) {
     OperationGuard guard(controller,true);
@@ -276,7 +278,15 @@ void update_animation_controller(AnimationController& controller,AnimationPlayer
     if(finite(dt)<0||controller.active.size()+controller.queued.size()>256||
         (controller.active.empty()&&(!controller.queued.empty()||controller.terminal_threshold_enabled)))
         throw std::runtime_error("Motion controller requires bounded state");
-    auto next=controller;auto next_player=player;next.effects.clear();
+    auto&& next=[&]()->decltype(auto){
+        if constexpr(staged)return (controller);
+        else return AnimationController(controller);
+    }();
+    auto&& next_player=[&]()->decltype(auto){
+        if constexpr(staged)return (player);
+        else return AnimationPlayerState(player);
+    }();
+    next.effects.clear();
     finite(next.terminal_width);finite(next.terminal_bias);
     std::vector<Visited> visited;
     std::vector<AnimationRootRequest> requests;
@@ -337,7 +347,18 @@ void update_animation_controller(AnimationController& controller,AnimationPlayer
         for(const auto& r:next.active) hosts.push_back(r.host);
         return hosts;
     };
-    update_animation_player(next_player,graph,skeleton,clips,requests,dt,constraint,after_graph);
-    controller=std::move(next);player=std::move(next_player);
+    detail::update_animation_player_staged(next_player,graph,skeleton,clips,requests,dt,constraint,after_graph);
+    if constexpr(!staged){controller=std::move(next);player=std::move(next_player);}
+}
+}
+void update_animation_controller(AnimationController& controller,AnimationPlayerState& player,
+    const AnimationGraph& graph,const SkeletonDefinition& skeleton,const AnimationClipBank& clips,
+    float dt,const RootMotionConstraint& constraint,const MotionDeliveryHooks& hooks) {
+    update_controller_frame<false>(controller,player,graph,skeleton,clips,dt,constraint,hooks);
+}
+void detail::update_animation_controller_staged(AnimationController& controller,AnimationPlayerState& player,
+    const AnimationGraph& graph,const SkeletonDefinition& skeleton,const AnimationClipBank& clips,
+    float dt,const RootMotionConstraint& constraint,const MotionDeliveryHooks& hooks) {
+    update_controller_frame<true>(controller,player,graph,skeleton,clips,dt,constraint,hooks);
 }
 }

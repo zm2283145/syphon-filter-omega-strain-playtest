@@ -164,11 +164,9 @@ void update_camera_rig(CameraRigState& s,float elapsed,const CameraCollisionHost
     const float inverse=checked(1.0F/elapsed);
     auto n=s;
     // Shake: the amplitude curve +b20 (the tremor manager's 002726f0 target)
-    // steps with 0017dff0, the delayed curve +b58 with 0017dea0 (nothing in the
-    // port writes it: only its rest state is hosted).
+    // steps with 0017dff0; the delayed curve +b58 steps with 0017dea0.
     step_camera_scalar_curve(n.shake_b20,elapsed,inverse);
-    if(n.shake_b58.current!=0||n.shake_b58.target!=0)
-        throw std::runtime_error("unhosted(0x17dea0): the camera shake curve +b58");
+    step_camera_pulsed_shake(n.shake_b58,n.shake_delay_b90,n.shake_fade_b94,elapsed,inverse);
     const float amplitude=add(n.shake_b20.current,n.shake_b58.current);   // 0017de90 + 0017de80
     if(!(amplitude<=0)) {
         // 0017a6ec..0017a764: (0, amplitude, 0, 0) by the transpose of the
@@ -302,11 +300,12 @@ void update_camera_rig(CameraRigState& s,float elapsed,const CameraCollisionHost
         update_camera_zoom(n.zoom_170,*zoom);
         view_fov=n.zoom_170.fov_8;                                     // lwc1 +178
     }
-    n.fov_a90.target=checked(1.0F/checked(1.0F/checked(std::tan(mul(0.5F,view_fov)))));
+    // 0017a640 (decomp cGameCamera_UpdateMotion): Libc_Tanf 00121a10 and Libc_Atanf 001212e0, the game's fdlibm.
+    n.fov_a90.target=checked(1.0F/checked(1.0F/checked(game_tanf(mul(0.5F,view_fov)))));
     retime_camera_scalar_curve(n.fov_a90,0.15F);
     step_camera_scalar_curve(n.fov_a90,elapsed,inverse);
     const float slope=checked(1.0F/checked(1.0F/n.fov_a90.current));
-    n.half_fov_60=mul(0.5F,mul(2.0F,checked(std::atan(slope))));
+    n.half_fov_60=mul(0.5F,mul(2.0F,checked(game_atanf(slope))));
     s=n;
 }
 }

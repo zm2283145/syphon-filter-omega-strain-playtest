@@ -12,14 +12,16 @@
 // alive at the start of the call in creation order, then the area objects
 // alive at the start of the call. An area created by a detonation is first
 // updated by the next call. The objects' activation and registration
-// (0040c9d0) and the retire timers are recorded, not simulated: a retired
-// projectile or a done area is dropped from the lists.
+// (0040c9d0) remain represented by these lists. Retired projectiles leave
+// traversal immediately; with schedule_delete they remain weak sound owners
+// until the engine callback releases them. Done areas leave the area list.
 #include "actor_animation_receiver.hpp"
 #include "area_effect.hpp"
 #include "thrown_projectile.hpp"
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <memory>
 #include <vector>
 
 namespace omega {
@@ -34,6 +36,9 @@ struct ThrowWorldConfig {
     std::int32_t first_id{};                     // their +c
 };
 struct ThrowWorldHost {
+    // 003cb230: queue deletion on the engine callback clock. Without this
+    // service, standalone simulations retain the prior event-only behavior.
+    std::function<void(float seconds,std::function<void()> release)> schedule_delete;
     std::function<std::optional<ProjectileLosHit>(const RootVector& origin,const RootVector& displacement)> los;   // 004ea0b0, mask 0x10
     std::function<void(BulletHitRequest& request)> scan;                                                             // 0022ba30
     std::function<bool(const ObjectWeakHandle&)> valid;
@@ -92,6 +97,12 @@ public:
     std::uint64_t launch_discharge(const ObjectWeakHandle& owner,const std::array<RootVector,4>& frame,std::int32_t item,
         const RootVector& point,float arc);
     const std::vector<ThrownItem>& projectiles() const{return projectiles_;}
+    // Sound weak owners survive unregistering until the deferred destructor.
+    const ThrownProjectile* sound_projectile(std::uint32_t id) const;
+    const ThrownProjectile* sound_projectile_object(std::uint64_t object) const;
+    bool projectile_id_issued(std::uint32_t id) const{
+        return id>=static_cast<std::uint32_t>(config_.first_id)&&id<static_cast<std::uint32_t>(next_id_);
+    }
     const std::vector<AreaEffect>& areas() const{return areas_;}
     const RootVector& gravity() const{return config_.gravity;}
 private:
@@ -100,6 +111,7 @@ private:
     ThrowWorldHost host_;
     ThrowWorldConfig config_;
     std::vector<ThrownItem> projectiles_;
+    std::shared_ptr<std::vector<ThrownItem>> retired_{std::make_shared<std::vector<ThrownItem>>()};
     std::vector<AreaEffect> areas_;
     std::uint64_t next_object_{};
     std::int32_t next_id_{};

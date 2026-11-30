@@ -14,6 +14,7 @@
 
 namespace omega {
 namespace {
+constexpr std::uint64_t kNiCameraHandleBase=0x200000000ULL; // separate from sound_host_handle 0x100000000
 [[noreturn]] void fail(const std::string& what){throw std::runtime_error("NI event object: "+what);}
 float check(float v){
     if(!std::isfinite(v))fail("nonfinite arithmetic");
@@ -518,6 +519,47 @@ void NiEventWorld::queue_notice(int node,std::int32_t value){queue_.push_back({n
 void NiEventWorld::play(std::uint32_t id){queue_shuttle(need(id,"Play 00237960"),0,false);}
 void NiEventWorld::stop(std::uint32_t id){queue_shuttle(need(id,"Stop 00237930"),1,false);}
 void NiEventWorld::reset(std::uint32_t id){queue_shuttle(need(id,"00237900"),2,false);}
+bool NiEventWorld::receive_net_shuttle(std::uint32_t id,std::int32_t mode){
+    if(!contains(id))return false;
+    queue_shuttle(need(id,"0023f9a0"),mode,false);
+    return true;
+}
+bool NiEventWorld::camera_action(std::uint32_t id,bool remove,bool received){
+    // 00237780 / 00237650 (scripts), 0023f680 (receive). The receive's
+    // registry lookup is a quiet no-op for a missing object; the script
+    // already has its object pointer and must name a live record here.
+    const int n=received?find(id):need(id,remove?"DeactivateCamera 00237650":"ActivateCamera 00237780");
+    if(n<0)return false;
+    const auto& o=nodes_[static_cast<std::size_t>(n)];
+    if(o.kind!=5||!o.asset)return false; // +60 kind and +140 camera
+    if(!host_.camera_action)fail("NI event camera action without the game camera stack");
+    host_.camera_action(id,remove);
+    if(host_.camera_broadcast)host_.camera_broadcast(id,remove);
+    return true;
+}
+std::optional<std::uint64_t> NiEventWorld::camera_handle(std::uint32_t id) const{
+    const int n=find(id);
+    if(n<0)return std::nullopt;
+    const auto& o=nodes_[static_cast<std::size_t>(n)];
+    if(o.light||o.kind!=5||!o.asset)return std::nullopt;
+    // PORT-ONLY surrogate for the +140 camera pointer, separate from the
+    // NI event's own +c ID and from all 32-bit population GOBJ keys.
+    return kNiCameraHandleBase+static_cast<std::uint64_t>(n);
+}
+std::optional<std::uint32_t> NiEventWorld::camera_event_from_handle(std::uint64_t handle) const{
+    if(handle<kNiCameraHandleBase)return std::nullopt;
+    const auto n=handle-kNiCameraHandleBase;
+    if(n>=nodes_.size())return std::nullopt;
+    const auto& o=nodes_[static_cast<std::size_t>(n)];
+    return o.light||o.kind!=5||!o.asset?std::nullopt:std::optional<std::uint32_t>{o.id};
+}
+std::optional<NiMatrix> NiEventWorld::camera_world(std::uint32_t id) const{
+    const auto handle=camera_handle(id);
+    if(!handle)return std::nullopt;
+    const auto& o=nodes_[static_cast<std::size_t>(*handle-kNiCameraHandleBase)];
+    for(const bool ready:o.camera_rows)if(!ready)return std::nullopt;
+    return o.camera;
+}
 void NiEventWorld::end_state(std::uint32_t id){end_state_node(need(id,"SetEndState 00237870"));}
 void NiEventWorld::end_state_node(int n){
     auto& o=nodes_[static_cast<std::size_t>(n)];
@@ -579,12 +621,16 @@ void NiEventWorld::deliver(){
 void NiEventWorld::receive(const Message& m){
     auto& o=nodes_[static_cast<std::size_t>(m.node)];
     if(m.human_seen){                                                    // 0023b7d0 -> 0023e890 -> 003cea10
-        const bool handled=host_.human_seen?host_.human_seen(o.id,m.actor):false;
+        const bool handled=m.received_human_seen
+            ? (host_.received_human_seen?host_.received_human_seen(o.id,m.target_generation,m.who,m.who_generation):false)
+            : (host_.human_seen?host_.human_seen(o.id,m.actor):false);
         human_seen_.push_back({o.id,m.actor,handled});
         return;
     }
     if(m.beam){                                                          // 0023b7d0 -> 0023e890 -> 003cea10
-        const bool handled=host_.beam?host_.beam(o.id,m.actor):false;
+        const bool handled=m.received_beam
+            ? (host_.received_beam?host_.received_beam(o.id,m.target_generation,m.who,m.who_generation):false)
+            : (host_.beam?host_.beam(o.id,m.actor):false);
         beams_.push_back({o.id,m.actor,m.flags,handled});
         return;
     }
@@ -856,7 +902,10 @@ void NiEventWorld::update_beam(int n){
         m.actor=player->actor;
         m.flags=flags;
         m.byte_20=true;                                                  // 0023af4c: *005721c8 == 0 (single player)
-        queue_.push_back(m);                                             // 003c9420(msg, nie, 0)
+        if(host_.multiplayer&&!(host_.beam_is_host?host_.beam_is_host():host_.session_host)){
+            if(!host_.beam_to_host)fail("0023af4c: multiplayer joiner beam needs 003c9420 host route");
+            host_.beam_to_host(id,player->actor);
+        }else queue_.push_back(m);                                      // 003c9420(msg, nie, 0)
     }
 }
 
@@ -888,8 +937,8 @@ void NiEventWorld::update_camera(int n){
         m.node=n;                                                        // +ce8 (0017ff98: the NIE)
         m.human_seen=true;
         m.actor=player->actor;                                           // +24
-        m.byte_20=true;                                                  // single player (*005721c8 == 0)
-        queue_.push_back(m);                                             // 003c9420(msg, +ce8, 0)
+        m.byte_20=!host_.multiplayer;                                    // *005721c8 == 0
+        if(!host_.multiplayer)queue_.push_back(m);                      // 003c9420: kind zero is discarded in MP
         nodes_[static_cast<std::size_t>(n)].camera_ce0=15;               // 0017e390
     }
 }
@@ -992,6 +1041,29 @@ void NiEventWorld::set_enabled(std::uint32_t id,bool enable){
 bool NiEventWorld::enabled(std::uint32_t id) const{return nodes_[static_cast<std::size_t>(need(id,"+2c"))].enabled_2c;}
 
 bool NiEventWorld::contains(std::uint32_t id) const{return find(id)>=0;}
+
+void NiEventWorld::queue_received_human_seen(std::uint32_t object,std::uint64_t target_generation,
+                                              std::optional<std::uint32_t> who,std::uint64_t generation){
+    const int node=find(object);
+    if(node<0)return; // 0017a080: null target does not queue
+    Message m{};
+    m.node=node;
+    m.human_seen=true;
+    m.received_human_seen=true;
+    m.who=who;
+    m.who_generation=generation;
+    m.target_generation=target_generation;
+    queue_.push_back(m);
+}
+void NiEventWorld::queue_received_beam(std::uint32_t object,std::uint64_t target_generation,
+                                       std::optional<std::uint32_t> who,std::uint64_t generation){
+    const int node=find(object);
+    if(node<0)return; // 00282880: null target does not queue
+    Message m{};
+    m.node=node;m.beam=true;m.received_beam=true;
+    m.who=who;m.who_generation=generation;m.target_generation=target_generation;
+    queue_.push_back(m);
+}
 bool NiEventWorld::playing(std::uint32_t id) const{return nodes_[static_cast<std::size_t>(need(id,"playing"))].playing_130;}
 bool NiEventWorld::present(std::uint32_t id) const{return nodes_[static_cast<std::size_t>(need(id,"present"))].present_2d;}
 bool NiEventWorld::switched_on(std::uint32_t id) const{return nodes_[static_cast<std::size_t>(need(id,"switched_on"))].sw.on;}
@@ -1093,9 +1165,17 @@ RootVector NiEventWorld::position(std::uint32_t id) const{
     if(!o.light&&o.sw.on&&o.asset&&o.present_2d&&o.enabled_2c){
         // 003cd260: +88 (0023a250 -> the asset's vt+88; +dc, +140, +2d, +2c, !+2e); with bounds, their centre
         // through the +50 world.
-        if((o.kind!=1&&o.kind!=3)||!host_.asset_bounds)
-            fail("the position of "+hex(id)+": the asset bounds 0023a250 are not hosted");
-        if(const auto b=host_.asset_bounds(o.id)){
+        // Port fix: a kind-6 beam's asset reads the same vt+88 bounds, hosted for it as beam_asset_bounds.
+        std::optional<VumBounds> b;
+        if(o.kind==6&&host_.beam_asset_bounds){
+            const auto beam=host_.beam_asset_bounds(o.id);
+            b=VumBounds{beam[0],beam[1]};
+        }else{
+            if((o.kind!=1&&o.kind!=3)||!host_.asset_bounds)
+                fail("the position of "+hex(id)+": the asset bounds 0023a250 are not hosted");
+            b=host_.asset_bounds(o.id);
+        }
+        if(b){
             for(std::size_t r=0;r<4;++r)
                 if(!o.node_rows[r])fail("the position of "+hex(id)+": "+o.node_reason);
             return object_position_e4(&o.node,b);

@@ -76,6 +76,10 @@ std::uint32_t SoundIopHost::owner_serial(std::uint32_t owner) {
     if (!owner_serial_hook) unhosted("00150c60", "an owned sound's object serial");
     return owner_serial_hook(owner);
 }
+void SoundIopHost::broadcast_sound(const GameSoundMessage& message) {
+    if (!sound_broadcast_hook) unhosted("003c9420", "the multiplayer queued sound route");
+    sound_broadcast_hook(message);
+}
 void SoundIopHost::send_player_music(std::uint32_t owner, std::string_view name, bool stop) {
     if (!player_music_hook) unhosted("001c6890 / 001c6a00", "the multiplayer player-targeted music route");
     player_music_hook(owner, name, stop);
@@ -708,8 +712,7 @@ std::int32_t SoundIopHost::snd(std::uint32_t address, const std::vector<std::int
         if (!streams_open_) return 0;                            // *0053dc00 == 0
         if (!bank_commands_.empty()) snd(0x3a85e0, {});
         // 173d4: 11260 again (the streams are gone), then 17220 frees the buffers' sound RAM (ef68).
-        for (auto& [handle, s] : streams_)
-            if (s.voice && mixer_.playing(*s.voice)) mixer_.stop(*s.voice);
+        for (auto& [handle, s] : streams_)stop_stream(s);
         streams_.clear();
 #ifdef __vita__
         drop_unheard_clips();
@@ -733,8 +736,7 @@ std::int32_t SoundIopHost::snd(std::uint32_t address, const std::vector<std::int
         return 0;
     }
     case 0x3a7310: {                                             // cmd 0x34 (0de4 -> 11260): the stream channels released
-        for (auto& [handle, s] : streams_)
-            if (s.voice && mixer_.playing(*s.voice)) mixer_.stop(*s.voice);
+        for (auto& [handle, s] : streams_)stop_stream(s);
         if (!streams_.empty()) log_.push_back("003a7310 streams released: " + std::to_string(streams_.size()));
         streams_.clear();
 #ifdef __vita__
@@ -746,8 +748,8 @@ std::int32_t SoundIopHost::snd(std::uint32_t address, const std::vector<std::int
     case 0x3a8210:                                               // a bank unload (cmd 6, 048c -> 8e30)
         bank_command(address, args);
         return 0;
-    case 0x3a81a0:                                               // a free stream channel
-        return 1;
+    case 0x3a81a0:                                               // blocking cmd 0x0a: 0528 -> 1a528
+        return volume_.master.at(static_cast<std::size_t>(arg(0)));
     case 0x3a8260:                                               // a bank load (IRX 93ac)
         return load_bank(static_cast<std::uint32_t>(arg(0)), static_cast<std::uint32_t>(arg(1)));
     case 0x3a8000: case 0x3a8070:                                // user data / play (cmds 0x56 / 0x5c)
@@ -786,8 +788,14 @@ std::int32_t SoundIopHost::snd(std::uint32_t address, const std::vector<std::int
             bank_command(address, args);
             return 0;
         }
-        auto& s = stream(static_cast<std::uint32_t>(arg(0)), "003a7f00");
-        if (s.ended || s.stopped) return 0;                      // de2c finds no stream: c268 returns 0
+        const auto handle=static_cast<std::uint32_t>(arg(0));
+        const auto slot=static_cast<std::size_t>(arg(6));
+        const auto it=streams_.find(handle);
+        if(it==streams_.end()||it->second.ended||it->second.stopped){
+            replies_.push_back({0,slot});                       // de2c misses: c268 returns zero
+            return 0;
+        }
+        auto& s=it->second;
         auto flags = static_cast<std::uint32_t>(arg(1));
         if ((flags & 6) == 6) flags &= ~2U;
         const auto volume = (flags & 1) ? arg(2) : 0x7fffffff;
@@ -798,29 +806,34 @@ std::int32_t SoundIopHost::snd(std::uint32_t address, const std::vector<std::int
             apply_volume(s);
         }
         if (flags & 4) {                                         // 2bbc(handle, pan, 0, 0x1e, 4)
-            std::size_t used = 0;                                // e9fc: the 64 records of the pool 0x2386c
-            for (const auto& [h, other] : streams_) used += other.fade.has_value() + other.glide.has_value();
             snd989::GlideStream view{static_cast<std::int16_t>(s.pan), s.glide};
-            const auto call = snd989::glide_start(view, used < 64, arg(3), 0, 0x1e, 4);
+            const auto call = snd989::glide_start(view, engine_->effect_available(), arg(3), 0, 0x1e, 4);
             s.glide = view.glide;
+            sync_effect_lease(s.glide.has_value(),s.glide_lease);
             glide_result(s, call.set_pan);
         }
         if (flags & 0x18) unhosted((flags & 8) ? "0000c5e4" : "0000c580", "the 989snd restart flag " + hex(flags));
+        // c268 returns the live handle; 09cc writes that RPC reply, and the
+        // EE callback runs at 003a85e0 just like the bank-handle branch.
+        replies_.push_back({static_cast<std::int32_t>(handle),slot});
         return 0;
     }
     case 0x3a7ec0: {                                             // stream fade: cmd 0x22, 0a14 -> 3b1c(handle, s16 vol, time, mode)
         const auto handle = static_cast<std::uint32_t>(arg(0));
-        auto& s = stream(handle, "003a7ec0");
+        if(handle&0x80000000U)unhosted("00003b1c","a bank sound fade");
+        const auto it=streams_.find(handle);
+        if(it==streams_.end())return 0;                         // de2c misses: 3b1c unlocks and returns
+        auto& s=it->second;
         log_.push_back("003a7ec0 fade " + member_at(s.sector) + " (handle " + std::to_string(handle) + ") to "
                        + std::to_string(static_cast<std::int16_t>(arg(1))) + " over " + std::to_string(static_cast<std::int16_t>(arg(2)))
                        + " ticks mode " + std::to_string(static_cast<std::int16_t>(arg(3))));
         if (s.ended || s.stopped) return 0;                      // de2c finds no stream: 3b1c returns
-        std::size_t used = 0;                                    // e9fc: the 64 records of the pool 0x2386c
-        for (const auto& [h, other] : streams_) used += other.fade.has_value() + other.glide.has_value();
+
         auto view = fade_view(s);
-        const auto call = snd989::fade_start(view, used < 64, static_cast<std::int16_t>(arg(1)), static_cast<std::int16_t>(arg(2)),
+        const auto call = snd989::fade_start(view, engine_->effect_available(), static_cast<std::int16_t>(arg(1)), static_cast<std::int16_t>(arg(2)),
                                              static_cast<std::int16_t>(arg(3)));
         s.fade = view.fade;
+        sync_effect_lease(s.fade.has_value(),s.fade_lease);
         fade_result(handle, s, call.stop, call.set_volume);
         return 0;
     }
@@ -845,8 +858,10 @@ std::int32_t SoundIopHost::snd(std::uint32_t address, const std::vector<std::int
             bank_command(address, args);
             return 0;
         }
-        auto& s = stream(handle, "003a8040");
-        if (s.voice && mixer_.playing(*s.voice)) mixer_.stop(*s.voice);
+        const auto it=streams_.find(handle);
+        if(it==streams_.end())return 0;                         // c060: an absent handle is already stopped
+        auto& s=it->second;
+        stop_stream(s);
         log_.push_back("003a8040 stop " + member_at(s.sector) + " (handle " + std::to_string(handle) + ")");
         streams_.erase(handle);
         return 0;
@@ -878,12 +893,6 @@ std::int32_t SoundIopHost::snd(std::uint32_t address, const std::vector<std::int
     }
 }
 
-SoundIopHost::Stream& SoundIopHost::stream(std::uint32_t handle, const char* address) {
-    const auto it = streams_.find(handle);
-    if (it == streams_.end()) throw std::runtime_error(std::string("Game sound host: ") + address + " on an unknown stream handle");
-    return it->second;
-}
-
 void SoundIopHost::apply_volume(Stream& s) {
     if (!s.voice) return;
     // The channel pans of the VAG / VPK setup (000149xx): mono 0 (0x14a74), stereo 270 and 90 (0x14a18).
@@ -909,11 +918,23 @@ snd989::FadeStream SoundIopHost::fade_view(const Stream& s) {
     return view;
 }
 
+void SoundIopHost::sync_effect_lease(bool present,std::uint32_t& lease) {
+    if(present&&!lease){
+        lease=engine_->lease_effect();
+        if(!lease)throw std::logic_error("989snd: host effect allocation lost its reserved capacity");
+    }else if(!present&&lease){
+        engine_->release_effect_lease(lease);lease=0;
+    }
+}
+void SoundIopHost::release_stream_effects(Stream& s) {
+    s.fade.reset();s.glide.reset();
+    sync_effect_lease(false,s.fade_lease);sync_effect_lease(false,s.glide_lease);
+}
+
 void SoundIopHost::stop_stream(Stream& s) {
     if (s.voice && mixer_.playing(*s.voice)) mixer_.stop(*s.voice);
     s.voice.reset();
-    s.fade.reset();
-    s.glide.reset();
+    release_stream_effects(s);
     s.stopped = true;
 }
 
@@ -949,12 +970,14 @@ void SoundIopHost::tick() {
             auto view = fade_view(s);
             const auto step = snd989::fade_tick(view);
             s.fade = view.fade;
+            sync_effect_lease(s.fade.has_value(),s.fade_lease);
             if (step) fade_result(handle, s, step->stop, step->set_volume);
         }
         if (s.stopped || !s.glide) continue;
         snd989::GlideStream view{static_cast<std::int16_t>(s.pan), s.glide};
         const auto call = snd989::glide_tick(view);
         s.glide = view.glide;
+        sync_effect_lease(s.glide.has_value(),s.glide_lease);
         if (call) glide_result(s, call->set_pan);
     }
     engine_errors();
@@ -1137,6 +1160,7 @@ void SoundIopHost::mix(std::size_t frames, std::vector<std::int16_t>& out) {
                 if (!s.voice || *s.voice != voice) continue;
                 s.ended = true;
                 s.voice.reset();
+                release_stream_effects(s);
                 replies_.push_back({0, s.slot});
                 log_.push_back("stream end " + member_at(s.sector) + " (handle " + std::to_string(handle) + ")");
             }

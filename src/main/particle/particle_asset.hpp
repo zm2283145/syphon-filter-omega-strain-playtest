@@ -160,6 +160,9 @@ public:
     // called by 003ff8b0 / 003ff5d0 for a remote client's message): +2c only,
     // nothing is sent.
     void net_set_on(bool on) { on_ = on; }
+    // Inherited GOBJ NetActivate / NetDeactivate (003ce810 / 003ce7d0)
+    // change only +2d, without creating, deleting or restarting the effect.
+    void net_set_present(bool present) { present_ = present; }
     // vt+8c 001c5670 (ScaleBBox(PARTICLE_GOBJ)): +70 = f12.
     void set_scale(float scale) { scale_ = scale; }
     // vt+48 001c57a0 (dt in f12); `node_matrix` is the asset node's 64-byte

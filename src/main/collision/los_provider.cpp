@@ -29,9 +29,9 @@ const LosRegionBounds& bounds(const LosSpatialObject& object) {
 bool contains(const LosRegionBounds& box,const RootVector& point) {
     // The original tests XYZ MAC sign bits after each vector subtraction.
     bool lower=true,upper=true;
-    for (std::size_t i=0;i<3;++i) if (sub(point[i],box.minimum[i])<0) lower=false;
+    for (std::size_t i=0;i<3;++i) if (std::signbit(sub(point[i],box.minimum[i]))) lower=false;
     if (!lower) return false;
-    for (std::size_t i=0;i<3;++i) if (sub(box.maximum[i],point[i])<0) upper=false;
+    for (std::size_t i=0;i<3;++i) if (std::signbit(sub(box.maximum[i],point[i]))) upper=false;
     return upper;
 }
 float diagonal_squared(const LosRegionBounds& box) {

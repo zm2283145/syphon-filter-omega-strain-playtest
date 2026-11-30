@@ -287,6 +287,10 @@ std::optional<omega::AgentPacking> GuiHost::profile_appearance(std::int32_t) {
     unhosted(0x3609f0, "the agent's appearance (*(agent + 9a4))");
 }
 bool GuiHost::port_lan_play() { return false; }
+bool GuiHost::port_online_profiles() { return false; }
+std::vector<OnlineServerProfile> GuiHost::port_online_profile_rows() { return {}; }
+bool GuiHost::port_online_profile_select(std::int32_t) { return false; }
+bool GuiHost::port_online_profile_save(std::int32_t, const std::string&, const std::string&) { return false; }
 bool GuiHost::net_session() { return false; }  // 004294c0: byte 00572488 is never set (no network start)
 std::int32_t GuiHost::net_start() {
     unhosted(0x2ca710, "the online start (003a6710 modules, MUIS / DNS, 002ea4f0, 00429510 DME)");
@@ -359,6 +363,7 @@ std::int32_t GuiHost::lobby_join(std::int32_t) { unhosted(0x44e430, "the Medius 
 void GuiHost::lobby_join_end() { unhosted(0x44e340, "the Medius join's end"); }
 void GuiHost::lobby_set_state(std::int32_t) { unhosted(0x33e9d0, "the lobby state store (session +255c)"); }
 void GuiHost::net_update() { unhosted(0x429d30, "the DME update"); }
+std::optional<std::int32_t> GuiHost::lobby_level_info() { return std::nullopt; }
 std::int64_t GuiHost::lobby_clock_ms() { unhosted(0x3698b0, "the lobby join's clock"); }
 std::int32_t GuiHost::lobby_own_id() { unhosted(0x2abe9c, "the account id (session +2480)"); }
 GuiHost::LobbyGameList GuiHost::lobby_game_list() { unhosted(0x447790, "the Medius game list"); }
@@ -541,6 +546,9 @@ void GuiHost::eqm_accept(const std::array<std::int32_t, 10>&, std::int32_t) {
 }
 void GuiHost::eqm_start() { unhosted(0x36a0f0, "the level start after the loadout screen"); }
 void GuiHost::eqm_resume() { unhosted(0x12eee0, "the game resume after the loadout screen"); }
+bool GuiHost::go_player_controller(std::int32_t) { unhosted(0x29ae60, "the player's controller virtual +54"); }
+std::string GuiHost::go_player_name(std::int32_t) { unhosted(0x2c9270, "the player callout name"); }
+void GuiHost::go_send_kick(std::int32_t) { unhosted(0x29a698, "the local human's kick sender"); }
 std::optional<GuiHost::NetPlayer> GuiHost::es_player(std::int32_t) { unhosted(0x3fb8d0, "the network game's player map"); }
 void GuiHost::es_set_status(std::int32_t, std::uint8_t) { unhosted(0x184c60, "a network player's status"); }
 std::uint8_t GuiHost::es_local_status() { unhosted(0x184c80, "the local player's status"); }
@@ -562,6 +570,7 @@ void GuiHost::es_add_disguise(std::int32_t player, std::int32_t, std::uint32_t s
 void GuiHost::es_send_agent_data() { unhosted(0x12eee0, "cGameSystem_SendAgentData"); }
 void GuiHost::es_sound(const std::array<char, 8>&, std::uint32_t) { unhosted(0x1ca210, "the roster's player sound"); }
 std::string GuiHost::es_agent_rank(std::int32_t) { unhosted(0x336110, "a network player's rank text"); }
+std::optional<std::string> GuiHost::es_platform_tag(std::int32_t) { return std::nullopt; }  // PORT-ONLY (134p5n3)
 void GuiHost::es_clear_pending() { unhosted(0x168844, "the loadout pending byte 004ffc29"); }
 std::int32_t GuiHost::port_cheat_count() { return 0; }
 bool GuiHost::port_cheat_action(std::int32_t) { return false; }
@@ -3754,6 +3763,18 @@ void GuiRuntime::cc_level_block(std::int32_t idx) {  // 002cc820
     }
 }
 
+std::uint8_t mission_select_app_250(std::string_view level) {  // 002cc8e0 -> 002cc820: o->a
+    for (std::size_t i = 0; i < cc_level_names.size(); ++i) {
+        const std::string_view name = cc_level_names[i];
+        if (name.size() == level.size() &&
+            std::equal(name.begin(), name.end(), level.begin(), [](char a, char b) {
+                return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+            }))
+            return cc_app_250[i];
+    }
+    return 0;  // 002cc820(o, -1): o->a = 0
+}
+
 std::uint8_t GuiRuntime::cc_event(Widget* w, Widget* sender, std::uint32_t type, std::int32_t a3, std::int32_t t0) {  // 002958b0
     auto& c = *w->cc;
     const std::uint32_t t = type & 0xffff;
@@ -5882,7 +5903,7 @@ void GuiRuntime::go_init(Widget* w) {  // 0029b360
     o.video_mode = of("value_videomode", WidgetClass::button);
     o.players = of("player_list", WidgetClass::textlist);
     o.config_select = find(w, "select_config_select");
-    // players +88 = config_select: the list's companion widget, which no hosted list path reads.
+    if (o.players) o.players->list->cursor = o.config_select; // original +88 companion
     for (std::size_t i = 0; i < 2; ++i) {
         o.audio_mode[i] = host_.get_string("AudioMode" + std::to_string(i));
         o.video_text[i] = host_.get_string("VideoMode" + std::to_string(i));
@@ -5929,14 +5950,44 @@ void GuiRuntime::go_update(Widget* w, float dt) {  // 0029b920
         const auto elapsed = static_cast<std::uint64_t>(static_cast<std::int64_t>(host_.time_ms()) - o.t7c);
         if (elapsed >= 0x1f41) go_video_revert(w, true);
     }
-    if (o.sel == 3) unhosted(0x29ae60, "the kick list update");
-    if (o.buttons[3] && (o.buttons[3]->flags & flag_enabled) && go_players() < 2)
+    if (o.sel == 3) go_kick_list(w);
+    else if (o.buttons[3] && (o.buttons[3]->flags & flag_enabled) && go_players() < 2)
         o.buttons[3]->flags &= ~flag_enabled;
+}
+
+void GuiRuntime::go_kick_list(Widget* w) { // 0029ae60
+    auto& o = *w->go;
+    if (!o.players) return;
+    if (go_players() < 2) {
+        go_menu(w);
+        if (o.buttons[3]) o.buttons[3]->flags &= ~flag_enabled;
+        set_focus(o.buttons[2]); // +a4, the video group
+        return;
+    }
+    const auto selected = o.players->list->row;
+    list_clear(o.players);
+    for (std::int32_t i = 0; i < 4; ++i) {
+        const auto p = host_.es_player(i);
+        if (!p || p->local) continue;
+        const auto id = !g.b_21c8 ? 0 : host_.go_player_controller(i)
+            ? static_cast<std::int32_t>((p->key & 0x7f000000u) >> 24) - 1 : -1;
+        if (id >= 0 && id < 4) list_add(o.players, host_.go_player_name(i), id, 0);
+    }
+    array_select(o.players, 0, selected < o.players->list->items.size() ? selected : 0);
+    if (o.config_select) {
+        if (canvas_.focus == o.players && !o.players->list->items.empty()) o.config_select->flags |= flag_visible;
+        else o.config_select->flags &= ~flag_visible;
+    }
 }
 
 std::int32_t GuiRuntime::go_players() {  // 0029bdb0
     if (!g.b_21c8) return 1;
-    unhosted(0x3fb8d0, "the network player count");
+    // 0029bdb0 counts the four cNetObj_GetPlayer slots, not lobby members
+    // or transport connections. The roster already exposes that exact map.
+    std::int32_t count = 0;
+    for (std::int32_t i = 0; i < 4; ++i)
+        if (host_.es_player(i)) ++count;
+    return count;
 }
 
 std::uint8_t GuiRuntime::go_input(Widget* w, const PadEvent& ev) {  // 00299b90
@@ -5990,7 +6041,17 @@ std::uint8_t GuiRuntime::go_event(Widget* w, Widget* sender, std::uint32_t type,
         return 1;
     }
     if (t == 0x10 && a3 == 1 && sender->id10 != -1) return 1;
-    if (t == 0x13 && sender == o.players) unhosted(0x29a220, "the kick list selection");
+    if (t == 0x13 && sender == o.players) {
+        const auto name = list_text(o.players, t0);
+        const auto fmt = host_.get_string("KickMessageSend"); // 004aa790
+        if (fmt && name) {
+            char text[128]{};
+            std::snprintf(text, sizeof text, fmt->c_str(), name->c_str());
+            o.kick_client = list_id(o.players, t0);
+            popup_open(5, host_.get_string("KickTitleSend"), std::string(text), w, 0xd);
+        }
+        return 1;
+    }
     if (t == 2) {
         if (sender->id10 != -1) {
             go_enter(w);
@@ -6054,7 +6115,7 @@ std::uint8_t GuiRuntime::go_event(Widget* w, Widget* sender, std::uint32_t type,
             return 1;
         }
         if (a3 == 0xd) {
-            if (t == 0x1a) unhosted(0x29a698, "the kick popup accepted");
+            if (t == 0x1a) host_.go_send_kick(o.kick_client);
             return 1;
         }
         return save_widget_event(w, sender, type, a3, t0);
@@ -6833,7 +6894,7 @@ std::int64_t GuiScript::config(const std::string& key) const {
         {"popup", 100}, {"save0", 0}, {"b38", 0}, {"eeb0", 0}, {"s330", 0}, {"kb51", 0}, {"kb52", 1},
         {"lang", 0}, {"a701", 0}, {"kbmod", 0}, {"font0", 0}, {"fh", 0x10}, {"a2e", 0}, {"load", 0},
         {"b506488", 0}, {"b506490", 0}, {"b51eea0", 0}, {"b51eea8", 0}, {"b5723d0", 0}, {"b532fe8", 0},
-        {"a30", 0}, {"port_lan", 0}, {"a31", 0}, {"a32", 0}, {"clp", 0}, {"done", 0}, {"f8", 0}, {"zeus", 0}, {"ukc", 0},
+        {"a30", 0}, {"port_lan", 0}, {"port_online", 0}, {"a31", 0}, {"a32", 0}, {"clp", 0}, {"done", 0}, {"f8", 0}, {"zeus", 0}, {"ukc", 0},
         {"pb68", 0}, {"pb72", 0}, {"pb73", 0}, {"b868", 1}, {"bb5", 1}, {"svp", 0}, {"svi", -1},
         {"oc10", 0}, {"p9a0", 0}, {"lan_mode", 0}, {"lan_hosting", 0}, {"lan_continuing", 0}, {"lan_host_ok", 1},
         {"lan_reply", 1}, {"lan_join_ok", 1},
@@ -6965,6 +7026,7 @@ GuiScript parse_gui_script(const std::string& text) {
             gm.host_name = arg(8);
             c.lgame.push_back(std::move(gm));
         }
+        else if (k == "lprof") c.online_profiles.push_back({arg(1), arg(2), to_int(arg(3)) != 0});
         else if (k == "lcfg") c.lcfg.push_back({static_cast<std::uint8_t>(to_int(arg(1))), from_hex(arg(2))});
         else if (k == "lsrv") c.lsrv.push_back({from_hex(arg(1)), from_hex(arg(2))});
         else if (k == "luni") c.luni.push_back({static_cast<std::int32_t>(to_int(arg(1))), from_hex(arg(2))});
@@ -7014,6 +7076,33 @@ public:
     std::uint8_t save = 0;
     bool lan_play = false;  // PORT-ONLY (132ln1): cfg port_lan
     bool port_lan_play() override { return lan_play; }
+    bool online_mode = false;
+    std::vector<OnlineServerProfile> online_rows;
+    bool port_online_profiles() override { return online_mode; }
+    std::vector<OnlineServerProfile> port_online_profile_rows() override { return online_rows; }
+    bool port_online_profile_select(std::int32_t row) override {
+        if (row < 0 || static_cast<std::size_t>(row) >= online_rows.size()) return false;
+        for (auto& p : online_rows) p.selected = false;
+        online_rows[static_cast<std::size_t>(row)].selected = true;
+        log_.push_back("profile selected " + std::to_string(row) + " " + online_rows[static_cast<std::size_t>(row)].server);
+        return true;
+    }
+    bool port_online_profile_save(std::int32_t row, const std::string& name, const std::string& server) override {
+        if (row < 0 || static_cast<std::size_t>(row) > online_rows.size() || name.empty() || server.empty()) return false;
+        if (static_cast<std::size_t>(row) == online_rows.size()) online_rows.push_back({name, server, true});
+        else online_rows[static_cast<std::size_t>(row)] = {name, server, true};
+        log_.push_back("profile saved " + std::to_string(row) + " " + name + " " + server);
+        return true;
+    }
+    std::int32_t net_start() override {
+        if (!online_mode) return GuiHost::net_start();
+        for (const auto& p : online_rows) if (p.selected) {
+            log_.push_back("profile net_start " + p.server);
+            session = true;
+            return 1;
+        }
+        return 0;
+    }
 
     std::string name(const Widget* w) const {
         if (!w) return "-";
@@ -7788,6 +7877,8 @@ std::vector<std::string> run_gui_script(const GuiScript& script, const std::vect
     g.app_31 = static_cast<std::uint8_t>(script.config("a31"));
     g.app_32 = static_cast<std::uint8_t>(script.config("a32"));
     host.lan_play = script.config("port_lan") != 0;  // PORT-ONLY (132ln1)
+    host.online_mode = script.config("port_online") != 0;
+    host.online_rows = script.online_profiles;
     g.lan_mode = static_cast<std::uint8_t>(script.config("lan_mode"));  // PORT-ONLY (132ln2): as after the LAN entry
     if (script.cc) {
         // checkpoint 118g: 0048b868, 004ffbb5, the saved panel / selection 0048b7a0 / 0048b7a4, the six saved

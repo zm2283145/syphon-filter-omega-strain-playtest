@@ -9,8 +9,8 @@
 
 namespace omega {
 
-// Material animators of VU1 program 13 (shader 13), created per model
-// instance and mesh record by 00376ad0 and stepped by the animator list
+// Material animators of VU1 program 13 (shader 13), created per shared VU
+// model and mesh record by 00376ad0 and stepped by the animator list
 // 003d24b0. Flag 2 scrolls the UVs through the q1 vector of the mesh's VU1
 // packet (program 13 adds q1.xy to the UV bias vf10, so the drawn UV is the
 // stored UV minus q1.xy, in texture repeats); flag 4 steps the frame of the
@@ -104,8 +104,15 @@ public:
     void set_reset(bool reset) { reset_ = reset; }
     bool reset() const { return reset_; }
     void update(float dt);                                                // 003d24b0
-    std::size_t size() const { return animators_.size(); }
-    MaterialAnimator& at(std::size_t registration) const { return *animators_.at(registration); }
+    std::size_t size() const;
+    // Registration IDs remain stable when another model unloads. A reload
+    // appends new registrations rather than shifting surviving tank handles.
+    std::size_t registration_count() const { return animators_.size(); }
+    bool contains(std::size_t registration) const { return registration < animators_.size() && animators_[registration] != nullptr; }
+    MaterialAnimator& at(std::size_t registration) const;
+    // 00376930 / 003d2630: unregister and destroy a model's [first,end)
+    // registrations. Removed slots are inert during reset and update.
+    void remove(std::size_t first, std::size_t end);
 
 private:
     std::vector<std::unique_ptr<MaterialAnimator>> animators_;   // registration order
@@ -131,5 +138,15 @@ std::size_t create_material_animators(const Mesh& mesh, std::size_t first_surfac
                                       std::vector<MaterialPacketHalf>& halves, MaterialAnimationList& list,
                                       std::vector<TextureFrameObject>& textures,
                                       std::function<std::uint32_t()> random = {});
+
+// The port stores placed geometry separately, but template VUMs share the
+// original model's packets and animators (003951b0). Map copies to canonical
+// surfaces rather than constructing/updating another animator.
+std::vector<std::size_t> material_packet_sources(std::size_t surface_count);
+void share_material_packets(const Mesh& mesh, std::size_t first_surface, std::size_t source_surface,
+                            std::size_t surface_count, std::vector<std::size_t>& sources);
+std::vector<std::array<float, 2>> material_surface_uv_offsets(const Mesh& mesh,
+                                                           std::span<const MaterialPacketHalf> halves,
+                                                           std::span<const std::size_t> sources);
 
 }

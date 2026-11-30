@@ -177,6 +177,23 @@ ManSortOrder sort_man_parts(std::span<const ManSortPair> pairs, std::span<const 
     return out;
 }
 
+ManSortOrder sort_appearance_packing(AppearancePacking& state, std::span<const ManSortRecord> records) {
+    const auto order = sort_man_parts(man_sort_pairs(state), records);
+    if (order.part_count >= pair_slots) fail("00390570 reads beyond a 32-pair packing without a terminator");
+    const auto before = state;
+    // The original swaps pairs only inside [0, +23c0). Leave the terminator's
+    // optional texture and every following slot intact, including unwritten bits.
+    for (std::size_t pos = 0; pos < order.part_count; ++pos) {
+        const auto from = 0x40 + 0x20 * order.order[pos];
+        const auto to = 0x40 + 0x20 * pos;
+        std::copy_n(before.bytes.begin() + static_cast<std::ptrdiff_t>(from), 0x20,
+                    state.bytes.begin() + static_cast<std::ptrdiff_t>(to));
+        std::copy_n(before.initialized.begin() + static_cast<std::ptrdiff_t>(from), 0x20,
+                    state.initialized.begin() + static_cast<std::ptrdiff_t>(to));
+    }
+    return order;
+}
+
 std::vector<ManSortPair> man_sort_pairs(const AppearancePacking& state) {
     std::vector<ManSortPair> out;
     for (std::size_t i = 0; i < pair_slots; ++i) {

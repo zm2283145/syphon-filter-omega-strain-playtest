@@ -68,7 +68,8 @@ public:
     // (0038d530(m, name k, k, 0, 0, 0, 0, -1), +41c 1); then the record pass: a record whose
     // +120 contains ".skl" / ".SKL" (00129c80) and whose +11c is 0 loads it (00147150(db,
     // +120, +11c, i, 1, -1, -1)). The pass's other lookups (+90 scope 00146000, the +120
-    // particle and +e0 effect 00398070) are not hosted.
+    // particle and +e0 effect 00398070) are handled separately by
+    // build_weapon_reticles and resolve_weapon_particle_resources.
     void level_preload(std::span<const std::int32_t> items,const WeaponModelArchive* mission=nullptr);
     // 00146040(db, archive): every member of the mission archive in index order. A member
     // whose name equals table name k (00146b80's compare: '.' ends a name, a..z fold) gets a

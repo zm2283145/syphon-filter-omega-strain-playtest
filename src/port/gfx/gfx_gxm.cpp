@@ -12,6 +12,7 @@
 // - Resources the GPU may still read are never rewritten in place: a CPU update gets fresh memory and the old block
 //   is freed once the epoch that used it has completed (notification at each present, or sceGxmFinish).
 #include "gfx_gxm.hpp"
+#include "cpu_capture.hpp"
 
 #include "gfx_gxm_shaders.hpp"
 
@@ -1591,6 +1592,7 @@ SceGxmRenderTarget* Impl::render_target(unsigned width, unsigned height) {
 }
 
 void Impl::begin_scene(const GxmTexture* colour, unsigned layer, const GxmTexture* depth) {
+    OMEGA_CPU_CAPTURE("gxm.scene_begin");
     const std::uint64_t t0 = now_us();
     const GxmTexture* size = colour ? colour : depth;
     if (!size) throw std::runtime_error("gfx gxm: a draw with no colour or depth target");
@@ -1673,6 +1675,7 @@ void Impl::begin_scene(const GxmTexture* colour, unsigned layer, const GxmTextur
 
 void Impl::end_scene(bool notify) {
     if (!scene_.open) return;
+    OMEGA_CPU_CAPTURE("gxm.scene_end");
     const std::uint64_t t0 = now_us();
     const bool timed = gpu_thread_ >= 0 && record_;
     SceGxmNotification n{};
@@ -2877,6 +2880,9 @@ void Impl::read(const GxmTexture& t, unsigned sub,
 const GxmBuffer* buffer_of(const void* p) { return static_cast<const GxmBuffer*>(static_cast<const Buffer*>(p)); }
 
 void Impl::submit(CommandList& list) {
+#if defined(OMEGA_ZONE_PROFILE_FINE)
+    OMEGA_CPU_CAPTURE("gxm.submit");
+#endif
     const std::uint64_t submit_t0 = now_us();
     for (const Command& c : list.commands()) {
         switch (c.op) {

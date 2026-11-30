@@ -38,6 +38,7 @@ struct Hotbox {
     bool enabled_2c{true};               // (-1, -1) association clears it (00173288)
     bool activated_2d{};                 // set by world activation (virtual +0x5c, 003ce980)
     bool removed_2e{};
+    std::int32_t mode_90{};             // 00170444 / 001704a4: NPC interactable = 3
     std::int32_t occupancy_98{};         // tracker count, 0..3 (00170660)
     std::int32_t priority_9c{10};        // 10 at load (00172b94); 00171260 keeps the first highest
     // Transform component +50 (003cdff0 with a static component, vtable
@@ -130,6 +131,9 @@ struct HotboxLinkMessage {
     // 133lt4 (batch2): a remote occupant's LAN key when the box event was a joiner's (00170200 on the host);
     // nullopt: this console's player (or the load loop). 00172450 / 00171ed0 put 003fb340 of it at +24.
     std::optional<std::uint32_t> occupant;
+    // 134lt17: one of 00172ae0's load-time DisableMsgs, whose +24 is -1 in every game (001731d4); a box event's
+    // carries 003fb340 of the occupant in a network game (00172450..00172460, 00171f70..00171f90 / 001720c8..001720e8).
+    bool load{};
     bool operator==(const HotboxLinkMessage&) const = default;
 };
 // 00172ae0's load loop (00173140..00173200): a DisableMsg to every resolved
@@ -165,6 +169,12 @@ NpcInteractableBounds npc_interactable_bounds(const RootVector& translation, con
 // indices stay. Returns its index; an ID already in the world throws.
 std::size_t add_runtime_hotbox(HotboxWorld& world, std::uint32_t id, std::uint32_t npc_key,
                                const NpcInteractableBounds& bounds);
+// 00170360 on selector 0x2a: another type-3 NPC box with the received ID.
+// It is linked to the looked-up payload-a GOBJ and entered in the global
+// box list, but not 004ee6e0; ResetInteractBoxes therefore leaves it alone.
+// The caller must register its cNetObj/NetMap entry separately.
+std::size_t add_network_npc_hotbox(HotboxWorld& world, std::uint32_t id, std::uint32_t npc_key,
+                                   const NpcInteractableBounds& bounds);
 // 00170e20(*004ffbd0, object, 0, 1), a backpack's hotbox (00256860 /
 // 00255d48): constructor 001734f0 as above, type 0x12 (a3 = 1; 8 otherwise),
 // the bounds 001710a0(object, 0) (npc_interactable_bounds with full_xy

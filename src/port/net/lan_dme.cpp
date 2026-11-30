@@ -1,5 +1,7 @@
 #include "lan_dme.hpp"
 
+#include "original_wire.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
@@ -21,8 +23,8 @@ constexpr std::uint32_t kRegMax = 0x529808, kRegCategories = 0x52980c, kRegBuffe
 }
 }  // namespace
 
-LanDme::LanDme(LanTransport& transport, LanClock clock, Invoke invoke, Library library, std::uint32_t scratch)
-    : transport_(transport), local_index_(transport.local_index()), clock_(clock),
+LanDme::LanDme(LanGameTransport& transport, LanClock clock, Invoke invoke, Library library, std::uint32_t scratch)
+    : transport_(transport), original_(transport.original_wire()), local_index_(transport.local_index()), clock_(clock),
       application_commits_(transport.session_id(), local_index_, 1, 0, std::move(clock)),
       invoke_(std::move(invoke)), library_(std::move(library)), scratch_(scratch) {}
 
@@ -48,8 +50,68 @@ std::vector<std::uint16_t> LanDme::connected() const {
     return out;
 }
 
+// 134x2: one class-0 DME message (NetSendDmeMessage 0x002de880: {0, id, body}, send mode 0x50) to a client, or to each
+// connected client for kLanAll (SendMyClientStatus 0x002dca70 loops over the clients; a DME message is never a
+// broadcast).
+void LanDme::send_dme(std::uint16_t to, std::uint8_t id, const std::vector<std::uint8_t>& body, std::uint8_t mode) {
+    const auto payload = orig::dme_message(orig::dme::kClassDme, id, body);
+    const auto flags = orig::dme_transport_flags(mode);
+    if (to == kLanAll) {
+        for (const auto c : transport_.clients()) {
+            transport_.send(c, payload, flags);
+            ++dme_sent_;
+        }
+        return;
+    }
+    if (transport_.send(to, payload, flags) != LanSendResult::Sent)
+        throw std::runtime_error("LanDme: DME message " + std::to_string(id) + " could not be sent to client " +
+                                 std::to_string(to));
+    ++dme_sent_;
+}
+
+// SendMyClientStatus 0x002dca70: {status +0x14, client, +0x18, +0x1c, persistent objects, migrate order +0x24, world
+// +0x448} (the header's [I] for the persistent count).
+void LanDme::send_status(LevelLoadMemory& m, std::uint16_t to) {
+    orig::DmeClientStatus st;
+    st.status = state_[local_index_];
+    st.client = static_cast<std::uint8_t>(local_index_);
+    st.objects = my_objects_;
+    st.streams = my_streams_;
+    if (const auto p = member(m, local_index_)) st.migrate_order = static_cast<std::int32_t>(m.read(p + 0x24));
+    if (const auto out = scratch_ + 0x64; m.read(0x48c450) < 4 && !library_(m, 0x2e51b8, {m.read(0x48c450), out}))
+        if (const auto w = m.read(out)) st.world_tag = static_cast<std::int32_t>(m.read(w + 0x448));
+    send_dme(to, orig::dme::kUpdateClientStatus, orig::encode_client_status(st));
+}
+
 // START_READY's words are u16, START_GO's u32 / u16 / u16 (the header).
 void LanDme::send_control(std::uint16_t to, std::uint8_t kind, std::initializer_list<std::uint32_t> words) {
+    if (original_) {
+        const std::vector<std::uint32_t> w(words);
+        switch (kind) {
+        case kStartReady: {  // NetJoin2 0x002e15e0: ArbitrateJoin {3, me, counts}
+            orig::DmeArbitrateJoin a;
+            a.client = static_cast<std::uint8_t>(local_index_);
+            a.objects = static_cast<std::uint8_t>(w.size() > 0 ? w[0] : 0);
+            a.streams = static_cast<std::uint8_t>(w.size() > 1 ? w[1] : 0);
+            send_dme(to, orig::dme::kArbitrateJoin, orig::encode_arbitrate_join(a));
+            return;
+        }
+        case kStartGo: {  // AcceptClientIntoGame 0x002e8c50: AcceptClient {clock, bases}
+            orig::DmeAcceptClient a;
+            a.clock = w.size() > 0 ? w[0] : 0;
+            a.object_base = static_cast<std::uint16_t>(w.size() > 1 ? w[1] : 0);
+            a.stream_base = static_cast<std::uint16_t>(w.size() > 2 ? w[2] : 0);
+            send_dme(to, orig::dme::kAcceptClient, orig::encode_accept_client(a));
+            return;
+        }
+        case kClientInfo:  // SendMyClientStatus
+            if (!memory_) throw std::runtime_error("LanDme: a client status outside a DME call");
+            send_status(*memory_, to);
+            return;
+        default:
+            throw std::runtime_error("LanDme: control kind " + std::to_string(kind) + " has no original-wire message");
+        }
+    }
     std::vector<std::uint8_t> frame{kChannelControl, kind, static_cast<std::uint8_t>(local_index_)};
     std::size_t k = 0;
     for (const auto w : words) {
@@ -71,6 +133,12 @@ void LanDme::send_backpack(std::uint8_t type, std::uint8_t owner, std::uint32_t 
     for (const auto word : {backpack, target})
         for (int b = 0; b < 4; ++b) frame.push_back(static_cast<std::uint8_t>(word >> (8 * b)));
     frame.insert(frame.end(), contents.begin(), contents.end());
+    if (original_) {  // 134x2 PORT-ONLY: class 5 id 0xba (the header)
+        frame[0] = 0xba;
+        frame.insert(frame.begin(), std::uint8_t{5});
+        transport_.send(recipient, frame, kLanReliableOrdered);  // to nobody before the start: as a broadcast does
+        return;
+    }
     if (transport_.send(recipient, frame, kLanReliableOrdered) != LanSendResult::Sent)
         throw std::runtime_error("LanDme: a backpack frame could not be sent");
 }
@@ -190,6 +258,24 @@ std::uint32_t LanDme::next_join_order(LevelLoadMemory& m) {
 }
 
 void LanDme::send_join_order(LevelLoadMemory&, std::uint16_t to, std::uint16_t client, std::uint32_t order) {
+    if (original_) {
+        // AcceptClientIntoGame 0x002e8c50: SMMigrateOrder {order} to the accepted client, then three timebase pings
+        // (SendTimebaseCorrection 0x002e1d50: Ping {0x0058806c, a free slot, 1}, send mode 0x80). The other members'
+        // orders reach it in their statuses (the header).
+        if (to != client || to == kLanAll) return;
+        std::vector<std::uint8_t> body(4);
+        for (int b = 0; b < 4; ++b) body[b] = static_cast<std::uint8_t>(order >> (8 * b));
+        send_dme(to, orig::dme::kSMMigrateOrder, body);
+        for (int k = 0; k < 3; ++k) {
+            const auto clock = session_clock();
+            std::vector<std::uint8_t> ping{static_cast<std::uint8_t>(clock), static_cast<std::uint8_t>(clock >> 8),
+                                           static_cast<std::uint8_t>(clock >> 16), static_cast<std::uint8_t>(clock >> 24),
+                                           static_cast<std::uint8_t>(ping_slot_++ & 0x7f), 1, 0, 0};
+            if (ping_slot_ >= 0x7f) ping_slot_ = 0;
+            send_dme(to, orig::dme::kPing, ping, 0x80);
+        }
+        return;
+    }
     std::vector<std::uint8_t> frame{kChannelControl, kJoinOrder, static_cast<std::uint8_t>(local_index_),
                                     static_cast<std::uint8_t>(client), static_cast<std::uint8_t>(client >> 8)};
     for (int b = 0; b < 4; ++b) frame.push_back(static_cast<std::uint8_t>(order >> (8 * b)));
@@ -222,6 +308,10 @@ void LanDme::send_client_record(LevelLoadMemory& m, std::uint16_t to) {
     // 002db550 sends 0x24 bytes although the stack declaration's trailing name array is larger; only these
     // fourteen bytes are on the wire (the source record name was strncpy-capped to eleven).
     for (std::uint32_t k = 0; k < 0x0e; ++k) frame[3 + 0x16 + k] = static_cast<std::uint8_t>(m.read(rec + 0xe + k, 1));
+    if (original_) {  // 134x2: ClientUpdate (15), the same 0x24 bytes
+        send_dme(to, orig::dme::kClientUpdate, std::vector<std::uint8_t>(frame.begin() + 3, frame.end()));
+        return;
+    }
     if (transport_.send(to, frame, kLanReliableOrdered) != LanSendResult::Sent)
         throw std::runtime_error("LanDme: a client-record frame could not be sent");
 }
@@ -255,7 +345,7 @@ void LanDme::joined(LevelLoadMemory& memory, std::uint16_t client) {
     joined_[client] = true;
     ++joined_calls_;
     newly_joined(memory, client);  // 002db720's info step (132ln5h)
-    if (world_joined_cb_) {  // 134eq1b2: 00429a90
+    if (world_joined_cb_ && !original_) {  // 134eq1b2: 00429a90 (134x3: the original wire calls it at the DME connect)
         memory.write(scratch_ + 0x30, 4, 0);
         memory.write(scratch_ + 0x34, 4, client);
         invoke_(memory, world_joined_cb_, scratch_ + 0x30);
@@ -272,6 +362,7 @@ void LanDme::joined(LevelLoadMemory& memory, std::uint16_t client) {
 
 void LanDme::client_left(LevelLoadMemory& memory, std::uint16_t client) {
     joined_[client] = false;
+    dme_connected_[client] = false;  // 134x3: a rejoin connects again
     info_pending_[client] = false;
     // 133lt3: NetClientLeaves 002db8e8 (matched medius_2DB8E8.c): the member's +0x14 = 2 first.
     state_[client] = 2;
@@ -327,7 +418,13 @@ void LanDme::control(LevelLoadMemory& memory, std::uint16_t origin, const std::v
         // in state 3 with 002e8c50 (its record, the handle bases and START_GO) at once: the join in progress
         // (checkpoint 132ln5f). PORT-ONLY: then the host's own state, which a late joiner of the original has from
         // the world join's member list (002e0118, not ported).
-        if (started_ && (host_flag_ == 1 || host_flag_ == 2) && state_[local_index_] == 5 &&
+        if (original_) {
+            // ArbitrateJoinPacketHandler 0x002e8228: SendMyClientStatus to the sender, then AcceptClientIntoGame when
+            // the local client is the session master (state 5).
+            send_status(memory, origin);
+            if (started_ && (host_flag_ == 1 || host_flag_ == 2) && state_[local_index_] == 5 && state_[origin] == 3)
+                start_go(memory, origin);
+        } else if (started_ && (host_flag_ == 1 || host_flag_ == 2) && state_[local_index_] == 5 &&
             state_[origin] == 3) {
             start_go(memory, origin);
             send_control(origin, kClientInfo);
@@ -354,6 +451,13 @@ void LanDme::control(LevelLoadMemory& memory, std::uint16_t origin, const std::v
         if (!rec) unhosted(0x2e6f40, "START_GO without the local client record");
         memory.write(rec, 4, clock);
         activate(memory, u16(7), u16(9));
+        if (original_) {
+            // AcceptClientPacketHandler 0x002e6f40: NetResetTime(clock) (the session clock offset here), the client
+            // update to everyone (NetISendMyClientUpdate(-1)), MyClientJoins, NetISetMyClientReceiveBroadcast(1).
+            transport_.set_host_clock_offset_ms(static_cast<std::int64_t>(clock) - static_cast<std::int64_t>(local_clock()));
+            send_client_record(memory, kLanAll);
+            transport_.set_receive_broadcasts(1);
+        }
         break;
     }
     case kClientInfo:
@@ -374,9 +478,10 @@ void LanDme::control(LevelLoadMemory& memory, std::uint16_t origin, const std::v
 // 002de398's checks (category < 6, id < 0x100, size > 0, data), then one LAN frame (see the header).
 std::uint32_t LanDme::send_message(LevelLoadMemory& m, std::uint32_t kind, std::uint32_t world, std::uint32_t to,
                                    std::uint32_t category, std::uint32_t id, std::uint32_t size, std::uint32_t data) {
+    memory_ = &m;
     if (category >= 6 || id >= 0x100 || static_cast<std::int32_t>(size) <= 0 || !data) return 0x17;
     if (world != 0) return 0xf;  // LAN has world 0 only (002e51b8, then +0x44c)
-    if (size + 4 > kLanMaxPayload) unhosted(0x2de398, "a game message larger than one LAN frame");
+    if (!original_ && size + 4 > kLanMaxPayload) unhosted(0x2de398, "a game message larger than one LAN frame");
     std::uint16_t recipient = kLanAll;
     if (to != 0xffffffffU && to != 0xffffU) {
         if (to >= kLanMaxClients || to == local_index_) return 0x17;
@@ -387,6 +492,44 @@ std::uint32_t LanDme::send_message(LevelLoadMemory& m, std::uint32_t kind, std::
                        : (mode & 0x10) ? kLanSequenced
                        : (mode & 0x80) ? kLanUnreliable
                                        : kLanReliableOrdered;
+    if (original_) {
+        // 134x2: {category, id, data} (002de398's NetISendMessage); 0x1ff bytes or more as PacketFragment pieces of
+        // 0x1ea bytes, each {0, 2, NetHdr {category, id, u16 length, u16 count, u16 index, u8 tag, 3 pad, i32 total,
+        // i32 offset}, piece} with send mode | 0x50.
+        std::vector<LanSendResult> results;
+        if (size < 0x1ff) {
+            std::vector<std::uint8_t> payload{static_cast<std::uint8_t>(category), static_cast<std::uint8_t>(id)};
+            for (std::uint32_t k = 0; k < size; ++k) payload.push_back(static_cast<std::uint8_t>(m.read(data + k, 1)));
+            results.push_back(transport_.send(recipient, payload, flags));
+        } else {
+            constexpr std::uint32_t kPiece = 0x1ea;
+            const std::uint32_t count = (size + kPiece - 1) / kPiece;
+            const std::uint8_t tag = fragment_tag_++;
+            const auto piece_flags = orig::dme_transport_flags(static_cast<std::uint8_t>(mode | 0x50));
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const std::uint32_t off = i * kPiece, len = std::min(kPiece, size - off);
+                std::vector<std::uint8_t> payload{orig::dme::kClassDme, orig::dme::kPacketFragment,
+                                                  static_cast<std::uint8_t>(category), static_cast<std::uint8_t>(id),
+                                                  static_cast<std::uint8_t>(len), static_cast<std::uint8_t>(len >> 8),
+                                                  static_cast<std::uint8_t>(count), static_cast<std::uint8_t>(count >> 8),
+                                                  static_cast<std::uint8_t>(i), static_cast<std::uint8_t>(i >> 8),
+                                                  tag, 0, 0, 0};
+                for (const auto word : {size, off})
+                    for (int b = 0; b < 4; ++b) payload.push_back(static_cast<std::uint8_t>(word >> (8 * b)));
+                for (std::uint32_t k = 0; k < len; ++k) payload.push_back(static_cast<std::uint8_t>(m.read(data + off + k, 1)));
+                results.push_back(transport_.send(recipient, payload, piece_flags));
+            }
+        }
+        for (const auto r : results) {
+            // A broadcast nobody's flag admits yet (before the start) is not an error: rt_p2p_send(-1) has no one to
+            // send to.
+            if (r == LanSendResult::NotConnected && recipient == kLanAll) continue;
+            if (r == LanSendResult::NotConnected) return 8;
+            if (r != LanSendResult::Sent) return 0x17;
+        }
+        ++messages_sent_;
+        return 0;
+    }
     std::vector<std::uint8_t> frame{kChannelGame, static_cast<std::uint8_t>(local_index_),
                                     static_cast<std::uint8_t>(category), static_cast<std::uint8_t>(id)};
     for (std::uint32_t k = 0; k < size; ++k) frame.push_back(static_cast<std::uint8_t>(m.read(data + k, 1)));
@@ -409,13 +552,30 @@ void LanDme::game_message(LevelLoadMemory& m, std::uint16_t origin, const std::v
         unhosted(0x305a48, "a game message before the message registry is up");
     const auto size = static_cast<std::uint32_t>(bytes.size() - 2);
     if (size < 2 || size > m.read(kRegBufferSize)) unhosted(0x305a48, "a game message of a size the registry refuses");
+    const std::span<const std::uint8_t> list(bytes.data() + 2, size);
+    std::uint32_t pos = 0;
+    while (pos < size) {
+        const std::uint32_t category = list[pos], id = list[pos + 1];
+        pos += 2;
+        const auto consumed = dispatch(m, origin, category, id, list.subspan(pos));
+        if (consumed < 0) return;
+        pos += static_cast<std::uint32_t>(consumed);
+    }
+}
+
+// 00305a48's step for one message: the registry's callback with the rest of the list in the registry's buffer.
+std::int32_t LanDme::dispatch(LevelLoadMemory& m, std::uint16_t origin, std::uint32_t category, std::uint32_t id,
+                              std::span<const std::uint8_t> rest) {
+    if (m.read(kRegistryUp, 1) != 1 || !m.read(kRegCallbacks) || !m.read(kRegCounts) || !m.read(kRegBuffer) ||
+        !m.read(kRegSpare))
+        unhosted(0x305a48, "a game message before the message registry is up");
+    if (rest.size() + 2 > m.read(kRegBufferSize)) unhosted(0x305a48, "a game message of a size the registry refuses");
     const auto world_out = scratch_ + 0x48;
     const auto world = library_(m, 0x2e51b8, {m.read(0x48c450), world_out}) ? 0U : m.read(world_out);
     const auto world_id = world ? m.read(world + 0x43c) : 0xffffffffU;  // 002dd280
-    std::uint32_t pos = 0;
-    while (pos < size) {
-        const std::uint32_t category = bytes[2 + pos], id = bytes[3 + pos];
-        pos += 2;
+    const auto size = static_cast<std::uint32_t>(rest.size());
+    {
+        const std::uint32_t pos = 0;
         const auto max = m.read(kRegMax);
         if (category >= m.read(kRegCategories) || id >= max)
             unhosted(0x305a48, std::string("a game message outside the registry (category " + std::to_string(category) + ", id " +
@@ -428,7 +588,7 @@ void LanDme::game_message(LevelLoadMemory& m, std::uint16_t origin, const std::v
         const auto counter = m.read(kRegSpare) + index;
         m.write(counter, 4, m.read(counter) + 1);
         const auto buffer = m.read(kRegBuffer);
-        for (std::uint32_t k = pos; k < size; ++k) m.write(buffer + (k - pos), 1, bytes[2 + k]);
+        for (std::uint32_t k = pos; k < size; ++k) m.write(buffer + (k - pos), 1, rest[k]);
         ++messages_received_;
         const auto previous_remaining = incoming_message_remaining_;
         incoming_message_remaining_ = size - pos;
@@ -448,10 +608,168 @@ void LanDme::game_message(LevelLoadMemory& m, std::uint16_t origin, const std::v
             ++refused_;
             last_refused_ = callback | category << 24;
             last_refused_origin_ = origin;
+            return -1;
+        }
+        if (consumed > size) unhosted(callback, "a game message callback consumed more than the message");
+        return static_cast<std::int32_t>(consumed);
+    }
+}
+
+// 134x2, the original-wire mode: rt_parse_execute 0x00305a48's walk over one payload (the header): the DME's own
+// messages LanDme answers, PacketFragment re-assembly, the PORT-ONLY backpack, the rest through the registry.
+void LanDme::original_payload(LevelLoadMemory& m, std::uint16_t origin, const std::vector<std::uint8_t>& bytes) {
+    if (origin >= kLanMaxClients) throw std::runtime_error("LanDme: a payload from peer " + std::to_string(origin));
+    const std::span<const std::uint8_t> list(bytes);
+    std::size_t pos = 0;
+    while (pos + 2 <= list.size()) {
+        const std::uint8_t category = list[pos], id = list[pos + 1];
+        pos += 2;
+        const auto rest = list.subspan(pos);
+        if (category == 5 && id == 0xba) {  // PORT-ONLY backpack (the header): {origin, type, owner, u32 x2, contents}
+            const bool packed = rest.size() >= 2 && (rest[1] == 0 || rest[1] == 3);
+            if (rest.size() < 11 || rest[0] != origin || (packed ? rest.size() == 11 : rest.size() != 11) ||
+                rest.size() > 11 + kBackpackContentsMax)
+                throw std::runtime_error("LanDme: a malformed backpack message from client " + std::to_string(origin));
+            const auto word = [&](std::size_t at) {
+                return static_cast<std::uint32_t>(rest[at] | rest[at + 1] << 8 | rest[at + 2] << 16 | rest[at + 3] << 24);
+            };
+            backpacks_.push_back({origin, rest[1], rest[2], word(3), word(7),
+                                  std::vector<std::uint8_t>(rest.begin() + 11, rest.end())});
+            return;  // the backpack is its own payload
+        }
+        if (category == orig::dme::kClassDme && id == orig::dme::kPacketFragment) {
+            if (rest.size() < 0x14) throw std::runtime_error("LanDme: a short PacketFragment from client " + std::to_string(origin));
+            const std::uint32_t len = rest[2] | rest[3] << 8, count = rest[4] | rest[5] << 8, index = rest[6] | rest[7] << 8;
+            const std::uint8_t tag = rest[8];
+            const auto u32 = [&](std::size_t at) {
+                return static_cast<std::uint32_t>(rest[at] | rest[at + 1] << 8 | rest[at + 2] << 16 | rest[at + 3] << 24);
+            };
+            const std::uint32_t total = u32(0xc), off = u32(0x10);
+            if (rest.size() < 0x14 + len || !count || index >= count || off + len > total || total > 0x10000)
+                throw std::runtime_error("LanDme: a malformed PacketFragment from client " + std::to_string(origin));
+            ++dme_received_;
+            auto& pending = fragments_[origin];
+            auto it = std::find_if(pending.begin(), pending.end(), [&](const Fragments& f) {
+                return f.tag == tag && f.category == rest[0] && f.id == rest[1] && f.total == total;
+            });
+            if (it == pending.end()) {  // NetFindMultiPacket's new entry (PacketFragmentPacketHandler 0x002e7328)
+                Fragments f;
+                f.category = rest[0];
+                f.id = rest[1];
+                f.tag = tag;
+                f.total = total;
+                f.data.assign(total, 0);
+                f.have.assign(count, false);
+                pending.push_back(std::move(f));
+                it = std::prev(pending.end());
+            }
+            if (index < it->have.size()) {
+                std::copy(rest.begin() + 0x14, rest.begin() + 0x14 + len, it->data.begin() + off);
+                it->have[index] = true;
+            }
+            pos += 0x14 + len;
+            if (std::all_of(it->have.begin(), it->have.end(), [](bool b) { return b; })) {
+                const auto whole = std::move(it->data);
+                const std::uint8_t c = it->category, i = it->id;
+                pending.erase(it);
+                ++fragments_completed_;
+                dispatch(m, origin, c, i, whole);  // the whole message's callback (rt_parse_get_callback)
+            }
+            continue;
+        }
+        if (category == orig::dme::kClassDme) {
+            switch (id) {
+            case orig::dme::kServerVersion: case orig::dme::kPing: case orig::dme::kAcceptClient:
+            case orig::dme::kClientUpdate: case orig::dme::kClientConnects: case orig::dme::kClientLeaves:
+            case orig::dme::kRequestServers: case orig::dme::kServerResponse: case orig::dme::kArbitrateJoin:
+            case orig::dme::kUpdateClientStatus: case orig::dme::kSMMigrateOrder: case orig::dme::kStreamMediaClientInfo: {
+                const auto size = orig::dme_fixed_body_size(id);
+                if (!size || rest.size() < *size)
+                    throw std::runtime_error("LanDme: a short DME message " + std::to_string(id) + " from client " +
+                                             std::to_string(origin));
+                ++dme_received_;
+                original_dme(m, origin, id, rest.first(*size));
+                pos += *size;
+                continue;
+            }
+            default:
+                break;
+            }
+        }
+        const auto consumed = dispatch(m, origin, category, id, rest);
+        if (consumed < 0) return;
+        pos += static_cast<std::size_t>(consumed);
+    }
+}
+
+// 134x2: the DME's own messages in the original-wire mode (the header).
+void LanDme::original_dme(LevelLoadMemory& m, std::uint16_t origin, std::uint8_t id, std::span<const std::uint8_t> body) {
+    const auto me = local_index_;
+    switch (id) {
+    case orig::dme::kArbitrateJoin: {  // 0x002e8228 -> START_READY's handling (control)
+        const auto a = orig::decode_arbitrate_join(body);
+        if (!a) return;
+        status_seen_[origin] = true;
+        control(m, origin, {kChannelControl, kStartReady, static_cast<std::uint8_t>(origin), a->objects, 0, a->streams, 0});
+        return;
+    }
+    case orig::dme::kUpdateClientStatus: {  // 0x002e8338
+        const auto s = orig::decode_client_status(body);
+        if (!s) return;
+        const bool first = !status_seen_[origin];
+        status_seen_[origin] = true;
+        if (s->status >= 3) state_[origin] = s->status;
+        if (s->status == 3) {
+            counts_[origin] = s->objects;
+            counts2_[origin] = s->streams;
+        }
+        if (first && barrier_ && state_[me] == 3) {
+            // The first status while the local client requests the start: answered with ArbitrateJoin, and the sender
+            // reset to 0 (it answers with its status).
+            state_[origin] = 0;
+            send_control(origin, kStartReady, {my_objects_, my_streams_});
             return;
         }
-        pos += consumed;
-        if (pos > size) unhosted(callback, "a game message callback consumed more than the message");
+        if (s->migrate_order)
+            if (const auto p = member(m, origin)) m.write(p + 0x24, 4, static_cast<std::uint32_t>(s->migrate_order));
+        if (s->status >= 4) info_pending_[origin] = true;  // CLIENT_INFO's role (the header)
+        if (s->status == 3 && started_ && (host_flag_ == 1 || host_flag_ == 2) && state_[me] == 5)
+            start_go(m, origin);  // 0x002e8338 case 5: AcceptClientIntoGame (it returns when the record exists)
+        return;
+    }
+    case orig::dme::kSMMigrateOrder: {  // 0x002e85b8: the local client's +0x24, then the status to everyone
+        const auto order = static_cast<std::uint32_t>(body[0] | body[1] << 8 | body[2] << 16 | body[3] << 24);
+        if (const auto p = member(m, me)) m.write(p + 0x24, 4, order);
+        send_status(m, kLanAll);
+        return;
+    }
+    case orig::dme::kAcceptClient: {  // 0x002e6f40 -> START_GO's handling
+        std::vector<std::uint8_t> frame{kChannelControl, kStartGo, static_cast<std::uint8_t>(origin)};
+        frame.insert(frame.end(), body.begin(), body.end());
+        control(m, origin, frame);
+        return;
+    }
+    case orig::dme::kClientUpdate: {  // 0x002e6c78: the record, then the joined-the-game step (CLIENT_INFO's role)
+        if (body[0] == origin) {
+            std::vector<std::uint8_t> frame{kChannelControl, kClientRecord, static_cast<std::uint8_t>(origin)};
+            frame.insert(frame.end(), body.begin(), body.end());
+            control(m, origin, frame);
+        }
+        if (state_[origin] < 4) state_[origin] = 4;
+        info_pending_[origin] = true;
+        return;
+    }
+    case orig::dme::kPing: {  // 0x002e7118: a request (+5 != 0) is answered with the time, +5 = 0, send mode 0x80
+        if (body[5] == 0) return;
+        const auto clock = session_clock();
+        send_dme(origin, orig::dme::kPing,
+                 {static_cast<std::uint8_t>(clock), static_cast<std::uint8_t>(clock >> 8),
+                  static_cast<std::uint8_t>(clock >> 16), static_cast<std::uint8_t>(clock >> 24), body[4], 0, 0, 0},
+                 0x80);
+        return;
+    }
+    default:  // ClientConnects (the transport answers it), ServerVersion, ClientLeaves, the server search, voice
+        return;
     }
 }
 
@@ -464,6 +782,10 @@ std::uint32_t LanDme::update(LevelLoadMemory& memory) {
     std::vector<std::uint16_t> left;
     const bool hosting = transport_.state() == LanTransportState::Hosting;  // the transport resets once the host is lost
     handlers.on_recv = [&](std::uint16_t origin, std::span<const std::uint8_t> bytes) {
+        if (original_) {  // 134x2: a DME message list (original_payload)
+            if (!bytes.empty()) frames.emplace_back(origin, std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+            return;
+        }
         if (bytes.empty() || (bytes[0] != kChannelControl && bytes[0] != kChannelGame && bytes[0] != kChannelBackpack))
             throw std::runtime_error("LanDme: a frame on an unknown channel from client " + std::to_string(origin));
         frames.emplace_back(origin, std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
@@ -481,7 +803,8 @@ std::uint32_t LanDme::update(LevelLoadMemory& memory) {
     if (barrier_) memory.write(0x58806c, 4, session_clock());  // 002e4a30 keeps the session clock there
     transport_.poll(handlers);
     for (const auto& [origin, bytes] : frames) {  // in their arrival order
-        if (bytes[0] == kChannelGame) game_message(memory, origin, bytes);
+        if (original_) original_payload(memory, origin, bytes);
+        else if (bytes[0] == kChannelGame) game_message(memory, origin, bytes);
         else if (bytes[0] == kChannelControl) control(memory, origin, bytes);
         else {
             const bool packed = bytes.size() >= 3 && (bytes[2] == 0 || bytes[2] == 3);
@@ -496,6 +819,21 @@ std::uint32_t LanDme::update(LevelLoadMemory& memory) {
         }
     }
     for (const auto client : left) client_left(memory, client);
+    // 134x3, the original-wire mode: the world's client-connected callback (the connect parameters' +0x1c, 00429a90:
+    // RemoteClientConnectsCallback) where the DME library calls it, at the remote client's DME connect
+    // (RemoteClientConnects 0x002dd5b8, on p2p_peer_update_cb(peer, 0) / ClientConnectsPacketHandler 0x002e6aa8), once
+    // per client while it stays connected: the first update that finds the client on the transport. On a host it queues
+    // the NetLevelInfoMsg its 00429d30 sends (the joiner's join wait needs it). LanTransport keeps 134eq1b2's call
+    // from the joined-the-game step.
+    if (original_ && world_joined_cb_) {
+        for (const auto c : transport_.clients()) {
+            if (c >= kLanMaxClients || c == local_index_ || dme_connected_[c]) continue;
+            dme_connected_[c] = true;
+            memory.write(scratch_ + 0x30, 4, 0);
+            memory.write(scratch_ + 0x34, 4, c);
+            invoke_(memory, world_joined_cb_, scratch_ + 0x30);
+        }
+    }
     // The object replication (132ln5h): in a started session (the world +0x438 1, its local client < +0x444,
     // 0x0048c454 1) the local client's objects announced and flushed (002e4550), then the second handle space's
     // streams (002e4228).
@@ -525,6 +863,7 @@ std::uint32_t LanDme::update(LevelLoadMemory& memory) {
             if (const auto p = member(memory, me)) memory.write(p + 0x24, 4, 1);  // 002e8730
             send_control(kLanAll, kClientInfo);
             activate(memory, 0, 0);
+            if (original_) transport_.set_receive_broadcasts(1);  // 002e8730: NetISetMyClientReceiveBroadcast(1)
             sync_callback(memory, 0);
             for (const auto c : clients)
                 if (c != me && state_[c] == 3) start_go(memory, c);
@@ -560,6 +899,7 @@ std::uint32_t LanDme::update(LevelLoadMemory& memory) {
 std::uint32_t LanDme::call(LevelLoadMemory& m, std::uint32_t address, std::initializer_list<std::uint32_t> list) {
     const std::vector<std::uint32_t> a(list);
     const auto arg = [&](std::size_t i) { return i < a.size() ? a[i] : 0U; };
+    memory_ = &m;  // 134x2: the original-wire sends read the records
     // 132fx5: every API wrapper opens with the gate and the lock (002ea508 .. 002ecf08 in the decomp's
     // src/lib/medius/medius_2EA508.c): 0x11 before the library init, 0x2b while it is not running.
     switch (address) {
@@ -672,6 +1012,8 @@ std::uint32_t LanDme::call(LevelLoadMemory& m, std::uint32_t address, std::initi
             start_records(m, p);
             state_[me] = 3;
             const auto peers = transport_.clients();
+            my_objects_ = static_cast<std::uint8_t>(m.read(p + 0x14));
+            my_streams_ = static_cast<std::uint8_t>(m.read(p + 0x18));
             // 132fx5: 002e15e0's start message is four bytes {3, client, +0x14, +0x18}: the counts travel as their
             // low bytes (the game's 500 arrives as 0xf4), and the host's 002e8c50 reserves that many handles.
             for (const auto c : peers) send_control(c, kStartReady, {m.read(p + 0x14) & 0xff, m.read(p + 0x18) & 0xff});
@@ -680,6 +1022,7 @@ std::uint32_t LanDme::call(LevelLoadMemory& m, std::uint32_t address, std::initi
                 started_ = true;
                 set_session_host(m, me);  // 002e5550(world, local) (132fx5)
                 activate(m, 0, 0);
+                if (original_) transport_.set_receive_broadcasts(1);  // 134x2: the alone start's MyClientJoins step [I]
             }
         }
         m.write(out + 4, 4, result);

@@ -2,7 +2,7 @@
 // Port-only (132vc2, research/VITA.md "Main-thread CPU (132vc2)"): a small-object allocator for the PS Vita's C++
 // heap (vita_main.cpp's operator new). The game's frame makes about 3,000 heap allocations (std::vector growth,
 // std::function, strings), each one newlib's malloc behind its single lock plus the heap profile's atomics, shared by
-// the 3 cores. Blocks of up to max_size bytes come instead from per-thread free lists refilled in batches from
+// the active cores. Blocks of up to max_size bytes come instead from per-thread free lists refilled in batches from
 // size-class lists (one std::mutex each, taken once per batch), carved from 64 KB chunks that hold one class each.
 // Larger blocks (and everything once `limit` bytes of chunks are held) take the caller's fallback.
 //

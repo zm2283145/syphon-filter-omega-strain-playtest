@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include "cpu_capture.hpp"
 #if defined(__vita__)
 #include <psp2/kernel/processmgr.h>
 #endif
@@ -28,8 +29,15 @@ struct Slot {
     std::uint32_t calls = 0;
     std::uint32_t allocs = 0;
     Slot* next = nullptr;
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+    const std::uint32_t capture_name;
+#endif
 
-    explicit Slot(const char* n) : name(n) {
+    explicit Slot(const char* n) : name(n)
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+        , capture_name(cpu_capture::name_id(n))
+#endif
+    {
         next = head().load(std::memory_order_relaxed);
         while (!head().compare_exchange_weak(next, this, std::memory_order_release, std::memory_order_relaxed)) {
         }
@@ -49,7 +57,11 @@ inline bool g_process_clock = false;
 
 inline std::uint64_t now_ns() {
 #if defined(__vita__)
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+    return sceKernelGetProcessTimeWide() * 1000u;
+#else
     if (g_process_clock) return sceKernelGetProcessTimeWide() * 1000u;
+#endif
 #endif
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -62,9 +74,13 @@ struct Scope {
     std::uint32_t a0;
     explicit Scope(Slot& s) : slot(s), t0(now_ns()), a0(allocations_now()) {}
     ~Scope() {
-        slot.ns += now_ns() - t0;
+        const auto now = now_ns();
+        slot.ns += now - t0;
         slot.allocs += allocations_now() - a0;
         ++slot.calls;
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+        cpu_capture::interval(slot.capture_name, t0 / 1000, now / 1000);
+#endif
     }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
@@ -81,6 +97,9 @@ inline void lap(Laps& laps, Slot& slot) {
     slot.ns += now - laps.t;
     slot.allocs += a - laps.a;
     ++slot.calls;
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+    cpu_capture::interval(slot.capture_name, laps.t / 1000, now / 1000);
+#endif
     laps.t = now;
     laps.a = a;
 }
@@ -100,7 +119,11 @@ inline ClockCost calibrate_clock() {
     for (int k = 0; k < reads; ++k) sink = sink + sceKernelGetProcessTimeWide();
     const std::uint64_t p2 = sceKernelGetProcessTimeWide();
     const ClockCost cost{double(p1 - p0) * 1000.0 / reads, double(p2 - p1) * 1000.0 / reads};
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+    g_process_clock = true;
+#else
     g_process_clock = cost.process_ns < cost.steady_ns;
+#endif
     return cost;
 }
 #endif

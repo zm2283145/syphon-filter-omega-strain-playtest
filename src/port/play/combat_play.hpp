@@ -36,8 +36,8 @@
 // 1 + (0.2 - 1) x (+352c / 5); 001b3400 adds the shake to +352c (at most 5)
 // and calls 001ca7d0 on the secondary component; +3470 is 001b31b0's copy of
 // +346f or +346e (actor_goggles.hpp; +346e is the local player's reticle return 00241ec0, 0 outside the aim view,
-// and +346f is written by the IR switch 00199590 of the goggles one-shot); +346c is 0 (written only by the
-// multiplayer message cNetSetFlagMsg, 00199190); +33a8 is written only by
+// and +346f is written by the IR switch 00199590 of the goggles one-shot); +346c reads the actor's live
+// targeting flag (including cNetSetFlagMsg, 00199190); +33a8 is written only by
 // the area flash 00186830: 0 without the throw flow, else the flow's senses
 // (CombatThrows, read by 0022f5b0, 0022b660 / 0022ad30 and 0016c260); a flashlight object +33ec exists for the
 // actors built with the inventory object (roles 1 / 3, 001b5fe0 -> 0045bad0)
@@ -303,12 +303,17 @@ struct CombatPlayConfig {
     // player at the local client's slot, each other console's remote agent at its client's). Unset: single player.
     std::function<std::array<std::optional<std::size_t>,4>()> net_player_slots;
     std::function<void(std::uint32_t id,std::uint32_t owner,std::uint32_t address)> net_backpack_bind;
+    std::function<void(std::uint32_t id,std::uint32_t address)> net_backpack_unbind;
     // 133lt2: contents = cBackpack_Pack 002539b0 for types 0 and 3 (00281b40), empty for the other types.
     std::function<void(std::uint8_t type,std::uint8_t owner,std::uint32_t id,std::uint32_t target,
                        std::uint16_t recipient,const std::vector<std::uint8_t>& contents)> net_backpack_send;
     // 133on2: 001992b0's replication message cEquipGogglesMsg (003c9420 to every peer) for actor `actor` with
     // the goggles value. Set: a network game (005721c8; 001992b0 then sends); unset: single player.
     std::function<void(std::size_t actor,std::uint8_t value)> net_goggles;
+    // 002522c4 -> 0014ac90: a kind-4 body-disguise take uses the ordinary
+    // NPC setter. After a changed local +3469 write, send cNetNPCMsgs 0x39
+    // (length 4, value 0) to the other clients. Unset in single player.
+    std::function<void(std::size_t actor,std::uint8_t value)> net_npc_disguise;
     // 003fdb50 (common pool, then the mission pool) for the reload's
     // TransferAmmo notice (0013fdb8); nullptr: a notice throws.
     const Localization* localization{};
@@ -584,6 +589,12 @@ public:
     // 00142450(inv, slot, 1, 0, 0)). false (deferred) without the weapon model library: the
     // records' +13c are then not loaded as the original's are.
     bool player_add_weapon(std::int32_t item);
+    // 134x3d: cHuman_HandleMessage 001b3b60's MSGGAME_NET_WEAPON_MESSAGE branch (human_94.c) on actor, a cNetWeaponMsg
+    // another console sent for its human (00316d10): +2c 0 cWeapon_RemoveWeapon(+34, 0, +38 != 0, 1) unless the
+    // actor's +3210 bit 27; 1 cWeapon_RemoveAmmo(+34, +38, 1, 1); 5 cWeapon_Add(+34, +38 & 1, 0, +38 >> 1 & 1, 1); 3
+    // cWeapon_PickupClip(+34, +38, 1); 4 cWeapon_PickupAmmo(+34, +38, 1) then cWeapon_EqualizeDualWieldAmmo; other
+    // operations nothing. The network-driven forms send nothing back. Returns a note for the log.
+    std::string net_weapon_message(std::size_t actor,std::int8_t op,std::uint8_t slot,std::int32_t value);
     bool player_remove_weapon(std::int32_t item);
     // Checkpoint 132sx11: 002570c0 (game::RemoveAllBackpacks 00253c60, ResetLevel 0012f6e0's
     // second step): every backpack whose +60 is 0 destroyed (00254770), the INV: crates
@@ -631,6 +642,9 @@ public:
     std::vector<WeaponDischargeEvent> stop_weapon_loop_sound(std::size_t actor,std::uint8_t hand);
     // The NPC controller's view of the combat world (NpcAiController::set_combat_link).
     NpcCombatLink npc_combat_link(std::size_t actor);
+    // A received actor action addressed to any human, including this console's
+    // player. Accepts only the hosted aim/look, fire, and reload action forms.
+    void queue_network_actor_action(std::size_t actor,const NpcAiSend& action);
     // The NPC perception link (NpcAiController::set_perception_link): each
     // think builds the NpcPerceptionHost from the actor world. The observer:
     // +2c/+2d/+2e, its eye +c0(-1), the head node 14 world matrix (00133ed0,
@@ -650,6 +664,10 @@ public:
     // The population GOBs the look entry 2 may name (handles gob_host_handle);
     // nullopt for any other object. Unset: a GOB handle is not an object.
     void set_host_objects(std::function<std::optional<CombatHostObject>(std::uint64_t)> view);
+    // Additional live +c identities in a LAN session: role-3 humans use the
+    // create-message key, and nonactor GOBJs use their hosted object handles.
+    void set_extra_gobj_lookup(std::function<std::uint64_t(std::int32_t)> lookup);
+    void set_runtime_actor_gobj_id(std::function<std::uint32_t(std::size_t)> id);
     // 0022cb10(004f77c0, a, b, max_age, force) at the current frame counter.
     std::uint64_t visibility_blocker(std::uint64_t a,std::uint64_t b,std::int32_t max_age,bool force);
 
@@ -680,6 +698,9 @@ public:
     // (set_host_objects; the tank's body NIE, 00284100): false when it holds
     // a slot already or the 30 slots are full (noted). Throws when unhosted.
     bool register_host_object(std::uint64_t object);
+    // 0022c720: clear the slot/cache and remove resolving weak list entries.
+    // False when unregistered (without querying the object's view).
+    bool unregister_host_object(std::uint64_t object);
     // The actor traversal array *004ffd44 in actor order (the traversed
     // actors): the root bytes +2c..+2e, the +58 controller (every actor of
     // the array has one: the player controller or the AI component) and its
@@ -756,6 +777,11 @@ public:
     // than 1 / 3) and its on byte (00199740).
     const Flashlight* flashlight(std::size_t actor) const;
     bool flashlight_on(std::size_t actor) const;
+    // Promote a networked human stand-in to role 3's inventory object and
+    // flashlight without changing its remote controller. No local pad path.
+    void create_remote_flashlight(std::size_t actor);
+    void set_remote_flashlight(std::size_t actor,bool on);
+    void release_remote_flashlight(std::size_t actor);
     // The engine variables Flash* (004d7c10) the update reads.
     void set_flashlight_tuning(const FlashlightTuning& tuning);
     // Checkpoint 132t: the pickup menu (input +128) the backpack receiver
@@ -781,6 +807,8 @@ public:
     // Checkpoint 132hud: the weapon select's (GuiGameScreen 0045c480 / 0045c0f0) inventory reads and the
     // holster 00143b60(+3524).
     void player_holster_current();
+    // 00143cc0: skip 00143b60 entirely when slot +84 is 6, preserving +85.
+    void player_force_holster();
     // Checkpoint 132ms2: game::SetHardpointVis 00185550 on an actor (the player or an NPC): 00142e40(actor
     // +3524, slot, vis) (CombatWorld::set_hardpoint_vis).
     void set_hardpoint_vis(std::size_t actor,std::uint8_t slot,bool visible);

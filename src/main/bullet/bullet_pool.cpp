@@ -85,10 +85,6 @@ std::uint64_t BulletPool::request(const ShotRequest& r,const WeaponDatabase& db,
     for(std::size_t i=0;i<capacity;++i){
         auto& b=records_[i];
         if(b.active_115)continue;
-        // Checkpoint 132fx1: record +134 is -1 for good: the load 00147400, the copy 00147630 and the unload 00145200
-        // are its only writers (no store of another value in the image), so the tracer particle 003a2dd0 of
-        // Bullet_InitFromRequest is never made. A record that says otherwise is not the game's.
-        if(rec.tracer_resource_134()>=0)throw std::runtime_error("Bullet request: record +134 >= 0 (the tracer particle 003a2dd0), which no writer in the image sets");
         b=BulletRecord{};
         b.frame_20=r.frame;b.speed_4=r.power_40;
         b.target_60=r.designated_48;b.target_id_64=r.designated_48?need(host.object_id,"Bullet request: no object ids")(r.designated_48):-1;
@@ -101,6 +97,8 @@ std::uint64_t BulletPool::request(const ShotRequest& r,const WeaponDatabase& db,
             b.static_hit=hit;b.end_point_100=hit->point;
         }
         b.tracer_117=r.tracer_d6;b.item_148=r.record_dc;b.remaining_8=remaining;b.travelled_0=0.0F;
+        if(rec.tracer_resource_134()>=0)
+            b.tracer_110=need(host.tracer.create,"Bullet tracer: 003a2dd0 is not hosted")(rec.tracer_resource_134(),b.frame_20,r.value_e4);
         b.tracer_texture_11c=need(host.effect_id,"Bullet request: no tracer texture lookup (*00236f20(0x1a))")(0x1a);
         b.tracer_phase_140=next_tracer_phase_;
         next_tracer_phase_=static_cast<std::uint8_t>((next_tracer_phase_+4U)&12U);  // 00504038, 00277dd4..00277e04
@@ -129,7 +127,27 @@ void BulletPool::update(float dt,const WeaponDatabase& db,const BulletPoolHost& 
 
 void BulletPool::update_one(std::size_t index,float dt,const WeaponDatabase& db,const BulletPoolHost& host,std::vector<BulletEvent>& events){
     auto& b=records_[index];
+    const auto& rec=db.record(b.item_148);
+    if(b.tracer_110){
+        // 00276460 updates the emitter at the previous bullet position, even
+        // after travel ends, until its particles drain.
+        if(rec.hold_class_f0()==8){
+            const auto params=host.tracer.scale_parameters?host.tracer.scale_parameters():BulletTracerScale{};
+            const float fraction=b.travelled_0/game_int_to_float(rec.word(0x3c));
+            float power=1.0F;
+            for(std::int32_t k=0;k<params.power;++k)power=power*fraction;
+            need(host.tracer.scale,"Bullet tracer: 003a2680 is not hosted")(b.tracer_110,params.minimum+power*(params.maximum-params.minimum));
+        }
+        need(host.tracer.update,"Bullet tracer: 003a2400 is not hosted")(b.tracer_110,b.frame_20,dt);
+    }
     if(!b.alive_116){
+        if(b.tracer_110){
+            if(!need(host.tracer.busy,"Bullet tracer: emitter count is not hosted")(b.tracer_110)){
+                need(host.tracer.destroy,"Bullet tracer: 003a2ba0 is not hosted")(b.tracer_110);
+                b.tracer_110=0;
+            }
+            return; // Original releases the bullet on the following frame.
+        }
         b.active_115=false;
         for(const auto link:b.links_80){
             auto& list=records_[link].links_80;
@@ -143,7 +161,6 @@ void BulletPool::update_one(std::size_t index,float dt,const WeaponDatabase& db,
         events.push_back({BulletEvent::Kind::freed,index,0,0.0F,-1,0,0.0F,{},{}});
         return;
     }
-    const auto& rec=db.record(b.item_148);
     const auto& valid=need(host.valid,"Bullet update: no weak-handle check");
     float step=dt*b.speed_4;
     bool reached=false;
@@ -210,6 +227,7 @@ void BulletPool::update_one(std::size_t index,float dt,const WeaponDatabase& db,
     if(victim&&b.statistics_119)
         for(const auto link:b.links_80)records_[link].statistics_119=false;
     b.alive_116=false;
+    if(b.tracer_110)need(host.tracer.stop,"Bullet tracer: stop byte +6a is not hosted")(b.tracer_110);
     events.push_back({BulletEvent::Kind::ended,index,victim,b.travelled_0,req.category_30,0,0.0F,b.frame_20[3],{}});
 }
 

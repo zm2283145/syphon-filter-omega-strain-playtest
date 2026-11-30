@@ -1,9 +1,11 @@
 #include "scene_renderer.hpp"
 #include "character_model.hpp"
+#include "cpu_capture.hpp"
 #include "frame_fit.hpp"
 #include "gfx_device_lost.hpp"
 #include "gs_alpha.hpp"
 #include "texture_blocks.hpp"
+#include "worker_pool.hpp"
 #include "zone_profile.hpp"
 
 #ifdef _WIN32
@@ -125,6 +127,8 @@ int omega_ps5_overlay_reuse = 1;
 }
 namespace omega {
 namespace {
+#endif
+#if defined(OMEGA_PS5) || defined(__vita__)
 // Port-only (132ps5d): a 64-bit digest of everything upload_texture uploads from an image (its size, the RGBA or block
 // levels of the mod replacement when there is one), for set_overlay_textures' reuse. 64-bit words, multiply-xorshift.
 std::uint64_t digest_bytes(std::uint64_t h, const std::vector<std::uint8_t>& bytes) {
@@ -205,7 +209,7 @@ void SceneRenderer::release_device() {
     vertices_.reset(); indices_.reset(); collision_vertices_.reset(); collision_indices_.reset();
     skin_buffers_.clear(); skin_constants_.clear(); skin_written_.clear(); skin_current_ = nullptr; skin_ready_ = false;  // 132md8
     overlay_textures_.clear(); projector_textures_.clear(); overlay_vertices_.reset(); overlay_indices_.reset();
-#if defined(OMEGA_PS5)
+#if defined(OMEGA_PS5) || defined(__vita__)
     overlay_cache_.clear();
 #endif
     solid_.reset(); wire_.reset(); depth_enabled_.reset(); depth_disabled_.reset();
@@ -655,7 +659,9 @@ void SceneRenderer::draw(const OrbitCamera& camera, const SceneOptions& options)
         bound0 = t;
         bound0_known = true;
     };
-    const float background[]{0.025F, 0.032F, 0.045F, 1};
+    // 0037e780 initialises video +c8 to RGBAQ (0, 0, 0, 0, 1); 0037a5c0
+    // copies that register into the frame-clear packet each flip.
+    const float background[]{0, 0, 0, 1};
     const float zero[]{0, 0, 0, 0};
     // 132vt3: the frame alpha first, so the scene target's clear and the frame's draws share one GXM scene on the Vita
     // (research/VITA.md "GXM scenes"; clears of different targets commute).
@@ -1024,7 +1030,7 @@ void SceneRenderer::clear_frame() try {
         swap_chain_->size(width_, height_, "Read the swap chain");
         targets();
     }
-    const float background[]{0.025F, 0.032F, 0.045F, 1};   // draw()'s clear colour
+    const float background[]{0, 0, 0, 1};   // draw()'s 0037e780 / 0037a5c0 clear colour
     const float zero[]{0, 0, 0, 0};
     auto& l = list_;
     l.clear();
@@ -1117,46 +1123,98 @@ SceneRenderer::Ptr<gfx::Texture> SceneRenderer::upload_raw_alpha(const Texture& 
     for (std::size_t level = 0; level < copy.mips.size(); ++level) replace(copy.mips[level], texture.raw_alpha[level + 1]);
     return upload_texture(copy);
 }
-void SceneRenderer::set_overlay_textures(const std::vector<Texture>& textures) try {
+void SceneRenderer::set_overlay_textures(const std::vector<Texture>& textures, [[maybe_unused]] WorkerPool* workers) try {
+#if defined(__vita__)
+    OMEGA_CPU_CAPTURE("load.overlay_textures");
+#endif
     overlay_source_ = &textures;
     overlay_textures_.clear();
-#if defined(OMEGA_PS5)
+#if defined(OMEGA_PS5) || defined(__vita__)
     // Port-only (132ps5d, research/PS5.md "Overlay images"): the play host calls this with the whole list again at every
     // NPC spawn, new weapon texture or vision change (the player's parts, every NPC's, the guns': about 1,100 images in
     // TORONTO1), and uploading each again made the PS5 GL driver create and free 1,000-4,000 textures at once (132ps5c
     // hw11: stalls of 1.5-2.5 s, then GL_OUT_OF_MEMORY at the subway and the characters drawn without their textures).
     // An image whose uploaded bytes equal one of the previous call's keeps that GPU texture (the same upload would make
     // the same texture); only new images are uploaded, and the ones no longer listed are released.
-    std::map<std::uint64_t, Ptr<gfx::Texture>> kept;
-    std::size_t reused = 0, uploaded = 0;
-    if (!omega_ps5_overlay_reuse) overlay_cache_.clear();
-    for (const auto& texture : textures) {
-        if (!omega_ps5_overlay_reuse) {
-            overlay_textures_.push_back(upload_texture(texture));
-            ++uploaded;
-            continue;
+#if defined(__vita__)
+    constexpr bool reuse = true;
+    constexpr const char* platform = "PS Vita";
+#else
+    const bool reuse = omega_ps5_overlay_reuse != 0;
+    constexpr const char* platform = "PS5";
+#endif
+    std::map<OverlayTextureKey, Ptr<gfx::Texture>> kept;
+    std::vector<OverlayTextureKey> keys;
+    std::size_t reused = 0, uploaded = 0, absent = 0, failed = 0;
+    {
+        OMEGA_CPU_CAPTURE("load.overlay_fingerprint");
+        if (reuse) {
+            keys.resize(textures.size());
+            const auto fingerprint = [&](std::size_t i) {
+                const auto& texture = textures[i];
+                const auto& image = upload_image(texture);
+                if (image.width && image.height)
+                    keys[i] = {image.width, image.height, image.block_bytes, image.uses_alpha, upload_digest(texture)};
+            };
+            if (workers) workers->for_each(textures.size(), fingerprint);
+            else for (std::size_t i = 0; i < textures.size(); ++i) fingerprint(i);
         }
-        const std::uint64_t key = upload_digest(texture);
-        auto found = kept.find(key);
-        if (found == kept.end()) {
-            auto old = overlay_cache_.find(key);
-            if (old != overlay_cache_.end()) {
-                found = kept.emplace(key, std::move(old->second)).first;
-                overlay_cache_.erase(old);
-                ++reused;
-            } else {
-                found = kept.emplace(key, upload_texture(texture)).first;
-                ++uploaded;
-            }
-        } else {
-            ++reused;
-        }
-        overlay_textures_.push_back(found->second);
     }
-    overlay_cache_ = std::move(kept);
+    {
+        OMEGA_CPU_CAPTURE("load.overlay_cache");
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const auto& image = upload_image(textures[i]);
+            if (!image.width || !image.height) continue;
+            const auto old = overlay_cache_.find(keys[i]);
+            if (old != overlay_cache_.end()) {
+                kept.insert(overlay_cache_.extract(old));
+            }
+        }
+        // Retire unused images first; queued resources retain their normal submission lifetime.
+        overlay_cache_.clear();
+    }
+    {
+        OMEGA_CPU_CAPTURE("load.overlay_upload");
+        for (std::size_t i = 0; i < textures.size(); ++i) {
+            const auto& texture = textures[i];
+            const auto& image = upload_image(texture);
+            if (!image.width || !image.height) {
+                overlay_textures_.push_back(nullptr);
+                ++absent;
+                continue;
+            }
+            if (!reuse) {
+                auto gpu = upload_texture(texture);
+                uploaded += gpu != nullptr;
+                failed += gpu == nullptr;
+                overlay_textures_.push_back(std::move(gpu));
+                continue;
+            }
+            const auto& key = keys[i];
+            auto found = kept.find(key);
+            if (found == kept.end()) {
+                auto gpu = upload_texture(texture);
+                if (!gpu) {
+                    overlay_textures_.push_back(nullptr);
+                    ++failed;
+                    continue;
+                }
+                found = kept.emplace(key, std::move(gpu)).first;
+                ++uploaded;
+            } else {
+                ++reused;
+            }
+            overlay_textures_.push_back(found->second);
+        }
+        overlay_cache_ = std::move(kept);
+    }
+#if defined(__vita__)
+    if (!textures.empty())
+#else
     if (uploaded > 8)
-        std::cout << "Overlay images (PS5): " << textures.size() << " listed, " << uploaded << " uploaded, " << reused
-                  << " reused\n";
+#endif
+        std::cout << "Overlay images (" << platform << "): " << textures.size() << " listed, " << uploaded
+                  << " uploaded, " << reused << " reused, " << absent << " absent, " << failed << " failed\n";
 #else
     for (const auto& texture : textures) overlay_textures_.push_back(upload_texture(texture));
 #endif

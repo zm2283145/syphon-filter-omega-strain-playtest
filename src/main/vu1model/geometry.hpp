@@ -114,6 +114,13 @@ CollisionMesh decode_col(std::span<const std::uint8_t> bytes);
 // indices written. Throws for a span outside `colours`.
 bool toggle_color_patch(std::uint32_t& bits_68, const ColorPatchSet& set, std::uint32_t index, bool on,
                         std::vector<std::array<std::uint8_t, 3>>& colours, std::vector<std::uint32_t>* changed = nullptr);
+// Local vertices used to re-place a model in the merged scene. The view and
+// its vertex storage must remain valid while colour patches can reach it.
+struct ColorPatchVertexCopy { std::size_t first_vertex{}; std::span<MeshVertex> vertices; };
+// Copy patched RGB bytes back to the local draw sources, leaving alpha and
+// geometry untouched. `changed` contains sorted scene vertex indices.
+std::size_t sync_color_patch_copies(std::span<const std::uint32_t> changed,
+    std::span<const std::array<std::uint8_t, 3>> colours, std::span<const ColorPatchVertexCopy> copies);
 void write_model(std::ostream& output, const std::string& name, const Mesh& mesh,
                  const CollisionMesh& collision);
 

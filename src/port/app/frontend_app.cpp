@@ -1,5 +1,7 @@
 #include "frontend_app.hpp"
 
+#include <cstdlib>
+
 #include "agent_card.hpp"
 #include "card_backup.hpp"
 #include "audio_device.hpp"
@@ -36,6 +38,7 @@
 #include "pad_connection.hpp"
 #include "port_options_row.hpp"
 #include "port_settings_page.hpp"
+#include "online_profiles.hpp"
 #include "display_settings.hpp"
 #include "ps2_card_image.hpp"
 #include "sound_iop_host.hpp"
@@ -47,6 +50,7 @@
 #include <wrl/client.h>
 #elif defined(OMEGA_PS5)
 #include "win32_ps5.hpp"   // port-only (132ps5c): the PS5 build's stand-ins
+#include "ps5_log.hpp"     // port-only (134p5n1): the online start's step trace goes straight to the log
 #else
 #include "win32_vita.hpp"  // port-only (132vt2): the PS Vita build's stand-ins
 #endif
@@ -847,6 +851,13 @@ FrontendApp::Impl::Impl(DiscImage& disc, const FrontendOptions& o) : options(o) 
             std::cout << "Front end: LAN game socket impaired (PORT-ONLY test network, 133lt3, --lan-impair): "
                       << lan::lan_impairment_text(impairment) << "\n";
         }
+#if defined(OMEGA_PS5)
+        // PORT-ONLY (134p5n2): LAN Play's sockets and host / join steps in the PS5 log (see the online trace below).
+        lan::set_lan_trace([](const std::string& line) {
+            ps5::log("LAN trace (PS5, 134p5n2): %s", line.c_str());
+            ps5::log_flush();
+        });
+#endif
         lan_session = std::make_unique<lan::LanSession>(lc);
         services.lan_host = [this](const gui::GuiHost::LanHostRequest& r) {
             const bool retained = network_level_retained && lan_session->hosting();
@@ -950,19 +961,22 @@ FrontendApp::Impl::Impl(DiscImage& disc, const FrontendOptions& o) : options(o) 
         }
     }
     // Port-only (132on2, research/ONLINE.md section 9): the online lobby GuiOnlineConnect drives, on omega_server at
-    // --online-server or the settings key online_server; neither: no lobby (Online keeps the original's unhosted start).
+    // --online-server or saved profiles; interactive runs can configure a destination before connecting.
+    // Scripted and hidden runs keep their explicit-server behavior.
     {
         const PortSettings now = store->read();
         bool keyed = false;
         for (const auto& kv : now.other)
-            if (kv.first == "online_server") keyed = true;
-        if (options.online_server || keyed) {
+            if (kv.first == "online_server" || kv.first.rfind("online_profile.", 0) == 0) keyed = true;
+        const bool interactive_profiles = !options.hidden && options.script.empty() && !options.online_server &&
+                                          (!options.host || !options.host->kept_hidden());
+        if (options.online_server || keyed || interactive_profiles) {
             online::OnlineLobby::Options lo;
             if (options.online_server) {
                 lo.server = *options.online_server;
             } else {
-                const OnlineServerAddress a = online_server_setting(now);
-                lo.server = a.host + ":" + std::to_string(a.port);
+                const auto profiles = online_profiles(now);
+                lo.server = profiles.at(selected_online_profile(now, profiles.size())).server;
             }
             lo.platform = online::this_platform();
             lo.build = 1;
@@ -973,8 +987,49 @@ FrontendApp::Impl::Impl(DiscImage& disc, const FrontendOptions& o) : options(o) 
                 options.online_game_port ? *options.online_game_port : online_game_port_setting(now);
             const bool upnp = options.online_upnp ? *options.online_upnp : online_upnp_setting(now);
             if (relay_mode == "off") lo.caps &= ~online::cap::Relay;
+            // 134x2 (research/ORIGINAL_P2P_WIRE.md section 7): cap::OriginalWire makes this agent host online games on
+            // the original in-level wire (PS2 / PCSX2 can join). The relay carries the port-only wire only, so
+            // online_relay=force leaves it out; OMEGA_ONLINE_ORIGINAL_WIRE=0 leaves it out too (PORT-ONLY switch).
+            if (const char* ow = std::getenv("OMEGA_ONLINE_ORIGINAL_WIRE"); relay_mode == "force" || (ow && std::string(ow) == "0"))
+                lo.caps &= ~online::cap::OriginalWire;
             online_lobby = std::make_shared<OnlineLobbyHost>(lo);
             services.lobby = online_lobby;
+            if (interactive_profiles) {
+                services.online_profile_rows = [settings = store] {
+                    std::vector<gui::OnlineServerProfile> rows;
+                    const auto saved = settings->read();
+                    const auto profiles = online_profiles(saved);
+                    const auto selected = selected_online_profile(saved, profiles.size());
+                    for (std::size_t i = 0; i < profiles.size(); ++i)
+                        rows.push_back({profiles[i].name, profiles[i].server, i == selected});
+                    return rows;
+                };
+                services.online_profile_select = [settings = store, lobby = online_lobby](std::int32_t row) {
+                    try {
+                        auto changed = settings->read();
+                        const auto profiles = online_profiles(changed);
+                        if (row < 0 || static_cast<std::size_t>(row) >= profiles.size()) return false;
+                        PortSettings check;
+                        check.other.emplace_back("online_server", profiles[static_cast<std::size_t>(row)].server);
+                        (void)online_server_setting(check);
+                        // Apply only while disconnected; a failed selection must not be saved.
+                        if (!lobby->set_server(profiles[static_cast<std::size_t>(row)].server)) return false;
+                        online_profile_set(changed, "online_profile_selected", std::to_string(row));
+                        settings->write(changed);
+                        return true;
+                    } catch (const std::exception&) { return false; }
+                };
+                services.online_profile_save = [settings = store](std::int32_t row,
+                                                                    const std::string& name, const std::string& address) {
+                    if (row < 0) return false;
+                    try {
+                        auto changed = settings->read();
+                        save_online_profile(changed, static_cast<std::size_t>(row), name, address);
+                        settings->write(changed);
+                        return true;
+                    } catch (const std::exception&) { return false; }
+                };
+            }
             // PORT-ONLY (132on2c, ONLINE.md §7): the platform badges on the online screens' names (online_platform_badges)
             online_lobby->set_badges(online_platform_badges_setting(now));
             // PORT-ONLY (132on2g, ONLINE.md §6.15): the lobby chat's profanity filter choice (online_chat_filter)
@@ -1056,6 +1111,8 @@ FrontendApp::Impl::Impl(DiscImage& disc, const FrontendOptions& o) : options(o) 
                                       : "off")
                           << ", relay " << relay_mode << "\n";
                 online_session = std::make_unique<lan::LanSession>(lc);
+            // 134x2: the original wire's ClientConnects names the local IPv4 (zero without --lan-address).
+            if (options.lan_address) online_session->set_local_ip(*options.lan_address);
             }
             online_lobby->set_lan(online_session.get());
             // Checkpoint 132on2d (ONLINE.md §3.6): the record's builder, the session's callback +2554 (00452f30 ->
@@ -1079,6 +1136,22 @@ FrontendApp::Impl::Impl(DiscImage& disc, const FrontendOptions& o) : options(o) 
             });
             std::cout << "Front end: online lobby (port-only, 132on2) on omega_server " << lo.server
                       << (options.online_server ? " (--online-server)" : " (online_server)") << ", DNAS bypassed\n";
+#if defined(OMEGA_PS5)
+            // PORT-ONLY (134p5n1): the PS5's online start hung (hw, build 34b083c7: no frame after the "starting
+            // network services" popup). Each step of the start and the first reads of the connection are logged at
+            // once and flushed, so a hang names its last step.
+            online::set_net_trace([](const std::string& line) {
+                ps5::log("Online trace (PS5, 134p5n1): %s", line.c_str());
+                ps5::log_flush();
+            });
+            std::cout << "Front end: online start trace (port-only, PS5, 134p5n1) on\n";
+            // PORT-ONLY (134p5n2): the online game's LAN sockets (create / join: hw, 134p5n1's build, "create game
+            // ... error 50") in the same log: each socket's setup and LanSession's host / join steps.
+            lan::set_lan_trace([](const std::string& line) {
+                ps5::log("LAN trace (PS5, 134p5n2): %s", line.c_str());
+                ps5::log_flush();
+            });
+#endif
         }
     }
     overlay_on = options.frame_overlay;
@@ -2310,10 +2383,20 @@ FrontendResult FrontendApp::Impl::loop() {
             if (lan_core) throw std::logic_error("Network level load found an unreleased network core");
             lan_core = std::make_unique<lan::LanNetCore>(*ns->transport(), [ns] { return ns->clock_ms(); },
                                                          s.host_role());
+            if (ns->transport()->original_wire())
+                std::cout << "Front end: the in-level wire is the original one (rt_udp + rt_p2p, OriginalLanTransport), "
+                             "client index " << ns->transport()->local_index() << "\n";
             // 134eq1b2: SFOLobby_CreateGame 0044e960 stores the hosted game's player limit (MSNSETUP num_agents) in
             // 00494180, which 0042b5d0 compares NetGetValidClientCount with; LanSession::host stands in for it.
             if (s.host_role()) lan_core->memory().write(0x494180, 4, ns->advert().agents_max);
         }
+        // 134x3 (PORT-ONLY boundary: one global in the original): the level index 002cc820 left in 00494198 (the
+        // command centre's / MSNSETUP's / JOINMIS's level block), which the host's 00429d30 sends in each
+        // NetLevelInfoMsg and the joiner's 00440370 compares.
+        lan_core->memory().write(0x494198, 4, static_cast<std::uint32_t>(s.runtime().g.level_494198));
+        if (ns->transport()->original_wire())
+            std::cout << "Front end: 00494198 = " << s.runtime().g.level_494198 << " (the level index a host's 00429d30 "
+                      << "sends each joiner in its NetLevelInfoMsg, 00440450)\n";
         // Checkpoint 132ln5f: the lobby keep-alive 002ca580 in the level serves LanSession's discovery (the host's
         // advertisement goes on, as the Medius listing does), not its transport (LanDme polls that).
         lan_core->set_lobby([ns] { ns->pump_lobby(); });
@@ -2391,6 +2474,12 @@ std::vector<std::string> FrontendApp::online_level_frame() {
     m.online_lobby->level_frame();
     for (const auto& line : m.online_lobby->take_log()) std::cout << "Front end: " << line << "\n";
     return m.online_lobby->take_path_notices();
+}
+
+std::optional<std::string> FrontendApp::online_platform_tag(const std::string& name) {
+    auto& m = *impl_;
+    if (!m.online_lobby || !m.online_lobby->in_game()) return std::nullopt;
+    return m.online_lobby->platform_tag(name);
 }
 
 void FrontendApp::network_lobby_destroy(std::int32_t a1) {

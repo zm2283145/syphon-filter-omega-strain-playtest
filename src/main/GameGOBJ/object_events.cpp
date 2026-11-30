@@ -21,6 +21,11 @@ const PathMotion& PathWorld::motion(std::uint32_t id) const {
     if (found == objects_.end()) throw std::runtime_error("Unknown object receiver");
     return found->second.motion;
 }
+PathMotion* PathWorld::find_motion(std::uint32_t id){
+    ready();
+    const auto it=objects_.find(id);
+    return it==objects_.end()?nullptr:&it->second.motion;
+}
 void PathWorld::add(const PopulationObject& object) {
     ready();
     if (objects_.contains(object.id)) throw std::runtime_error("Duplicate object receiver");

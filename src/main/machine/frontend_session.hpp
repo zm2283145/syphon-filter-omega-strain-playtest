@@ -133,6 +133,9 @@ public:
     // stay for the loop that waits on them
     virtual void update() = 0;
     virtual void game_cleanup() = 0;                                                               // 0042b1f0
+    // Checkpoint 134x3: the level index of the host's NetLevelInfoMsg received during the join's wait (the original
+    // wire), once; GuiHost::lobby_level_info. The default: none (a LAN-wire join completes on JOIN_ACK).
+    virtual std::optional<std::int32_t> take_level_info() { return std::nullopt; }
     virtual std::optional<gui::GuiHost::LobbyGameInfo> game_info(std::int32_t world) = 0;          // 0044e060
     // Checkpoint 132on2i: the game cache +118 (0044f0c0; 0044edc0's additions and changes for 0044eff0).
     virtual std::optional<gui::GuiHost::LobbyCachedGame> game_cached(std::int32_t) { return std::nullopt; }
@@ -254,6 +257,10 @@ struct FrontendServices {
     PortOptionRows port_rows;
     // Port-only (checkpoint 132ln1, research/LAN_PLAY.md): GuiHost::port_lan_play (LAN Play on ONOFFSEL).
     bool lan_play = false;
+    // PORT-ONLY: named omega_server destinations selected on ONLINECN before net_start.
+    std::function<std::vector<gui::OnlineServerProfile>()> online_profile_rows;
+    std::function<bool(std::int32_t)> online_profile_select;
+    std::function<bool(std::int32_t, const std::string&, const std::string&)> online_profile_save;
     // Port-only (checkpoint 134ui1, the PC): the F7 port menu (GuiHost::port_menu, PORTMENU from INGAMENU) and, while
     // it is open, its Cheats screen (the pause menu's PortGuiCheats: the toggles take effect in the next level; the
     // unlock actions apply to the agent now; End Level needs a level).
@@ -500,6 +507,7 @@ public:
     void lobby_join_end() override;
     void lobby_set_state(std::int32_t state) override;
     void net_update() override;
+    std::optional<std::int32_t> lobby_level_info() override;
     std::int64_t lobby_clock_ms() override;
     std::int32_t lobby_own_id() override;
     LobbyGameList lobby_game_list() override;
@@ -613,6 +621,16 @@ public:
     void port_options_wake(gui::Widget* screen) override;
     bool port_options_pressed(gui::Widget* screen, gui::Widget* sender) override;
     bool port_lan_play() override { return services_.lan_play; }  // port-only (132ln1)
+    bool port_online_profiles() override { return static_cast<bool>(services_.online_profile_rows); }
+    std::vector<gui::OnlineServerProfile> port_online_profile_rows() override {
+        return services_.online_profile_rows ? services_.online_profile_rows() : std::vector<gui::OnlineServerProfile>{};
+    }
+    bool port_online_profile_select(std::int32_t row) override {
+        return services_.online_profile_select && services_.online_profile_select(row);
+    }
+    bool port_online_profile_save(std::int32_t row, const std::string& name, const std::string& server) override {
+        return services_.online_profile_save && services_.online_profile_save(row, name, server);
+    }
     gui::PortSettingsScreen* port_settings_screen() override { return services_.port_rows.settings; }  // 132win11
     // Port-only (checkpoint 134ui1): the F7 port menu and its Cheats screen (FrontendServices::port_menu).
     bool port_menu() override { return services_.port_menu; }

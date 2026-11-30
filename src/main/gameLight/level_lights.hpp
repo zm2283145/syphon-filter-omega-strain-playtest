@@ -11,6 +11,7 @@
 // records; the table rebuild against 00373670 (perspective cameras).
 // Unsupported cases throw std::runtime_error.
 #include "character_shadows.hpp"
+#include "geometry.hpp"
 #include "population.hpp"
 #include <array>
 #include <cstdint>
@@ -140,12 +141,29 @@ LevelLightSources population_light_sources(const Population& population);
 // 00377050 it calls 00371c30(00535d20, key, model, i) for each entry i of the
 // header +0x58 table. `model` is the host's nonzero handle for the model.
 struct LevelLightPatchModel { std::uint32_t model{}; std::vector<std::uint32_t> keys; };
+// Placed copies of one canonical VU model share its patch bits and light
+// registration, not every model with the same bare member name. The model
+// is a zero-based loading identity, not the nonzero light-slot handle.
+struct LevelLightPatchCopies {
+    std::size_t model{};
+    std::string name;
+    std::vector<std::size_t> first_patch;
+    std::size_t count{};
+    bool has_local_copies{};
+    std::uint32_t bits_68{0xffffffffU};
+};
+void note_level_light_patch_model(std::vector<LevelLightPatchCopies>& models,std::size_t model,
+    const std::string& name,std::span<const ColorPatchSet> patches,std::size_t first_patch,bool local_copy,
+    std::size_t mesh_count,std::size_t material_count);
 // 00371c30 (LightMgr_Register): the first spot-pool light whose +0x8 equals
 // `key` (none: nothing) takes (model, index) in its first empty slot of 16,
 // +0x5c counting them; the scan stops (nothing stored) at a slot already
-// holding `model`, so a model registers one index per light, and with all 16
-// slots taken nothing is stored. Returns whether a slot was taken.
+// holding `model`. A hole before a later matching model takes precedence;
+// with all 16 slots taken nothing is stored. Returns whether a slot was taken.
 bool register_level_light_patch(LevelLights& lights,std::uint32_t key,std::uint32_t model,std::uint32_t index);
+// 00371b90: only the first matching light; clear every slot naming model,
+// leave its index -1, decrement +5c, and preserve enable/patch/dirty state.
+std::size_t unregister_level_light_patch(LevelLights& lights,std::uint32_t key,std::uint32_t model);
 // 001c1a20, 001c1770, 001c12a0 (with 001781a0 for the first ENV record):
 // - pools: spot = PNT count; directional = DIR count, point 24, ambient 1 (none
 //   of these without DIR:); no pools at all without PNT:;
@@ -211,7 +229,7 @@ std::uint32_t level_frame_mode(const LevelLights& lights);
 // a = 255*(1-d0), b = 255*(1-d1), n = +0x158, f = +0x15c:
 //   base = ((a+b) + ((b-a)*(f+n))/(f-n)) / 2,  scale = ((f*n)*(a-b)) / (f-n),
 // so base + scale/w is a at w = n and b at w = f (the fog factor 003d3700
-// clamps it to 0..255; 255 = no fog). Throws when f == n or a result is not finite.
+// clamps it to 0..255; 255 = no fog). Finite inputs use EE zero-divisor/overflow saturation, including f == n.
 // Checkpoint 133pr1: the rest of 001339b0, the GS / VU fog terms (EE goldens tests/fog_gs_goldens.hpp):
 //   +0x1a0 = 2^23 + 16 * +0x180, +0x1a4 = ((d0 + d1) + (d1 - d0) * (f + n) / (f - n)) / 2 - 1,
 //   +0x1a8 = f * n * (d0 - d1) / (f - n), +0x1ac = 16 * +0x190.
@@ -226,7 +244,7 @@ LevelFog renderer_fog(float near_distance,float far_distance,float near_density,
 // 00133444, which skips this setup, is not modelled.)
 LevelFog level_fog(const LevelLights& lights);
 // Checkpoint 132fx4: the world update head's XLib_UpdateFogParms (cGameSystem_NextFrame, after cEnvMan_NextFrame):
-// level_fog into fog_180. If the new terms are degenerate, the persistent renderer registers keep their last valid
+// level_fog into fog_180, including equal-distance terms. Unsupported nonfinite inputs retain the last valid
 // values (nullopt only when no valid update has occurred yet). Run once per world update after update_environment_blend.
 void update_level_fog(LevelLights& lights);
 // The frame's fog terms the renderer reads (00538370 / 00538380): fog_180 once update_level_fog has run (an

@@ -5,9 +5,10 @@
 // records from +0x10. Records keep all their bytes; the accessors below name
 // only the fields the recovered code reads (COMBAT.md field map), everything
 // else stays raw. Runtime fields (+11c, +130..+13c) are cleared by the loader
-// and filled by resource code that is not native (model, HUD icon, tracer).
+// and filled by the native model, reticle and particle resource loaders.
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -118,8 +119,14 @@ std::string weapon_reticle_name(const WeaponRecord& record);
 // table 0x499c71; a compared byte >= 0x80 throws: the original indexes the
 // table with a negative offset), +130 = the found index, else the count and
 // the name is appended (00146000 -> 00139200: capacity 1, then doubled); a
-// zero byte +90 sets +130 = -1. (The model / impact parts of the same loop,
-// 00145e10..00145ec4, are not ported.)
+// zero byte +90 sets +130 = -1. Model loading is in WeaponModelLibrary;
+// particle resolution is in resolve_weapon_particle_resources below.
 WeaponReticleList build_weapon_reticles(WeaponDatabase& db);
+
+// 00145e10..00145ec4: nonempty +120 names without ".skl" or ".SKL"
+// request a particle into +134. Then +e0 requests into +d8, except
+// case-insensitive "na" (0049b248), which sets +d8 to -1.
+void resolve_weapon_particle_resources(WeaponDatabase& db,
+    const std::function<std::int32_t(const std::string&)>& request);
 
 }

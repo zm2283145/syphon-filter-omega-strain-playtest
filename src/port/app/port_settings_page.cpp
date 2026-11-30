@@ -53,13 +53,21 @@ namespace {
 constexpr std::int32_t rows_max = gui::PortSettingsScreen::rows;
 constexpr std::array<const char*, PortSettingsPage::page_count> page_names{
     "DISPLAY", "INPUT", "PLAY KEYS 1", "PLAY KEYS 2", "PLAY KEYS 3", "PLAY KEYS 4", "MENU KEYS 1", "MENU KEYS 2",
-    "MEDIA", "PERFORMANCE", "MODS"};
+    "MEDIA", "PERFORMANCE", "MODS", "CHARACTER"};
+// 134pc1 (PORT-ONLY): the CHARACTER page's rows after PAGE.
+constexpr std::array<const char*, 2> character_rows{"PLAY AS", "PORT-ONLY"};
+std::string play_as_label(const std::string& value) {
+    const PlayAsCharacter* c = play_as_character(value);
+    return c ? c->label : "OFF";
+}
 constexpr std::array<const char*, 8> display_rows{"FULLSCREEN",    "VSYNC",       "ASPECT",   "RENDER SCALE",
                                                  "FRAME OVERLAY", "OVERLAY KEY", "BG AUDIO", "HUD MARGIN"};
 constexpr std::array<const char*, 8> input_rows{"MOUSE LOOK", "SENSITIVITY", "INVERT Y", "PAD PROMPT", "KEY BINDINGS",
                                                 "RESET KEYS", "FIELD OF VIEW", "RENDERER"};
-constexpr std::array<const char*, 2> media_rows{"CUTSCENES", "LOADING SCREENS"};
-constexpr std::array<const char*, 2> performance_rows{"GAMEPLAY FPS", "RESOLUTION"};
+// 134p5n3 (PORT-ONLY): PLATFORM TAGS is online_platform_badges (research/ONLINE.md §7): "[PC]" / "[PS5]" / "[PS2]" ...
+// before the online lobby's names and the network roster's agent names; off by default, read at the next start.
+constexpr std::array<const char*, 3> media_rows{"CUTSCENES", "LOADING SCREENS", "PLATFORM TAGS"};
+constexpr std::array<const char*, 3> performance_rows{"GAMEPLAY FPS", "RESOLUTION", "VITA MODE"};
 constexpr std::array<MovieFit, 3> movie_fits{MovieFit::bars, MovieFit::fill, MovieFit::stretch};  // 132vt2a2: movies=
 constexpr std::array<float, 8> render_scales{0.5F, 0.75F, 1.0F, 1.25F, 1.5F, 2.0F, 3.0F, 4.0F};
 // 132vp4: the Vita's (the scene scale; press steps down: 100 -> 75 -> 50 -> 100 %)
@@ -186,8 +194,10 @@ std::int32_t PortSettingsPage::rows_on_page() const {
         return 1 + static_cast<std::int32_t>(input_rows.size() - (pc_rows_ ? 0 : input_pc_rows.size()));
     case Page::media: return 1 + static_cast<std::int32_t>(media_rows.size());
     case Page::performance:
-        return 1 + static_cast<std::int32_t>(performance_rows.size() - (pc_rows_ ? 0 : performance_pc_rows.size()));
+        return 1 + static_cast<std::int32_t>(performance_rows.size() - (pc_rows_ ? 0 : performance_pc_rows.size()) -
+                                            (vita_rows_ ? 0 : 1));
     case Page::mods: return 2 + mod_rows();
+    case Page::character: return 1 + static_cast<std::int32_t>(character_rows.size());
     default: return 1 + static_cast<std::int32_t>(bindings_on(page_).size());
     }
 }
@@ -234,6 +244,12 @@ void PortSettingsPage::set_pc_rows(bool shown) {
     ++revision_;
 }
 
+void PortSettingsPage::set_vita_rows(bool shown) {
+    if (shown == vita_rows_) return;
+    vita_rows_ = shown;
+    ++revision_;
+}
+
 void PortSettingsPage::set_page(std::int32_t p) {
     if (p < 0 || p >= page_count) throw std::out_of_range("port settings page: page out of range");
     const bool binding = binding_page(p);
@@ -258,6 +274,7 @@ std::string PortSettingsPage::label(std::int32_t row) const {
     case Page::input: return input_rows[r];
     case Page::media: return media_rows[r];
     case Page::performance: return performance_rows[r];
+    case Page::character: return character_rows[r];
     case Page::mods: {
         if (r == 0) return "ALL MODS";
         const auto& list = mod_list();
@@ -367,14 +384,17 @@ std::string PortSettingsPage::value(std::int32_t row) const {
             std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
             return v;
         }
+        if (r == 2) return online_platform_badges_setting(s) ? "ON (NEXT START)" : "OFF";
         return d.movie_zoom ? "ZOOM" : "BARS";
     }
     case Page::performance: {
         const auto d = display_settings(s);
         if (r == 0) return d.gameplay_fps == GameplayFrameRate::native ? "NATIVE 30" : "ENHANCED 60";
+        if (r == 2) return d.vita_performance ? "PERFORMANCE" : "STANDARD";
         return d.resolution == InternalResolution::native ? "NATIVE 640X448" : "WINDOW SCALE";
     }
     case Page::mods: return mod_value(r);
+    case Page::character: return r == 0 ? play_as_label(play_as_setting(s)) : std::string("NEXT LEVEL");
     default: return binding_value(s, bindings_on(page_)[r]);
     }
 }
@@ -389,6 +409,7 @@ void PortSettingsPage::commit(PortSettings& s, const std::string& what) {
     (void)background_audio_setting(s);
     (void)mods_setting(s);
     (void)mod_choices_setting(s);
+    (void)play_as_setting(s);
     store_->write(s);
     mod_list_.reset();
     ++revision_;
@@ -566,12 +587,23 @@ bool PortSettingsPage::act(std::int32_t row, Action a) {
             commit(s, std::string("CUTSCENES ") + frame_movie_fit_name(v));
             return true;
         }
+        if (r == 2) {  // 134p5n3: online_platform_badges
+            const bool on = !online_platform_badges_setting(s);
+            set_port_setting(s, "online_platform_badges", on ? "1" : "0");
+            commit(s, std::string("PLATFORM TAGS ") + on_off(on) + " (port-only, next start)");
+            return true;
+        }
         set_port_setting(s, "movie_fill", d.movie_zoom ? "bars" : "zoom");
         commit(s, std::string("LOADING SCREENS ") + (d.movie_zoom ? "BARS" : "ZOOM"));
         return true;
     }
     case Page::performance: {
         const auto d = display_settings(s);
+        if (r == 2) {
+            set_port_setting(s, "vita_performance", d.vita_performance ? "0" : "1");
+            commit(s, std::string("VITA MODE ") + (d.vita_performance ? "STANDARD" : "PERFORMANCE"));
+            return true;
+        }
         if (r == 0) {
             const auto v =
                 d.gameplay_fps == GameplayFrameRate::native ? GameplayFrameRate::enhanced_60 : GameplayFrameRate::native;
@@ -586,6 +618,20 @@ bool PortSettingsPage::act(std::int32_t row, Action a) {
         return true;
     }
     case Page::mods: return mod_act(r, a);
+    case Page::character: {
+        // 134pc1 (PORT-ONLY): PLAY AS cycles OFF and the characters (Cross / Right forward, Left back); one at a time.
+        if (r != 0) return false;
+        const std::string now = play_as_setting(s);
+        std::size_t at = 0;  // 0 = off, k = play_as_characters[k - 1]
+        for (std::size_t k = 0; k < play_as_characters.size(); ++k)
+            if (now == play_as_characters[k].key) at = k + 1;
+        const std::size_t n = play_as_characters.size() + 1;
+        at = forward ? (at + 1) % n : (at + n - 1) % n;
+        const std::string v = at == 0 ? std::string("off") : std::string(play_as_characters[at - 1].key);
+        set_port_setting(s, "play_as", v);
+        commit(s, "PLAY AS " + play_as_label(v) + " (port-only, next level)");
+        return true;
+    }
     default: {
         const Binding b = bindings_on(page_)[r];
         if (a == Action::press) return start_capture(b);

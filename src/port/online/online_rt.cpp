@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 namespace omega::online {
 
@@ -18,6 +19,15 @@ std::string hex_preview(std::span<const std::uint8_t> bytes, std::size_t limit) 
     }
     if (bytes.size() > limit) out += " ...";
     return out;
+}
+
+std::optional<std::array<std::uint8_t, 6>> nat_service_answer(std::span<const std::uint8_t> datagram, std::uint32_t ip,
+                                                               std::uint16_t port) {
+    // func_0030EA40 / process_nat_resolution_timeslice 0x0030d610: a 4-byte probe, byte 2 0xe4.
+    if (datagram.size() != 4 || datagram[2] != 0xe4) return std::nullopt;
+    return std::array<std::uint8_t, 6>{static_cast<std::uint8_t>(ip >> 24), static_cast<std::uint8_t>(ip >> 16),
+                                       static_cast<std::uint8_t>(ip >> 8),  static_cast<std::uint8_t>(ip),
+                                       static_cast<std::uint8_t>(port >> 8), static_cast<std::uint8_t>(port)};
 }
 
 std::vector<std::uint8_t> rt_message(std::uint8_t type, std::span<const std::uint8_t> payload) {
@@ -209,6 +219,7 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             std::snprintf(b, sizeof b, ", client version %u.%u.%u, target %u, software id %u", p[0], p[1], p[2],
                           p[3] | p[4] << 8, static_cast<unsigned>(p[5] | p[6] << 8 | p[7] << 16 | static_cast<unsigned>(p[8]) << 24));
             what += b;
+            client_info_ = std::string("RT client") + (b + std::strlen(", client version") );
         }
         if (p.size() > 9 + 64) what += ", data " + hex_preview(p.subspan(9 + 64));
         out.log.push_back(what);

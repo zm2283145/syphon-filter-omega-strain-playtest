@@ -199,6 +199,13 @@ std::optional<std::string> agent_rank(AgentRecordView agent, const AgentGate& ga
             row = &registries.ranks[k];
             break;
         }
+    // 00336140 lw a2, 0(+b50): +b50 holds the rank row's address, written only by the refill 00335e50 (a card load, a
+    // level end, a full network AgentData). A record reset by 003361e0 holds 0 there, and a statistics-only packet
+    // (00330e40) raises +b70 without filling it: the original then loads the word at EE address 0 and formats it as
+    // a string, which is not portable. 134p5n3: the port's sender now always sends the full update first (as the
+    // original's roster 002a2f00 does), so this names the state instead of a generic miss.
+    if (!row && b50 == 0)
+        fail(0x336140, "a +b50 of 0 (a record no full AgentData or card load filled: the original loads from address 0)");
     if (!row) fail(0x336140, "a +b50 that is no rank row");
     if (!row->name) fail(0x33614c, "a rank row with a null name (sprintf of NULL)");
     const std::string text = "S_" + *row->name;

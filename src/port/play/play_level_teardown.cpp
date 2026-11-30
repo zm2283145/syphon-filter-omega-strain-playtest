@@ -157,10 +157,15 @@ public:
         }
         const auto& d = found->second;
         // cNetObj_Clear also runs offline, where this mirror has no live
-        // network objects. A network play must clear the core's actual maps
-        // and NPC/GenInfo queues at this exact point, after the debrief.
-        if (address == 0x3fbcd0 && network_) {
-            record(address, args, "network", "cNetObj_Clear");
+        // network objects. Live callbacks likewise belong to the core, not
+        // this mirror or the level pass's eventual C++ destruction.
+        if (network_ && (address == 0x3fbcd0 || address == 0x3e9c20)) {
+            record(address, args, address == 0x3fbcd0 ? "network" : "native",
+                   address == 0x3fbcd0 ? "cNetObj_Clear" : "live raw callback flush");
+            return network_->call(m, address, args);
+        }
+        if (network_ && address == 0x3c8c70) {
+            record(address, args, "port", "live retained pending-message clear");
             return network_->call(m, address, args);
         }
         if (address == 0x4294c0 && !network_) {

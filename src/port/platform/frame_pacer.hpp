@@ -3,7 +3,7 @@
 // end, the loading screen). The original paces on the PS2's vertical blank: the video frame begin 0037a9f0
 // waits on GS CSR VSINT while the frame rate it measures (576000 / T1 counts, +1e8 = 005383d8) is above the
 // limiter +1e4 (60 in the front end, 002cc3e0; app +260 in a level, 30 in the savestate), so a frame is never
-// shorter than 1 / limiter. The port keeps the game's fixed step (the play's dt, 1/60 by default; the front
+// shorter than 1 / limiter. The port keeps its fixed step (the play's dt, 1001/30000 by default; the front
 // end's 1/60) and only decides when the host runs a loop:
 //
 // - FrameClock: the step accumulator the loops already used (steps = elapsed / dt, at most 4 per loop, a
@@ -36,12 +36,13 @@
 // limiter app +260 = 30 (NTSC and PROSCAN; 50 for PAL), 0037a9f0 ends each frame on a vertical blank (GS CSR
 // VSINT) once 576000 / T1 is not above it, so a level frame lasts 2 NTSC fields (1001 / 30000 s) and the world dt
 // 00133340 (T1 / 5.76 ten-microsecond ticks, clamped to 0..0.05 s) reads 0.033367; the front end's limiter is 60
-// (002cc3e0; 50 PAL): one frame per field. The port's play steps a fixed 1/60 by default (twice the original's
-// steps at half its dt; --dt 0.033367 or --dt-trace replays the original's), which these loops only pace.
+// (002cc3e0; 50 PAL): one frame per field. The port's default play step is 1001/30000; enhanced 60 Hz uses
+// 1/60. Neither fixed-step mode reproduces the original measured interval under uneven load.
 //
 // Nothing here changes a step: each runs with the same dt, input and state as before; only the host's wait
 // between loops and the present's sync interval change. Scripted (--script) hidden runs are not paced unless
-// asked (--frame-pacing on; their steps stay 1 per loop).
+// asked (--frame-pacing on; their steps stay 1 per loop). The opt-in --script-live-clock diagnostic instead
+// uses live play's due-step count and enables world pacing by default, while retaining scripted input.
 
 #include <chrono>
 #include <cstddef>

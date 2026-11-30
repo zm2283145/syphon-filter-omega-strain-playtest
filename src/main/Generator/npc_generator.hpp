@@ -42,6 +42,16 @@ struct GeneratorListEntry {
     std::uint32_t id{};      // node +c
     bool operator==(const GeneratorListEntry&) const = default;
 };
+struct GeneratorState;
+struct GeneratorCreatedActorView {
+    std::uint32_t id{};  // the resolved actor's +c
+    bool ready{};        // +2d && +2c && !+2e
+    std::uint8_t life{}; // virtual +108
+};
+// 0021da70: walk +90 in list order, reject stale handles, non-ready and dead actors.
+std::vector<GeneratorListEntry> generator_created_live_entries(
+    const GeneratorState& s,
+    const std::function<std::optional<GeneratorCreatedActorView>(std::uint32_t actor)>& resolve);
 
 struct GeneratorState {
     std::uint32_t id{};                  // +0c/+10: (category << 16) | index
@@ -113,7 +123,22 @@ struct GeneratorNetHost {
     // key is the generator's (+10).
     std::function<void(std::uint32_t key, std::int32_t a1)> send_enable_3ff930;
     std::function<void(std::uint32_t key, std::int32_t a1)> send_disable_3ff650;
+    // 134x3c: the natives' cGeneratorDataMessage (003c9e30 key 004a4a78, vtable 004db5e0, +24 the value, +28 the
+    // kind, +20 = 4) through 003c9420(msg, generator, 0), destroyed after (003c9d60). The key is the generator's.
+    std::function<void(std::uint32_t key, std::uint8_t kind, std::int32_t value)> send_data_4a4a78;
 };
+
+// 134x3c: the natives' network tail (005721c8 set; Generator_5.c / Generator_4.c): Pause 0021cb90 / Unpause
+// 0021caf0 send kind 0 with the new +d1, SetMinSpawnDistance 0021ca30 kind 1 with cvt.w.s of the new +b8 (EE:
+// truncated, saturated to 0x7fffffff / 0x80000000), ResetPulse 0021c9a0 kind 2 (its +24 unwritten; 0 here). Call
+// after the single player field write; nothing without a network host or send.
+void generator_send_pause_state(const GeneratorState& s, const GeneratorNetHost& net);       // 0021cb90 / 0021caf0
+void generator_send_min_spawn_distance(const GeneratorState& s, const GeneratorNetHost& net);  // 0021ca30
+void generator_send_reset_pulse(const GeneratorState& s, const GeneratorNetHost& net);       // 0021c9a0
+// 00221610's GeneratorData branch (00221a00..00221a88, the message type 004a4a78): kind 0 +d1 = value != 0, 1 +b8 =
+// cvt.s.w(value), 2 +c0 = 0, 3 *004f56c0 = the video frame counter (a word nothing else reads: no state here); any
+// other kind nothing. Returns 1 (00221a8c).
+bool generator_receive_data(GeneratorState& s, std::uint8_t kind, std::int32_t value);
 
 // 00221d20 for one GEN: record: +2c, +7c, +84, +88, +8c and +d2 from the
 // record, then (00222320..00222348) +c0 = +c4 = 0, +c8 = +c4, +d0 = 0,
@@ -299,7 +324,8 @@ struct GeneratorPrelogicHost {
 void generator_prelogic(GeneratorState& s, const GeneratorPrelogicHost& host);
 
 // 003cb230(object, f12 seconds): a 0x10-byte timer (0036b180), +0 =
-// cvt.w.s(1000.0f * seconds) ms (003cb2d0..003cb2ec, truncation), +4 = 1
+// cvt.w.s(1000.0f * seconds) ms (003cb2d0..003cb2ec, truncation with
+// signed saturation for finite operands), +4 = 1
 // (it counts the game clock, 003e9e30's a1), +5 = 1, +8 = vtable 004dfe20,
 // +c = the object, queued by 003ea1d0 on the callback list 0055a2e0 (the
 // flag 0055a2f8 is only ever stored 0). The prelogic passes 1.0f.
@@ -358,6 +384,12 @@ void generator_remote_enable(GeneratorState& s, std::int32_t client, const Gener
 // 00220d00 (virtual +2c, cDisableMsg 003ff5d0): +cc &= ~(1 << client) (client
 // < 0: +cc = 0); +cc = 0: +2c = 0, 0043b190, 0043a030.
 void generator_remote_disable(GeneratorState& s, std::int32_t client, const GeneratorNetHost& net);
+// NetActivate 002212d0 (+20): base +2d = 1, then active generators claim
+// an unowned GenInfo entry when locally interested and set local interest.
+// NetDeactivate 00221420 (+24): clear GenInfo interest before base +2d = 0.
+// Unlike the local +5c/+60 methods, these have no network-byte gate or send.
+void generator_remote_activate(GeneratorState& s, const GeneratorNetHost& net);
+void generator_remote_deactivate(GeneratorState& s, const GeneratorNetHost& net);
 // 00221610, after the script filter: an EnableMsg / DisableMsg dispatches to
 // virtual +64 / +68 (00220fd0 / 00220d70, which send the message on) on the
 // solo or authoritative console, and to +28 / +2c (00220e60 / 00220d00, no

@@ -25,8 +25,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "agent_create.hpp"
@@ -143,7 +145,10 @@ inline constexpr const char* port_lan_version_mismatch = "VERSION MISMATCH";
 inline constexpr std::int32_t lobby_key_f_to_connect = 0x4bf9b8;     // "F_TO_CONNECT" (0042a870: a failed connect)
 inline constexpr std::int32_t lobby_key_f_to_joingame = 0x4bfa18;    // "F_TO_JOINGAME"
 inline constexpr std::int32_t lobby_key_f_to_creategame = 0x4bfa30;  // "F_TO_CREATEGAME" (0042a870: a failed create)
+inline constexpr std::int32_t lobby_key_f_to_connect_level = 0x4c0318;  // "F_TO_CONNECT" (00440370: another level)
 std::string lobby_callback_key(std::int32_t t0);
+// 134x3: cNetLevelInfoMsg_NetReceive 00440370's event 0x1e for a received level index against the local 00494198.
+std::pair<std::int32_t, std::int32_t> net_level_info_answer(std::int32_t received, std::int32_t local);
 
 // Widget +14 flag bits.
 inline constexpr std::uint16_t flag_init = 0x1;
@@ -229,6 +234,9 @@ struct PortSettingsScreen {
     virtual void opened() {}  // the screen woke (reread the settings)
     virtual void closed() {}  // the screen left (a key capture is cancelled)
 };
+// PORT-ONLY online server profile rows, shown before the PC/console port opens
+// the omega_server lobby connection. The original PS2 network GUI is separate.
+struct OnlineServerProfile { std::string name, server; bool selected = false; };
 inline constexpr std::size_t options_file_size = 0x24;
 // 0045a2a0's buffer: the record copied field by field to the stack (+0 word, +4..+7 bytes, +8 / +c / +10
 // floats, +14 word, +18 / +19 bytes, +1c float), +20 written as 0 (stored 0 before the 0040e090 write and
@@ -500,6 +508,7 @@ struct Widget {
         GameOptionsRecord rec;                 // +b8
         std::uint8_t in_game = 0;              // +400 (the game canvas)
         std::uint8_t b401 = 0;                 // +401
+        std::int32_t kick_client = 0;          // +404 confirmed list item ID
         Widget* manual_aim = nullptr;          // +408 "value_manualaim"
         Widget* rumble = nullptr;              // +40c "value_rumble"
         Widget* freelook_x = nullptr;          // +410 "value_freelookx"
@@ -1006,6 +1015,10 @@ struct Widget {
         std::int32_t shown = 4;                // +118 the group 0029cbb0 showed (4: none)
         std::int32_t popup_11c = -2;           // +11c
         std::int32_t popup_120 = -2;           // +120
+        std::int32_t profile_edit = -1;        // PORT-ONLY: add/edit target while the keyboard is open
+        std::string profile_name;
+        bool profile_address_pending = false;
+        bool profile_chooser = false;          // disambiguates the port chooser from native policy state 9
     };
     std::unique_ptr<OnlineConnect> oc;
     // GuiMissionSetup (vtable 004dd730, ctor 002a19c0 over the net screen 0033d580; checkpoint 132ln3). The
@@ -1399,6 +1412,10 @@ public:
     // the label port_lan_play_label and makes it enter ONLINECN in LAN mode (g.lan_mode). The default (false)
     // leaves the original screen unchanged.
     virtual bool port_lan_play();
+    virtual bool port_online_profiles();
+    virtual std::vector<OnlineServerProfile> port_online_profile_rows();
+    virtual bool port_online_profile_select(std::int32_t row);
+    virtual bool port_online_profile_save(std::int32_t row, const std::string& name, const std::string& server);
     // Checkpoint 132ln2 (GuiOnlineConnect, the navigator 0033c320).
     // 004294c0: the DME session (*00572480 when byte 00572488 is set). Only the network start (002ca710 /
     // 0042a870, not ported) sets it, so the default answers false (null), as in the boot state; every call the
@@ -1541,6 +1558,10 @@ public:
     virtual void lobby_join_end();                        // 0044e340: the join abandoned
     virtual void lobby_set_state(std::int32_t state);     // session +255c (the join restores +2560 into it)
     virtual void net_update();                            // 00429d30: the DME update (the join's wait loop)
+    // Checkpoint 134x3 (PORT-ONLY boundary of 00429d30's dispatch): the level index of a NetLevelInfoMsg the DME update
+    // received during the join's wait (the host's, on the original wire), for cNetLevelInfoMsg_NetReceive 00440370,
+    // which the join's wait runs with the GUI's 00494198. The default: none.
+    virtual std::optional<std::int32_t> lobby_level_info();
     virtual std::int64_t lobby_clock_ms();                // 003698b0 (the join wait's deadline, ms)
     virtual std::int32_t lobby_own_id();                  // session +2480: the account id
     // PORT-ONLY (132on2b): the room's last complete game list, its rows as 00447790 receives them (GameListResponse:
@@ -1820,6 +1841,9 @@ public:
         std::uint8_t headset = 0;     // 00184ca0 cHuman_HasHeadset: +3584 +33 (0 without the block)
     };
     virtual std::optional<NetPlayer> es_player(std::int32_t i);
+    virtual bool go_player_controller(std::int32_t i); // actor +58 virtual +54, distinct from +14
+    virtual std::string go_player_name(std::int32_t i); // 002c9270, excluding count byte
+    virtual void go_send_kick(std::int32_t victim);     // 0029a698: local human, generic ID26
     virtual void es_set_status(std::int32_t i, std::uint8_t status);  // 00184c60 cHuman_SetStatus on player i
     virtual std::uint8_t es_local_status();                 // 00184c80 on *004ffc0c +30 (g_LocalPlayer's actor)
     virtual void es_set_local_status(std::uint8_t status);  // 00184c60 on *004ffc0c +30
@@ -1842,6 +1866,11 @@ public:
     // 001ca210(req, 4, name, 0, 0), 0020f190(msg, req, player), msg +20 = 1, 003c9420(msg, G, 0): the roster sound.
     virtual void es_sound(const std::array<char, 8>& name, std::uint32_t key);
     virtual std::string es_agent_rank(std::int32_t i);      // 00336110(00185c70(player i))
+    // PORT-ONLY (134p5n3, research/ONLINE.md §7): the platform tag ("PS2", "PC", "PS5", "VITA", ...) shown before
+    // network player i's agent name on the roster (EQSETUP), from the online lobby's Roster; nullopt (the default,
+    // and always with online_platform_badges off, on LAN, or for a player the Roster does not name) shows the
+    // original's name alone. Nothing is sent for it.
+    virtual std::optional<std::string> es_platform_tag(std::int32_t i);
     virtual void es_clear_pending();                        // byte 004ffc29 = 0 alone (00168550's network tail)
     // Port-only (checkpoint 132f5): the pause menu's Cheats entry. With
     // port_cheat_menu() false (the default) the start menu is the original's.
@@ -1905,6 +1934,10 @@ extern const std::array<const char*, 18> cc_level_names;
 // Checkpoint 132pt1: whether the original offers the level in an online (co-op) game: the command centre's levels 00297020
 // with app +30 (the online level table 004acc70; TRAINING only offline). The CPU partners join only these levels.
 bool command_centre_online_level(const std::string& level);
+// Checkpoint 134pc2: app +250 as MissionSelectData::SelectMissionByName 002cc8e0 -> SelectMission 002cc820 leaves it for a
+// level name (String_CompareNoCase over 0048c160; the byte table 004acbb0; an unknown name selects -1, which clears it).
+// 1 for ITALY, KYRGSTAN, CHECHNYA and MNTNEGR1: cLoader::LoadSKMs 001c1e70 then builds the player from record 0's own model.
+std::uint8_t mission_select_app_250(std::string_view level);
 
 // One translated input event (the 0x18-byte record 00415510 / 004153f0 build).
 struct PadEvent {
@@ -2743,6 +2776,7 @@ public:
     // Runs body on a SaveAgentFlow over w's +48..+77 fields, the card globals
     // 004ffbb8 / 004ffbbc / *0055a838 and this runtime's host.
     std::int32_t save_flow(Widget* w, Widget* sender, const std::function<std::int32_t(SaveAgentFlow&)>& body);
+    void go_kick_list(Widget* w);                 // 0029ae60
     std::int32_t go_players();                     // 0029bdb0
     // GuiAgentModify (init 00342fa0, deinit 00342e80, wake 00342f00, sleep 00342ec0,
     // input 0033fa80, draw 00342890, update 00342cd0, event 00340c80; gui_agent_modify.cpp)
@@ -2935,6 +2969,8 @@ public:
     DnasText oc_dnas_text(std::int32_t code);      // 0029f340 (table 0048b990)
     void oc_lan_wake(Widget* w);                   // PORT-ONLY (132ln2): the LAN-mode content
     void oc_lan_select(Widget* w, std::int32_t row);  // PORT-ONLY (132ln2): Host / Join
+    void oc_profile_list(Widget* w);                  // PORT-ONLY: server choice before net_start
+    void oc_profile_keyboard(Widget* w, std::int32_t row, bool address);
     std::string lobby_string(std::uint32_t id);    // 0033ce30(screen, id, NULL, NULL, NULL, NULL)
     bool net_navigate(Widget* screen, std::int32_t op);  // 0033c320
     void net_leave(std::int32_t a1);               // 002ca640(app, a1)
@@ -3141,6 +3177,7 @@ struct GuiScript {
     // (0044c440 +98), "lsrv HEXNAME HEXUNIVERSE" (+d0), "luni ID HEXNAME" (00442b50), "lann ID HEXTEXT" (00445570),
     // "lpol 0|1 HEXTEXT" (004456d0 / 004456c0), and "sett KEY HEXVALUE" (003cba90's settings).
     std::vector<GuiHost::LobbyConfig> lcfg;
+    std::vector<OnlineServerProfile> online_profiles;  // PORT-ONLY: lprof NAME ADDRESS SELECTED
     std::vector<GuiHost::LobbyServer> lsrv;
     std::vector<GuiHost::LobbyUniverse> luni;
     std::vector<GuiHost::LobbyAnnouncement> lann;

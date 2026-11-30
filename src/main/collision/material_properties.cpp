@@ -166,11 +166,8 @@ MaterialPropertyTable run_material_preload(const std::map<std::string, Script>& 
     // count it calls the empty printf 003d7930 ("error!  function %s with %d
     // params not found!", 004bd920) and returns 0, so a mission whose init
     // has no preload (TRAINING) keeps the empty table.
-    const auto& init = modules.at("init");
-    const bool defined = std::any_of(init.functions.begin(), init.functions.end(), [](const auto& function) {
-        return !function.external && function.name == "init::preload" && function.parameters.empty();
-    });
-    if (defined) context.invoke("init::preload");
+    // 003e0f50 searches the loaded definitions with String_CompareNoCase.
+    if (const auto entry = context.entry_name("init::preload", 0)) context.invoke(*entry);
     return table;
 }
 

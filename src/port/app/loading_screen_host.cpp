@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -91,11 +92,21 @@ std::unique_ptr<LoadingScreenAssets> build_loading_screen(DiscImage& disc, const
     return a;
 }
 
-GuiDrawList loading_frame(LoadingScreenAssets& assets, IeDrawState& state, std::uint64_t ticks) {
+std::uint32_t loading_text_expansion(unsigned width, unsigned height) {
+    if (!frame_wide(width, height) || frame_movie_zoom_setting()) return 0;
+    const std::uint64_t extra = std::uint64_t(width) * 240 / height - 320;
+    if (extra > std::numeric_limits<std::uint32_t>::max())
+        throw std::overflow_error("loading text layout: viewport is too wide");
+    return static_cast<std::uint32_t>(extra);
+}
+
+GuiDrawList loading_frame(LoadingScreenAssets& assets, IeDrawState& state, std::uint64_t ticks,
+                         std::uint32_t text_expand) {
     GuiDrawList list;
     LoadingFrameServices services;
     services.ticks = [ticks] { return ticks; };
     services.font = [&](std::uint32_t h) { return assets.font(h); };
+    services.port_text_expand = text_expand;
     loading_frame_166850(list, state, assets.globals, services);
     return list;
 }
@@ -319,6 +330,9 @@ void LoadingScreenHost::run() {
             if (!loading_vblank_1667c0(assets_->globals)) continue;
             GuiDrawList list;
             phase_ = "the frame 00166850";
+#ifdef __vita__
+            services.port_text_expand = window ? loading_text_expansion(window->width(), window->height()) : 0;
+#endif
             loading_frame_166850(list, draw, assets_->globals, services);
             ++frames_;
 #ifdef __vita__
@@ -366,10 +380,12 @@ void LoadingScreenHost::run() {
                     renderer->draw(list, window->back_buffer(), window->width(), window->height());
                     renderer->set_wide_menu(false);
                     renderer->set_wide_edge_extend(false);
+#ifndef __vita__
                     if (wide_menu && !wide_background && !list.batches.empty() && renderer->wide_edge_images() == 0) {
                         phase_ = "draw the loading side fill";
                         renderer->draw_wide_fill(window->back_buffer(), window->width(), window->height());
                     }
+#endif
                     if (frames_ == options_.capture_frame && !options_.capture_dir.empty()) {
                         phase_ = "capture the loading frame";
                         std::filesystem::create_directories(options_.capture_dir);

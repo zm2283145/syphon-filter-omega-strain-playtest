@@ -7,7 +7,8 @@
 // Socket_Construct 0x2F6CC8, the RT UDP socket init 0x0030af68, the connected / addressed writes
 // Socket_WriteConnected 0x2F5E10 / Socket_WriteAddressed 0x2F5F20 / Socket_Write 0x301608, and the IOP ring
 // NetRing_Commit 0x2F5460 / the addressed-send boundary 0x0034ccf0. Here a socket is one non-blocking IPv4 UDP
-// datagram socket; the platform calls live only in lan_socket.cpp. lan_loopback.hpp implements the same
+// datagram socket (134p5n2: or a blocking one guarded by select(), where the platform refuses O_NONBLOCK, as the
+// PS5 does); the platform calls live only in lan_socket.cpp. lan_loopback.hpp implements the same
 // interface as an in-memory network for deterministic tests.
 
 #include <cstddef>
@@ -67,6 +68,9 @@ public:
     // The addresses a LAN broadcast to `port` goes to: 255.255.255.255 and each up interface's directed
     // broadcast (research/LAN_PLAY.md §5.3).
     virtual std::vector<LanAddress> broadcast_targets(std::uint16_t port) const = 0;
+    // PORT-ONLY (134p5n2): true when the socket may be blocking (its O_NONBLOCK / FIONBIO did not take, or always
+    // on the PS5), so each receive / send first asks a zero-timeout select() whether it is ready.
+    virtual bool guarded() const { return false; }
 };
 
 using LanSocketFactory = std::function<std::unique_ptr<LanSocket>()>;
@@ -76,5 +80,17 @@ using LanSocketFactory = std::function<std::unique_ptr<LanSocket>()>;
 // one, and the socket then has no broadcast targets.
 std::unique_ptr<LanSocket> make_udp_socket(std::uint32_t bind_ip = 0);
 LanSocketFactory lan_udp_socket_factory(std::uint32_t bind_ip = 0);
+
+// PORT-ONLY (134p5n2, research/PS5.md): a step trace of the LAN layer's real sockets (each open: SO_REUSEADDR /
+// SO_BROADCAST, the non-blocking call and whether it took, bind, getsockname; the first sends / receives and the
+// first failures with their platform error) and of LanSession's host / join steps. Off (null) by default; the PS5
+// front end points it at its log, as online_tcp's net trace (134p5n1). The function must not call back into a socket.
+using LanSocketTrace = void (*)(const std::string& line);
+void set_lan_trace(LanSocketTrace trace);
+bool lan_tracing();
+void lan_trace(const std::string& line);  // nothing without a trace
+// Tests only (134p5n2): real UDP sockets opened while this is on are left blocking, as the PS5 runtime leaves them
+// (F_SETFL O_NONBLOCK refused with EACCES), so the select() guards are what keeps a transport from waiting in recvfrom.
+void set_lan_blocking_sockets_for_test(bool on);
 
 }  // namespace omega::lan

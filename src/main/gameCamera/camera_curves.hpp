@@ -47,11 +47,16 @@ struct CameraScalarCurve {
     bool operator==(const CameraScalarCurve&) const = default;
 };
 // Inline retime used by 0017a640 for the field-of-view curve (+a90): tangents
-// scale by duration * old inverse; remaining restarts.
+// scale by duration * old inverse; remaining restarts. Negative duration is a no-op.
 void retime_camera_scalar_curve(CameraScalarCurve&, float duration);
 // The 0017a640 sequence with preupdate 0017c900, timer 0017c8a0, sampler
 // 0017c7c0, empty post 0017c7b0 and rate 0017c760.
 void step_camera_scalar_curve(CameraScalarCurve&, float elapsed, float inverse_elapsed);
+
+// 0017dea0: count down +38; on expiration clear target and retime to +3c,
+// then run the ordinary scalar curve sequence for the complete frame.
+void step_camera_pulsed_shake(CameraScalarCurve&,float& delay,float fade_duration,
+    float elapsed,float inverse_elapsed);
 
 // Quaternion helpers matching the VU0 macro sequences used by the camera.
 // Hamilton product a*b in (x, y, z, w) order.

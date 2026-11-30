@@ -1,0 +1,16 @@
+[Unit]
+Description=Restricted Omega DNAS control request
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/omega-dnas-control-server.py
+User=root
+Group=root
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=8
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX

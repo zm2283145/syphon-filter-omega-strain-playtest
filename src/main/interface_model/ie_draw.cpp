@@ -1,4 +1,5 @@
 #include "ie_draw.hpp"
+#include "game_libm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,22 @@
 #include <string>
 
 namespace omega {
+// Node rotation differs from element SetRotation (003e8070).
+std::array<float,16> ie_node_rotation_003ed040(const std::array<float,3>& r) {
+    const float cx=game_cosf(r[0]), sx=game_sinf(r[0]);
+    const float cy=game_cosf(r[1]), sy=game_sinf(r[1]);
+    const float cz=game_cosf(r[2]), sz=game_sinf(r[2]);
+    const auto mul=[](float a,float b){return ie_ftz(a*b);};
+    const auto add=[](float a,float b){return ie_ftz(a+b);};
+    const auto sub=[](float a,float b){return ie_ftz(a-b);};
+    const float czsx=mul(cz,sx), szsx=mul(sz,sx);
+    const float szcx=mul(sz,cx), czcx=mul(cz,cx);
+    return {mul(cz,cy),mul(sz,cy),-sy,0.0F,
+            sub(mul(czsx,sy),szcx),add(czcx,mul(szsx,sy)),mul(cy,sx),0.0F,
+            add(szsx,mul(czcx,sy)),sub(mul(szcx,sy),czsx),mul(cy,cx),0.0F,
+            0.0F,0.0F,0.0F,1.0F};
+}
+
 namespace {
 
 [[noreturn]] void fail(std::uint32_t address, const std::string& what) {
@@ -94,9 +111,14 @@ void node_matrix(IeDrawState& st, const IeRuntimeNode& n) {
         st.top() = vu_product(st.top(), n.matrix);
         st.dirty = 1;
     }
+    bool rotated = false;
     for (int k = 0; k < 3; ++k) {
-        const float s = fadd(n.rot[static_cast<std::size_t>(k)], 0.0F);
-        if (s != 0.0F || std::signbit(s)) fail(0x3ed040, "node '" + n.name + "' rotation (+b0..+b8)");
+        const float v = fadd(n.rot[static_cast<std::size_t>(k)], 0.0F);
+        rotated |= v != 0.0F || std::signbit(v);
+    }
+    if (rotated) {
+        st.top() = vu_product(st.top(), ie_node_rotation_003ed040(n.rot));
+        st.dirty = 1;
     }
 }
 

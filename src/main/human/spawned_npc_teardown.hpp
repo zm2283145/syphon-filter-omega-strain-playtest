@@ -35,6 +35,21 @@ struct SpawnedNpcTeardownServices {
     std::function<void()> stop_stun_sound;
 };
 
+// Authored ResetNpc delegates the real old controller and network state to
+// their owners. Callbacks execute inside 001b57c0 at the original phases.
+struct AuthoredNpcResetTeardownPhases {
+    std::function<void()> destroy_controller; // 003ccf30, after inventory teardown
+    bool multiplayer{};
+    std::function<void()> network_cleanup;   // after effects, before body tail
+};
+
+// Network spawned deletion has the same human-body phases but a generator
+// controller. destroy_controller must run its real0042df20 service in place.
+struct SpawnedNpcDeleteTeardownPhases {
+    std::function<void()> destroy_controller;
+    std::function<void()> network_cleanup;
+};
+
 struct SpawnedNpcTeardownResult {
     // Every child call of the destructor tree in order ("addr(args)"), the
     // service ones and the recorded releases alike.
@@ -52,5 +67,14 @@ inline constexpr std::uint32_t spawned_npc_teardown_component=0x01200000;
 // and for every unhosted child call.
 SpawnedNpcTeardownResult run_spawned_npc_teardown(const SpawnedNpcTeardownInput& input,
                                                   const SpawnedNpcTeardownServices& services);
+
+// Caller must have deactivated the body and hold its network transaction.
+// The network callback must complete destruction only; reconstruction follows
+// this function's return. Missing required callbacks fail before any effects.
+SpawnedNpcTeardownResult run_authored_npc_reset_teardown(const SpawnedNpcTeardownInput& input,
+    const SpawnedNpcTeardownServices& services,const AuthoredNpcResetTeardownPhases& phases);
+
+SpawnedNpcTeardownResult run_network_spawned_npc_delete_teardown(const SpawnedNpcTeardownInput& input,
+    const SpawnedNpcTeardownServices& services,const SpawnedNpcDeleteTeardownPhases& phases);
 
 }

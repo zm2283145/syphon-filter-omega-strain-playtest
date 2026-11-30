@@ -10,7 +10,7 @@
 // loop would have met first). Calls must not touch shared state except through their own index's slot. The workers
 // run a job under the caller's floating-point mode (132vs3: float_environment.hpp; the simulation thread flushes
 // denormals as the PS2 does), so an index gives the same bits on any thread. Portable C++ threads only (std::thread,
-// mutex, condition_variable), so the PS Vita build (3 user cores) uses the same code.
+// mutex, condition_variable), so the PS Vita build uses the same code.
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -51,13 +51,9 @@ public:
 
     // The worker count `--worker-threads -1` / the setting's "auto" picks: one less than the hardware threads (the
     // caller works too), at most 7, 0 on a single core. PS Vita: the 3 user cores (hardware_concurrency is not
-    // reliable there), so 2 workers.
+    // reliable there), or 4 after a successful fourth-core probe, so 2 or 3 workers.
     static unsigned default_workers(unsigned hardware_threads);
-#if defined(__vita__)
-    static unsigned default_workers() { return default_workers(3); }
-#else
-    static unsigned default_workers() { return default_workers(std::thread::hardware_concurrency()); }
-#endif
+    static unsigned default_workers();
 
     // Calls made through for_each with more than one index (the parallel ones) and the indices they ran.
     std::uint64_t batches() const { return batches_; }

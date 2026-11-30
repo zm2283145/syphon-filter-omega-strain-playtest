@@ -1,4 +1,5 @@
 #include "game_sound.hpp"
+#include "file_name_equal.hpp"
 
 #include "game_libm.hpp"
 #include "npc_alert.hpp"
@@ -14,22 +15,12 @@ namespace omega {
 namespace {
 
 constexpr std::uint32_t snd_stream_start = 0x3a7190, snd_stream_restart = 0x3a7f00, snd_stream_fade = 0x3a7ec0,
-    snd_stream_stop = 0x3a8040, snd_flush = 0x3a85e0, snd_stream_flags = 0x3a7f50, snd_stream_ready = 0x3a81a0,
+    snd_stream_stop = 0x3a8040, snd_flush = 0x3a85e0, snd_stream_flags = 0x3a7f50, snd_get_master_volume = 0x3a81a0,
     snd_bank_load = 0x3a8260, snd_bank_end = 0x3a8240, snd_pause = 0x3a7fb0, snd_resume = 0x3a7f80,
     snd_bank_data = 0x3a8000, snd_bank_play = 0x3a8070;
 
 [[noreturn]] void unhosted(const char* address, const std::string& what) {
     throw std::runtime_error(std::string("Game sound: ") + what + " (" + address + ") is not hosted");
-}
-
-int lower(unsigned char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
-
-// 00128e80 (strcasecmp).
-bool same_name(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i)
-        if (lower(static_cast<unsigned char>(a[i])) != lower(static_cast<unsigned char>(b[i]))) return false;
-    return true;
 }
 
 std::string_view record_name(const std::array<std::uint8_t, 16>& name) {
@@ -152,6 +143,14 @@ void GameSoundManager::play_quip(std::string_view name, std::int32_t priority) {
     post({GameSoundMessage::Kind::quip_20f2a0, 5, message_copy(r, false)});
 }
 
+void GameSoundManager::post(GameSoundMessage message) {
+    // The original dispatcher sends at posting time, not when the sound pump
+    // handles the local copy. Received messages carry flag 1 and never echo.
+    if ((message.flag_20 & 4) && host_.multiplayer_5721c8())
+        host_.broadcast_sound(message);
+    queue_.push_back(std::move(message));
+}
+
 void GameSoundHost::send_player_music(std::uint32_t, std::string_view, bool) {
     unhosted("001c6890 / 001c6a00", "the multiplayer player-targeted music route");
 }
@@ -188,6 +187,13 @@ void GameSoundManager::receive_player_music(std::string_view name, bool stop) {
     auto r = request(5, name, 0, 0);
     post({stop ? GameSoundMessage::Kind::stop_20ecb0 : GameSoundMessage::Kind::play_20faa0, 1,
           message_copy(r, stop)});
+}
+
+void GameSoundManager::receive_net_sound(bool stop, std::int32_t type, std::string_view name, std::int32_t priority,
+                                         std::uint32_t owner, std::uint8_t flags) {
+    auto r = request(type, name, owner, priority);   // type, name, the owner's +c (-1 without), +180, position 0
+    r.subtitle_186 = stop ? 0 : flags;
+    post({stop ? GameSoundMessage::Kind::stop_20ecb0 : GameSoundMessage::Kind::play_20faa0, 1, r});
 }
 
 void GameSoundManager::play_sound(std::int8_t type, std::string_view name, std::uint32_t owner) {
@@ -289,11 +295,15 @@ void GameSoundManager::set_volume(std::uint8_t channel, std::int32_t volume) {  
     }
 }
 
+std::int32_t GameSoundManager::get_volume(std::uint8_t channel) {
+    return channel<3?host_.snd(snd_get_master_volume,{channel}):0;
+}
+
 void GameSoundManager::set_mode(std::int32_t mode) { host_.snd(0x3a80f0, {mode}); }  // 001c9670
 
 bool GameSoundManager::quip_playing(std::string_view name) const {
     for (const auto& s : slots_)
-        if (s.record.type_0 == 4 && same_name(record_name(s.record.name_10), name)) return s.record.state_44 != 0;
+        if (s.record.type_0 == 4 && file_name_equal(record_name(s.record.name_10), name)) return s.record.state_44 != 0;
     return false;
 }
 
@@ -347,7 +357,7 @@ void GameSoundManager::init() {
 
 std::int32_t GameSoundManager::add_hog(GameSoundHog hog) {
     for (std::size_t i = 0; i < hogs_.size(); ++i)
-        if (same_name(hogs_[i].path, hog.path)) return static_cast<std::int32_t>(i + 1);
+        if (file_name_equal(hogs_[i].path, hog.path)) return static_cast<std::int32_t>(i + 1);
     if (hog.offsets.size() != hog.names.size()) throw std::runtime_error("Game sound: HOG offsets do not match its names");
     hogs_.push_back(std::move(hog));
     return static_cast<std::int32_t>(hogs_.size());
@@ -413,7 +423,7 @@ void GameSoundManager::level_unload() {
                                            "ZMEDIA\\MUSIC.HOG"};
     for (const auto& path : paths)
         for (auto& h : hogs_) {
-            if (h.path.empty() || !same_name(h.path, path)) continue;
+            if (h.path.empty() || !file_name_equal(h.path, path)) continue;
             h.loaded_14c = false;
             h.names.clear();
             h.offsets.clear();
@@ -426,7 +436,7 @@ std::int32_t GameSoundManager::find(std::int32_t hog, std::string_view name) con
     const auto& h = hogs_[std::size_t(hog - 1)];
     if (!h.loaded_14c) return 0;
     for (std::size_t i = 0; i < h.names.size(); ++i)
-        if (same_name(h.names[i], name)) return static_cast<std::int32_t>(i);
+        if (file_name_equal(h.names[i], name)) return static_cast<std::int32_t>(i);
     return -1;
 }
 
@@ -550,7 +560,7 @@ void GameSoundManager::transition(std::int32_t type, int new_slot, bool immediat
     for (int i = 0; i < int(slot_count); ++i) {
         auto& r = slots_[std::size_t(i)].record;
         if (r.type_0 != byte_type) continue;
-        if (new_slot >= 0 && same_name(record_name(r.name_10), record_name(slots_[std::size_t(new_slot)].record.name_10))) continue;
+        if (new_slot >= 0 && file_name_equal(record_name(r.name_10), record_name(slots_[std::size_t(new_slot)].record.name_10))) continue;
         if (r.state_44 == 0) continue;
         if (immediate) {
             if (r.type_0 == 5 && r.handle_40) {
@@ -698,7 +708,7 @@ void GameSoundManager::stop(const GameSoundRecord& request) {
         for (int i = 0; i < int(slot_count); ++i) {
             auto& r = slots_[std::size_t(i)].record;
             if (r.state_44 == 0) continue;
-            if (r.type_0 != request.type_0 || !same_name(record_name(request.name_10), record_name(r.name_10))) continue;
+            if (r.type_0 != request.type_0 || !file_name_equal(record_name(request.name_10), record_name(r.name_10))) continue;
             const auto slot_owner = valid_owner(r);
             matched = true;
             if (mode != 0 && slot_owner && slot_owner == request_owner) { hit = i; break; }
@@ -723,7 +733,7 @@ void GameSoundManager::frame() {
         if (r.type_0 == 5) {
             if (!(r.state_44 == 2 || r.state_44 == 4) || music_hog_54b0 == 0 || paused_20) continue;
             std::string file;
-            if (same_name(record_name(r.name_10), "INTRO")) {
+            if (file_name_equal(record_name(r.name_10), "INTRO")) {
                 const auto level = host_.level_name_4ffc90();
                 file = level + "_INTRO.VPK";
                 if (find(music_hog_54b0, file) == -1) {
@@ -755,7 +765,7 @@ void GameSoundManager::frame() {
                 // A slot whose VAG was never loaded has res +98 = 0: 0036d2a0 would read the HOG fields at EE 0x14c.
                 if (hog == 0) unhosted("001c9118", "0036d2a0 / 0036d520 on the null HOG of an unloaded VAG resource");
                 const auto sector = member_sector(hog, find(hog, r.vag_48.name_4), 0x1c9118);
-                if (host_.snd(snd_stream_ready, {2}) != 0)
+                if (host_.snd(snd_get_master_volume, {2}) != 0)
                     host_.snd(snd_stream_start, {sector, 0, 0, 0, volume, pan, owner ? 0xe : 2, 0, 0, 0, slot_arg});
                 if (r.subtitle_186 && host_.hud_4ffc2c()) host_.subtitle_245e00(r.name_10);
                 if (r.state_44 == 4 && owner && r.lpd_e4.loaded_94 && host_.owner_view(owner).class_49 == 2)

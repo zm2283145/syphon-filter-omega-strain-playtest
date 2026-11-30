@@ -30,7 +30,8 @@ public:
     virtual std::size_t size() const=0;
     virtual std::uint64_t object(std::size_t actor) const=0;          // actor object handle
     virtual std::int32_t object_id(std::size_t actor) const=0;        // actor +c
-    virtual bool player(std::size_t actor) const=0;                   // controller +54 (else an AI controller: +58)
+    virtual bool player(std::size_t actor) const=0;                   // controller +54
+    virtual bool npc(std::size_t actor) const=0;                      // controller +58; false for a remote NPC
     // Port-only (checkpoint 132ob7): the actor holds a port agent slot 1..3 (the --coop-partner), counted as a
     // player by the bullet hit's player-to-player test only (BulletHitVictim::port_agent_slot). Default: none.
     virtual bool port_agent_slot(std::size_t actor) const;
@@ -108,14 +109,19 @@ public:
     // ResetNpc's rebuild (001b8130 -> 00143df0 -> 00144dc0) of actor i's
     // inventory in place, after the destructor's 00144c70 released the old one.
     void reset_inventory(std::size_t i,bool with_object);
+    void add_default_inventory_object(std::size_t i);
     WeaponInventory& inventory(std::size_t actor);
     const WeaponInventory& inventory(std::size_t actor) const;
     WeaponAimState& aim(std::size_t actor);
     // Inventory operations with the actor's host answers (valid until the next
     // call for the same actor). Pass the events to check_inventory_events.
-    WeaponInventoryOps inventory_ops(std::size_t actor,bool increased_ammo,std::vector<WeaponInventoryEvent>& events);
+    WeaponInventoryOps inventory_ops(std::size_t actor,bool increased_ammo,std::vector<WeaponInventoryEvent>& events,
+                                      bool send_network=true);
     // The same host answers by value.
-    WeaponInventoryHost inventory_host(std::size_t actor,bool increased_ammo);
+    WeaponInventoryHost inventory_host(std::size_t actor,bool increased_ammo,bool send_network=true);
+    // 134x3d: a network game's cNetWeaponMsg sends for this console's player (WeaponInventoryHost::network).
+    void set_inventory_network(std::function<void(std::size_t actor,std::uint8_t op,std::uint8_t slot,std::int32_t value)> send){
+        inventory_network_=std::move(send);}
     // Refuses model attachment, which needs the model's attachment table.
     static void check_inventory_events(const std::vector<WeaponInventoryEvent>& events);
     // Checkpoint 131: with the weapon model library (set before
@@ -128,6 +134,8 @@ public:
     void set_weapon_models(WeaponModelLibrary* library);
     // 132fx2: NpcDmgAimThresh 00493988 for the hit roll 003ea4a0, read on every roll; unset: 0.9 (registered).
     void set_npc_dmg_aim_thresh(std::function<float()> value){npc_dmg_aim_thresh_=std::move(value);}
+    // 005721c8 (g_IsMultiplayer) for the discharge host (WeaponDischargeHost::multiplayer).
+    void set_multiplayer(bool value){multiplayer_=value;}
     WeaponModelLibrary* weapon_models() const{return models_;}
     // check_inventory_events, except with the library (the events ran).
     void check_events(const std::vector<WeaponInventoryEvent>& events) const;
@@ -178,6 +186,7 @@ public:
     // The bullet manager 00275670(dt).
     void update_bullets(float dt,std::vector<CombatEvent>& events);
     const BulletPool& bullets() const{return pool_;}
+    void set_bullet_tracers(BulletTracerHost host){tracers_=std::move(host);}
     // Checkpoint 132b: inside update_bullets, the count of bullet events so far
     // (a hit entry's work comes before the candidate event that follows it);
     // after it, the count of hit events the update listed ahead of its bullet
@@ -246,7 +255,9 @@ private:
     std::vector<WeaponInventory> inventories_;
     std::vector<WeaponAimState> aims_;
     std::function<float()> npc_dmg_aim_thresh_;
+    bool multiplayer_{};
     std::vector<WeaponInventoryHost> inventory_hosts_;
+    std::function<void(std::size_t,std::uint8_t,std::uint8_t,std::int32_t)> inventory_network_;   // 134x3d
     WeaponModelLibrary* models_{};
     std::vector<ModelAttachTable> attach_;
     std::vector<std::array<std::uint8_t,10>> point_bytes_;
@@ -257,6 +268,7 @@ private:
     ObjectList list_;
     std::map<std::uint64_t,BulletObjectShooter> object_shooters_;   // request_bullet's shooters (132uk6)
     BulletEffects effects_;
+    BulletTracerHost tracers_;
     AirTaser air_taser_;
     std::function<float()> innocent_chance_;
     const std::vector<BulletEvent>* updating_bullets_{};

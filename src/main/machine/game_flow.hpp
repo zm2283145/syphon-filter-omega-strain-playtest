@@ -72,7 +72,7 @@ struct GameFlow {
     float video_scale_1c{};          // the video object (G+1dc) +1c
     // Globals the blocks read or write.
     std::uint8_t skip_latch_4ee480{};
-    std::uint32_t movie_message_4ea048{};   // written by 00130520 (host)
+    std::uint32_t movie_message_4ea048{};   // saved channel-2 master volume, written by 00130520
     std::int32_t last_attract_4ea050{-1};
     std::uint8_t thread_lock_533880{};
     std::uint32_t timer_base_533870{};
@@ -120,7 +120,7 @@ public:
     // 003f9300(player, -1) then 0036b130(0, player, "game.cc", 0xae2).
     virtual void destroy_player(MoviePlayer& player) = 0;
     virtual void fn_36b250(std::uint32_t a0) = 0;
-    // 003caa50(G, 0x4f2cc0) then 001c9540(that object, 2, message).
+    // 003caa50(G, 0x4f2cc0) then 001c9540(that object, 2, saved volume).
     virtual void movie_end_message(std::uint32_t message) = 0;
     // 00130520(G, name, 1): may start a movie; it writes G+b0 (the player)
     // and 0x4ea048 itself.

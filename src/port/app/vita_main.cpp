@@ -54,6 +54,7 @@
 #include "vita_file.hpp"
 #include "windows_hash.hpp"
 #include "worker_pool.hpp"
+#include "cpu_capture.hpp"
 
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
@@ -103,7 +104,7 @@ extern std::atomic<bool> enabled;
 extern "C" {
 unsigned int sceUserMainThreadStackSize = 8 * 1024 * 1024;
 // The newlib heap (the game's allocations); the GPU pools are separate memory blocks (gfx_gxm.hpp Options).
-unsigned int _newlib_heap_size_user = 192 * 1024 * 1024;
+unsigned int _newlib_heap_size_user = OMEGA_VITA_HEAP_MB * 1024 * 1024;
 }
 
 namespace {
@@ -225,6 +226,18 @@ private:
 
 [[gnu::noinline]] double now_seconds() { return double(sceKernelGetProcessTimeWide()) * 1e-6; }
 
+std::string core_usage_text(const std::uint64_t (&before)[4], const std::uint64_t (&after)[4],
+                           double wall, bool busy) {
+    std::string text;
+    for (unsigned c = 0; c < vita_user_core_count(); ++c) {
+        const double idle = 100.0 * double(after[c] - before[c]) * 1e-6 / wall;
+        char item[48];
+        std::snprintf(item, sizeof item, "%score %u %.0f%%", c ? ", " : "", c, busy ? 100.0 - idle : idle);
+        text += item;
+    }
+    return text;
+}
+
 // Port-only diagnostic (research/VITA.md "Front-end speed"): the C++ heap allocations (the replaced operator new below),
 // for the per-frame allocation numbers.
 std::uint32_t g_mallocs = 0;
@@ -320,7 +333,7 @@ struct RenderWindow {
     gfx::RenderThread::Totals rt{};
     gfx::gxm::GxmTimers t{};
     std::vector<ThreadUsage> threads;
-    std::uint64_t idle[3]{};
+    std::uint64_t idle[4]{};
     bool idle_ok = false;
     std::uint64_t pp[6]{};
     std::uint64_t cull[7]{};  // g_scene_cull_stats
@@ -363,17 +376,16 @@ struct RenderWindow {
             const std::uint64_t run0 = i < threads.size() && threads[i].run_us <= u.run_us ? threads[i].run_us : 0;
             if (u.busy_us == busy0 && u.run_us == run0) continue;
             char item[96];
-            std::snprintf(item, sizeof item, "%s%s (core %u) %.0f/%.0f", list.empty() ? "" : ", ", u.name.c_str(),
-                          thread_role_core(u.role), double(u.busy_us - busy0) / 1e4 / wall,
+            std::snprintf(item, sizeof item, "%s%s (affinity 0x%05X) %.0f/%.0f", list.empty() ? "" : ", ", u.name.c_str(),
+                          u.affinity, double(u.busy_us - busy0) / 1e4 / wall,
                           double(u.run_us - run0) / 1e4 / wall);
             list += item;
         }
-        std::uint64_t idle_now[3]{};
-        char cores[96] = "no kernel idle clock";
+        std::uint64_t idle_now[4]{};
+        std::string cores = "no kernel idle clock";
         if (idle_ok && core_idle_us(idle_now))
-            std::snprintf(cores, sizeof cores, "core idle %.0f%% / %.0f%% / %.0f%%", double(idle_now[0] - idle[0]) / 1e4 / wall,
-                          double(idle_now[1] - idle[1]) / 1e4 / wall, double(idle_now[2] - idle[2]) / 1e4 / wall);
-        log("play threads (busy %% / kernel run %%): %s; %s", list.c_str(), cores);
+            cores = "core idle: " + core_usage_text(idle, idle_now, wall, false);
+        log("play threads (busy %% / kernel run %%): %s; %s", list.c_str(), cores.c_str());
 
         const auto& n = g.gxm;
         if (n.submits != t.submits) {
@@ -523,12 +535,11 @@ void log_memory(const char* when) {
 struct ThreadReport {
     double start = now_seconds();
     std::vector<ThreadUsage> before = thread_usage();
-    std::uint64_t idle_before[3]{};
+    std::uint64_t idle_before[4]{};
     bool idle_ok = core_idle_us(idle_before);
     void report(const char* phase) {
-        const double wall = now_seconds() - start;
+        const double wall = std::max(now_seconds() - start, 1e-3);
         const auto after = thread_usage();
-        double core_busy[3]{};
         log("threads (%s, %.2f s):", phase, wall);
         // The registry is append-only and names repeat (one "audio out" per device): match by index.
         for (std::size_t i = 0; i < after.size(); ++i) {
@@ -538,25 +549,22 @@ struct ThreadReport {
             const std::uint64_t run0 = i < before.size() && before[i].run_us <= t.run_us ? before[i].run_us : 0;
             if (t.busy_us == busy0 && t.run_us == run0) continue;  // ended, or idle all phase
             const double busy = double(t.busy_us - busy0) * 1e-6, run = double(t.run_us - run0) * 1e-6;
-            const unsigned core = thread_role_core(t.role);
-            core_busy[core] += busy;
             if (t.run_us != 0)
-                log("  %-14s %-10s core %u (affinity 0x%05X, priority %d): busy %.3f s = %.1f%%, kernel run clock %.3f s",
-                    t.name.c_str(), thread_role_name(t.role), core, t.affinity, t.priority, busy, 100.0 * busy / wall,
+                log("  %-14s %-10s affinity 0x%05X, priority %d: busy %.3f s = %.1f%%, kernel run clock %.3f s",
+                    t.name.c_str(), thread_role_name(t.role), t.affinity, t.priority, busy, 100.0 * busy / wall,
                     run);
             else  // Vita3K's sceKernelGetThreadInfo leaves runClocks zero
-                log("  %-14s %-10s core %u (affinity 0x%05X, priority %d): busy %.3f s = %.1f%% (no kernel run clock)",
-                    t.name.c_str(), thread_role_name(t.role), core, t.affinity, t.priority, busy, 100.0 * busy / wall);
+                log("  %-14s %-10s affinity 0x%05X, priority %d: busy %.3f s = %.1f%% (no kernel run clock)",
+                    t.name.c_str(), thread_role_name(t.role), t.affinity, t.priority, busy, 100.0 * busy / wall);
         }
-        std::uint64_t idle_after[3]{};
+        std::uint64_t idle_after[4]{};
         const bool idle = idle_ok && core_idle_us(idle_after);
-        for (unsigned c = 0; c < 3; ++c) {
+        for (unsigned c = 0; c < vita_user_core_count(); ++c) {
             if (idle)
-                log("  core %u: busy %.1f%% by the pinned threads' own count, %.1f%% by the kernel's idle clock", c,
-                    100.0 * core_busy[c] / wall, 100.0 - 100.0 * double(idle_after[c] - idle_before[c]) * 1e-6 / wall);
+                log("  core %u: busy %.1f%% by the kernel's idle clock", c,
+                    100.0 - 100.0 * double(idle_after[c] - idle_before[c]) * 1e-6 / wall);
             else
-                log("  core %u: busy %.1f%% (the pinned threads' own count; no kernel idle clock here)", c,
-                    100.0 * core_busy[c] / wall);
+                log("  core %u: no kernel idle clock here", c);
         }
         start = now_seconds();
         before = after;
@@ -569,7 +577,7 @@ struct ThreadReport {
 // and how the worker pool's calls and the particle preparation spread over them, all per frame of the window.
 void log_play_threads(unsigned frames) {
     static std::vector<ThreadUsage> before = thread_usage();
-    static std::uint64_t idle_before[3]{};
+    static std::uint64_t idle_before[4]{};
     static bool idle_ok = core_idle_us(idle_before);
     static WorkerPool::Profile pool_before = WorkerPool::profile();
     static ParticlePrepareProfile prep_before = particle_prepare_profile();
@@ -619,16 +627,13 @@ void log_play_threads(unsigned frames) {
                       double(t.busy_us - busy0) / 1000.0 / f, double(t.run_us - run0) / 1000.0 / f);
         line += item;
     }
-    std::uint64_t idle_after[3]{};
+    std::uint64_t idle_after[4]{};
     const bool idle = idle_ok && core_idle_us(idle_after);
-    char cores[160] = "no kernel idle clock";
+    std::string cores = "no kernel idle clock";
     if (idle && wall > 0.0)
-        std::snprintf(cores, sizeof cores, "core 0 %.0f%%, core 1 %.0f%%, core 2 %.0f%%",
-                      100.0 - 100.0 * double(idle_after[0] - idle_before[0]) * 1e-6 / wall,
-                      100.0 - 100.0 * double(idle_after[1] - idle_before[1]) * 1e-6 / wall,
-                      100.0 - 100.0 * double(idle_after[2] - idle_before[2]) * 1e-6 / wall);
+        cores = core_usage_text(idle_before, idle_after, wall, true);
     log("play threads (ms/frame busy/kernel run): %s; cores busy by the idle clocks: %s; clocks ARM %d MHz, bus %d, GPU %d",
-        line.c_str(), cores, scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(),
+        line.c_str(), cores.c_str(), scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(),
         scePowerGetGpuClockFrequency());
     const WorkerPool::Profile p = WorkerPool::profile();
     const std::uint64_t calls = p.calls - pool_before.calls, items = p.items - pool_before.items;
@@ -1306,7 +1311,7 @@ int App::play(DiscImage& disc, const std::string& iso) {
             static omega::small_alloc::Stats sa_last{};
             const auto sa = omega::small_alloc::stats();
             log("play small alloc (132vc2): %.0f KB of chunks held; per frame %.1f refills, %.1f flushes, %.1f refused "
-                "(over the limit: malloc)",
+                "(cache miss: malloc)",
                 sa.chunk_bytes_held / 1024.0, double(sa.refills - sa_last.refills) / frames,
                 double(sa.flushes - sa_last.flushes) / frames, double(sa.refused - sa_last.refused) / frames);
             sa_last = sa;
@@ -1546,6 +1551,7 @@ public:
     bool multiplayer_5721c8() override { Guard g(m_); return h_.multiplayer_5721c8(); }
     bool authority_5721c0() override { Guard g(m_); return h_.authority_5721c0(); }
     bool local_player_14(std::uint32_t o) override { Guard g(m_); return h_.local_player_14(o); }
+    void broadcast_sound(const GameSoundMessage& msg) override { Guard g(m_); h_.broadcast_sound(msg); }
     void send_player_music(std::uint32_t o, std::string_view n, bool s) override {
         Guard g(m_); h_.send_player_music(o, n, s);
     }
@@ -2700,7 +2706,8 @@ void App::loading_screen(DiscImage& disc, const std::string& level, int frames) 
             wake = loading_vblank_1667c0(assets->globals);
             ++vblanks;
         }
-        list = loading_frame(*assets, state, static_cast<std::uint64_t>(vblanks * 100000 * 1001 / 60000));
+        list = loading_frame(*assets, state, static_cast<std::uint64_t>(vblanks * 100000 * 1001 / 60000),
+                             loading_text_expansion(960, 544));
         // Port-only (132ws8): under wide the loading screen is drawn as the front end's wide menus, as
         // loading_screen_host.cpp (its art extended to the screen's edges; a mod's "loading.<level>" background
         // replaces that); movie_fill=zoom keeps the one 4:3 picture scaled to the width.
@@ -2714,8 +2721,6 @@ void App::loading_screen(DiscImage& disc, const std::string& level, int frames) 
         renderer.draw(list, back.get(), 960, 544);
         renderer.set_wide_menu(false);
         renderer.set_wide_edge_extend(false);
-        if (wide_menu && !wide_background && !list.batches.empty() && renderer.wide_edge_images() == 0)
-            renderer.draw_wide_fill(back.get(), 960, 544);
         if (frame == 60 || frame == 400) capture(back.get(), "capture_loading_" + level + "_f" + std::to_string(frame));
         end_frame(started);
     }
@@ -2725,8 +2730,7 @@ void App::loading_screen(DiscImage& disc, const std::string& level, int frames) 
     loading_screen_destroy(assets->screen);
 }
 
-// The three user cores at work: the same pure-integer jobs serially on the simulation thread, then through the worker
-// pool (the caller on core 0 and the workers on core 2) and on the render host thread (core 1) at once.
+// The same pure-integer jobs serially, through the worker pool, and beside the render host thread.
 void App::core_check() {
     constexpr std::size_t jobs = 6;
     std::vector<std::uint32_t> out(jobs);
@@ -2755,10 +2759,11 @@ void App::core_check() {
     workers_.for_each(jobs - 2, [&](std::size_t i) { job(i + 2); });
     done->wait();
     const double all = now_seconds() - t;
-    log("cores: %u workers; %u jobs serial %.3f s, pool (core 0 + core 2) %.3f s = %.2fx, pool + render host (cores "
-        "0, 1, 2) %.3f s = %.2fx; results %s",
-        workers_.workers(), unsigned(jobs), serial, pooled, serial / pooled, all, serial / all,
+    log("cores: %u usable cores, %u workers; %u jobs serial %.3f s, pool %.3f s = %.2fx, pool + render host "
+        "%.3f s = %.2fx; results %s",
+        vita_user_core_count(), workers_.workers(), unsigned(jobs), serial, pooled, serial / pooled, all, serial / all,
         same && out == expected ? "identical" : "DIFFER");
+    if (!same || out != expected) throw std::runtime_error("Worker core check results differ from the serial path");
 }
 
 void App::run() {
@@ -3014,17 +3019,20 @@ int main() {
     // Port-only test switch (research/VITA.md "Vita3K"): vita_test_log_lines.txt reopens the log after every line, so
     // an emulator abort keeps the last line before it.
     if (vita_file_size(std::string(vita_data_root) + "/vita_test_log_lines.txt") >= 0) g_log_reopen_seconds = 0.0;
-    g_log_writer.start();
     omega::zone::thread_allocations = [] { return t_mallocs; };
-    // 132vc2 (port-only, research/VITA.md "Main-thread CPU (132vc2)"): the small-object allocator, up to 12 MB of
-    // 64 KB chunks; vita_test_small_alloc_off.txt keeps every block on newlib's malloc (the A/B).
+    // Keep the old cache budget without extended memory; the A/B switch isolates this from the core/RAM changes.
     const bool small_alloc_on = vita_file_size(std::string(vita_data_root) + "/vita_test_small_alloc_off.txt") < 0;
-    if (small_alloc_on) omega::small_alloc::configure(std::size_t{12} << 20);
+    const bool small_alloc_baseline =
+        vita_file_size(std::string(vita_data_root) + "/vita_test_small_alloc_12mb.txt") >= 0;
+    const std::size_t small_alloc_mb = OMEGA_VITA_HEAP_MB >= 256 && !small_alloc_baseline ? 32 : 12;
+    if (small_alloc_on) omega::small_alloc::configure(small_alloc_mb << 20);
     // 132vc2: the particle tails on the pool (particle_tail.hpp); vita_test_particle_tail_off.txt draws each object's
     // particles in turn on this thread as before (the A/B).
     omega::g_particle_tail = vita_file_size(std::string(vita_data_root) + "/vita_test_particle_tail_off.txt") < 0;
     omega::crash::vita_before_exit = [] { g_log_writer.stop(); };
     log("Omega Strain native port, PS Vita (checkpoint 132vt1)");
+    log("allocator: small-object cache limit %u MiB%s", unsigned(small_alloc_on ? small_alloc_mb : 0),
+        small_alloc_on && small_alloc_baseline ? " (12 MiB A/B baseline)" : "");
     // 132vp1: the heap profile's caller addresses are runtime ones; log_memory's runtime address against its ELF
     // address (arm-vita-eabi-nm -C omega_vita | findstr log_memory) gives the load offset for addr2line.
     log("code: log_memory at %p", reinterpret_cast<const void*>(&log_memory));
@@ -3051,6 +3059,19 @@ int main() {
     }
 #endif
     try {
+        const bool fourth_core = vita_file_size(std::string(vita_data_root) + "/vita_test_fourth_core_off.txt") < 0;
+        const int core_result = configure_vita_worker_cores(fourth_core);
+        log("workers: %u usable cores, auto %u workers, affinity 0x%05X; fourth core %s (probe 0x%08X)",
+            vita_user_core_count(), WorkerPool::default_workers(),
+            vita_thread_affinity_mask(ThreadRole::worker, vita_user_core_count() == 4),
+            !fourth_core ? "disabled by vita_test_fourth_core_off.txt"
+                         : vita_user_core_count() == 4 ? "available" : "unavailable; using three cores",
+            unsigned(core_result));
+        log("memory: app heap limit %u MiB; GPU pools allocated separately", _newlib_heap_size_user >> 20);
+        g_log_writer.start();
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+        cpu_capture::start([](const char* text) { log("%s", text); });
+#endif
         gfx::gxm::Options options;
         options.log = [](const std::string& text) { log("%s", text.c_str()); };
         // Port-only test switch (research/VITA.md "Widescreen"): ux0:data/omega_strain/vita_test_display_readback.txt
@@ -3140,6 +3161,9 @@ int main() {
         log("FATAL: %s", e.what());
     }
     log("exit");
+#if defined(OMEGA_VITA_DEBUG_PROFILER)
+    cpu_capture::shutdown();
+#endif
     g_log_writer.stop();
     if (g_log) std::fclose(g_log);
     sceKernelExitProcess(0);

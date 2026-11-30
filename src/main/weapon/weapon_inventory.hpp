@@ -4,8 +4,8 @@
 // 00142c50, holster 00142bb0 / 00143b60 (switch gate 00143bc0), equip-first
 // 00143c50, remove 00142450, clear 001423e0, game::SetPlayerWeapons
 // 00185330, slot of an item 00143d20, the ammo queries 00143870 / 00143940
-// and the ready test 00143400. Single player only: the multiplayer sends of
-// add/remove (005721c8) are not reproduced. Resource loads, model attachment
+// and the ready test 00143400. The multiplayer sends of add / remove / clip /
+// spare (005721c8) go through the host's network hook (134x3d). Resource loads, model attachment
 // and sounds are returned as events in call order, not run; the actor's model
 // attachment table (actor +60 +2410) is read through the host.
 #include "air_taser_object.hpp"
@@ -126,6 +126,12 @@ struct WeaponInventoryHost {
     // operation sees their effect: 00143df0's attach reads record +13c after
     // its 00145710, 00142c50's +2410 test sees 00142bb0's move).
     std::function<void(const WeaponInventoryEvent&)> apply;
+    // 134x3d: the multiplayer send (005721c8 set, not a network-driven change) of 00143df0 / 00142450 / 00142760 /
+    // 001429d0: cNetWeaponMsg (MSGGAME_NET_WEAPON_MESSAGE, vtable 004de610, event byte 4: every console) with +2c
+    // the operation (5 add, 0 remove, 3 clip, 4 spare), +34 the slot byte (the add: the item, truncated to the byte
+    // field) and +38 the value (the add: give_ammo | preload << 1; the remove: unload; the clip / spare: the rounds
+    // asked for). Unset: single player, or an inventory another console drives.
+    std::function<void(std::uint8_t op,std::uint8_t slot,std::int32_t value)> network;
 };
 
 class WeaponInventoryOps {
@@ -136,6 +142,9 @@ public:
     // it creates the object and adds item 0x67 without ammo.
     static WeaponInventory construct(std::uint64_t actor,bool with_object,const WeaponDatabase& database,
         const WeaponInventoryHost& host,std::vector<WeaponInventoryEvent>& events);
+    // Install the role-3 constructor's +0xd0 object and item 0x67 on a
+    // pre-existing remote stand-in without resetting its weapon slots.
+    void add_default_object();
     // 001861f0(actor, clips).
     std::int32_t clips_for_actor(std::int32_t clips);
     // 00143df0(inv, item, give_ammo, -, preload, no_net).
@@ -208,6 +217,10 @@ public:
     // 001429d0(inv, slot, rounds, no_limit): adds rounds to the slot's spare,
     // limited to 00142ae0 unless no_limit; returns the rounds added.
     std::int32_t add_spare(std::uint8_t slot,std::int32_t rounds,bool no_limit);
+    // 134x3d: cWeapon_RemoveAmmo 00142620(inv, slot, amount, remote): with slot 0 and a slot-1 item (the dual pistols)
+    // the spare counts twice; n = min(amount, that), the spare loses n (n / 2 for the dual pistols); returns n. Without
+    // remote, the multiplayer send (operation 1, the value n).
+    std::int32_t remove_ammo(std::uint8_t slot,std::int32_t amount,bool remote);
     // 00142960(-, a, b): the same record, or the same ammo type +10c with
     // neither hold class +f0 being 1.
     bool same_ammunition(std::size_t a,std::size_t b) const;

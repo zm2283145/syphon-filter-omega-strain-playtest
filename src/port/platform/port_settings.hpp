@@ -142,6 +142,31 @@ bool online_upnp_setting(const PortSettings& s);
 // lets join by their mods (the host's gameplay mods, cosmetic ones free; any; no gameplay-changing mods; no mods; the
 // host's own mod files). Throws on another value.
 std::string lan_mod_policy_setting(const PortSettings& s);
+// Checkpoint 134pc1 (PORT-ONLY, research/CHARACTER_APPEARANCE.md section 15): play_as=off|gabe|lian|stone|lawrence|
+// mara|imani (kept in `other`; default off, the PS2 behaviour; lower case): the local player is built from that
+// character's COMMON/SKL.HOG manifest instead of the agent's packing (*(agent + 9a4)) or record 0's. One choice at a
+// time. Each manifest is the one the character's NPC wears in a mission (`mission`), served entirely by the COMMON
+// archives (MANSKM / MORPH / MANTEX), with the MALE.SKEL or FEMALE.SKEL skeleton (MALE.SKAS / FEMALE.SKAS). The PS2
+// game has no such choice.
+struct PlayAsCharacter {
+    const char* key;       // the setting's value
+    const char* label;     // the Port Settings page's text
+    const char* manifest;  // the COMMON/SKL.HOG member
+    const char* mission;   // a mission whose SKL.HOG and population use it
+    bool female;           // FEMALE.SKEL (needs the FEMALE.SKAS graph), else MALE.SKEL
+};
+inline constexpr std::array<PlayAsCharacter, 6> play_as_characters{{
+    {"gabe", "GABE", "GABE_COMBAT.SKL", "MNTNEGR1", false},
+    {"lian", "LIAN", "LIAN_COMBAT.SKL", "TOKYO", true},
+    {"stone", "STONE", "ITALY_STONE.SKL", "ITALY", false},
+    {"lawrence", "LAWRENCE", "CHECHNYA_LAWRENCE.SKL", "CHECHNYA", false},
+    {"mara", "MARA", "MONTENEGRO_MARALACE.SKL", "MNTNEGR1", true},
+    {"imani", "IMANI", "TOR2_IMANI.SKL", "TORONTO2", true},
+}};
+// The character a play_as value names: null for "off"; throws for any other value.
+const PlayAsCharacter* play_as_character(std::string_view value);
+// The setting (the last play_as line), validated: "off" when absent.
+std::string play_as_setting(const PortSettings& s);
 
 PortSettings read_port_settings(const std::filesystem::path& file);
 void write_port_settings(const std::filesystem::path& file, const PortSettings& s);

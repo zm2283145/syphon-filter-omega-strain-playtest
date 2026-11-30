@@ -32,7 +32,8 @@ struct CombatActorModel {
     std::optional<ModelAttachSlots> attach;      // 0038e100 (hard mesh); nullopt: not built
 };
 struct ActorWorldCombatConfig {
-    std::vector<std::int32_t> object_ids;                    // actor +c per world index
+    std::vector<std::int32_t> object_ids;                    // authored roster fallback per world index
+    std::function<std::int32_t(std::size_t actor)> actor_gobj_id; // live +c, including role-3 create keys
     std::vector<std::optional<CombatActorModel>> models;     // per world index (nullopt: not supplied)
     // 00332f90(agent data, 0): the agent-data unlock the unarmed attack reads
     // (a game with no unlocks: false). Explicit; there is no default.
@@ -98,6 +99,7 @@ public:
     std::uint64_t object(std::size_t actor) const override;
     std::int32_t object_id(std::size_t actor) const override;
     bool player(std::size_t actor) const override;
+    bool npc(std::size_t actor) const override;
     bool port_agent_slot(std::size_t actor) const override;
     bool byte_14(std::size_t actor) const override;
     bool alive_handle(std::size_t actor) const override;

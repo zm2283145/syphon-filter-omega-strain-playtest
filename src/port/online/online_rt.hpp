@@ -43,9 +43,11 @@
 #include "online_protocol.hpp"
 #include "online_rt_crypto.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -94,6 +96,9 @@ public:
     Output feed(std::span<const std::uint8_t> bytes);
     bool connected() const { return connected_; }
     bool secure() const { return secure_; }
+    // PORT-ONLY (134web1): what the client's RT connect (0x002fea88) said: "RT client 1.8.132, target 1, software id
+    // 10411" (empty before it). The disc's own library constants: a real PS2 and PCSX2 send the same (ONLINE.md §7.1).
+    const std::string& client_info() const { return client_info_; }
     // 134on5: RT bytes from this session to the client (whole messages, e.g. from_server_frame), encrypted with the
     // session's RC key (context 3) once the key exchange is done; unchanged before it or with encrypt_replies off.
     std::vector<std::uint8_t> seal(std::span<const std::uint8_t> rt_bytes) const;
@@ -115,8 +120,32 @@ private:
     std::uint16_t index_ = 0;
     bool connected_ = false;
     bool bad_ = false;
+    std::string client_info_;
 };
 
 std::string hex_preview(std::span<const std::uint8_t> bytes, std::size_t limit = 48);
+
+// 134on7 (ONLINE.md §8.7): the SCE-RT NAT service, over UDP. The original's MGCL host (ServerType 2) cannot send its
+// ServerAuthentication (entry 1) before it knows its public address: MGCLAuthenticationSend 0x002cf078 calls
+// NetResolveAddr 0x002ea960 on the NAT service address that GlobalMediusTypeServerSessionBeginCallback 0x002cef90 kept
+// from the SessionBegin answer (+0x1c, its ConnectInfo's first NetAddress); NetIResolveAddr 0x002e0f90 gives up (0x17,
+// so MGCLAuthenticationSend returns -5 and the host shows "Failed to create mission") unless that address's type is 3
+// (NetAddressTypeNATService, NetISetNATServiceAddr 0x002e0f00). rt_udp_resolve_address 0x00307328 -> rt_upnp (its
+// UPnP steps first, func_0030D8B0 state 8 last either way) -> func_0030EA40 sends 4 bytes from the game's own UDP
+// socket to that address, byte 2 = 0xe4 (bytes 0, 1, 3 are not written), again every 800 ms up to 5 times
+// (process_nat_resolution_timeslice 0x0030d610), which takes exactly 6 bytes from the same address text and port:
+// the client's IPv4 address as the service saw it (network order) and its UDP port (big-endian). With it
+// MGCLResolveAddrCallback 0x002ce8b0 stores the address list and MGCLCheckRequestQueue 0x002cead8 sends the queued
+// ServerAuthentication with it (+0x1c). The 5-second heartbeat (process_heartbeat_timeslice 0x0030d830) sets byte 3 =
+// 0xd4 and leaves byte 2 unset: it gets no answer unless that stray byte is 0xe4 (the probe's own bytes 0, 1, 3 are
+// stray too, so only byte 2 decides). `ip` is host order (a.b.c.d = ip >> 24 first).
+std::optional<std::array<std::uint8_t, 6>> nat_service_answer(std::span<const std::uint8_t> datagram, std::uint32_t ip,
+                                                               std::uint16_t port);
+constexpr std::int32_t kNetAddressTypeNatService = 3;  // NetIResolveAddr 0x002e0f90 / NetConnect 0x002e0210
+// 134on8: NetAddressType External 1 / Internal 2 (NetConnect_PeerToPeerUDP 0x002e0760 takes one of each) and the
+// ConnectInfo Type NetIConnect 0x002e0118 dispatches on (1 / 3 / 4 client-server TCP, 2 peer-to-peer UDP).
+constexpr std::int32_t kNetAddressTypeExternal = 1;
+constexpr std::int32_t kNetAddressTypeInternal = 2;
+constexpr std::int32_t kNetConnectionTypePeerToPeerUdp = 2;
 
 }  // namespace omega::online

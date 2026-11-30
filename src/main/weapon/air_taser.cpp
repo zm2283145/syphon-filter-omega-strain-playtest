@@ -206,6 +206,7 @@ void attach(AirTaserObject& obj,std::uint64_t v,std::int32_t bone,const AirTaser
     }
     if(!obj.no_target_34)need(h.camera_target,"00131540")(v,ctx.owner);
     need(h.stun_action,"the stun action")(v,1);
+    if(ctx.owned_14&&h.replicate)h.replicate(1,v,false,bone,hit);
     begin_shock(obj,v,bone,hit,ctx,h);
 }
 void flight(AirTaserObject& obj,float dt,const AirTaserContext& ctx,const AirTaserHost& h){   // 00264e10
@@ -474,6 +475,11 @@ void air_taser_fire(AirTaserObject& obj,std::uint64_t target,bool aim_view,std::
     obj.particle_c0=need(h.create_effect,"0036b180 / 003a2dd0")(0xc6,obj.frame_60);
 }
 
+void air_taser_begin_shock(AirTaserObject& obj,std::uint64_t victim,std::int32_t bone,const RootVector& hit,
+    const AirTaserContext& ctx,const AirTaserHost& h){
+    begin_shock(obj,victim,bone,hit,ctx,h);
+}
+
 bool air_taser_entry(AirTaserObject& obj,std::uint64_t target,bool aim_view,std::int32_t subtarget,
     const AirTaserContext& ctx,const AirTaserHost& h){   // 00266200
     if(obj.state_8!=0)return false;
@@ -485,6 +491,7 @@ bool air_taser_entry(AirTaserObject& obj,std::uint64_t target,bool aim_view,std:
         point=transform(m,RootVector{0.0F,range,0.0F,1.0F});
     }
     air_taser_fire(obj,target,aim_view,subtarget,point,ctx,h);
+    if(ctx.owned_14&&h.replicate)h.replicate(0,target,aim_view,subtarget,point);
     return true;
 }
 
@@ -499,6 +506,7 @@ void air_taser_update(AirTaserObject& obj,float dt,const AirTaserContext& ctx,co
 
 void air_taser_release(AirTaserObject& obj,const AirTaserContext& ctx,const AirTaserHost& h){   // 00263080
     if(obj.state_8==0)return;
+    if(ctx.owned_14&&h.replicate)h.replicate(2,0,false,0,{});
     if(const auto v=victim(obj,h)){
         need(h.effect,"00185d40")(v,2,0,1.0F);
         need(h.effect,"00185d40")(victim(obj,h),1,0,1.0F);

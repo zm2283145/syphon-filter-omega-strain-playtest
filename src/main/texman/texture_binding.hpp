@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
+#include <deque>
 #include <functional>
 #include <span>
 #include <string>
@@ -34,9 +36,10 @@ public:
         std::string container;  // label of the container it was loaded from
         std::vector<std::uint8_t> bytes;
         std::uint32_t references{};
+        bool present{true};     // a retired texman slot is null, not an empty named texture
     };
     struct Stats {
-        std::size_t reused{}, loaded{}, error_fallbacks{}, unresolved{};
+        std::size_t reused{}, loaded{}, error_fallbacks{}, unresolved{}, empty_models{}, revived{}, destroyed{};
     };
 
     // A texture container: its member names in index order and a reader for
@@ -54,8 +57,20 @@ public:
     void set_error_texture(std::vector<std::uint8_t> bytes) { error_bytes_ = std::move(bytes); error_set_ = true; }
     // 00377570: one index per model texture name, ERROR.TDX for misses.
     std::vector<std::int32_t> bind_model(const std::vector<std::string>& names, const Container& container);
+    // 00377920 skips 00377570 entirely if either header count is zero.
+    // No texture-ID array, lookup/refcount, fallback or member read in that case.
+    std::vector<std::int32_t> bind_model(const std::vector<std::string>& names, const Container& container,
+                                       std::size_t mesh_count, std::size_t material_count);
+
+    // 003813a0: decrement, enqueue exactly at zero; keep=false also destroys
+    // nonpositive entries now. Zero-ref names remain findable until retired.
+    void remove_texture(std::int32_t index, bool keep = true);
+    void flush_deleted();       // 003812d0: retire pending textures, FIFO reusable IDs
+    void flush_textures();      // 00381080: destroy all slots and reset the next ID
 
     const std::vector<Entry>& entries() const { return entries_; }
+    const std::deque<std::int32_t>& deleted_ids() const { return deleted_; }  // manager +428
+    const std::deque<std::int32_t>& free_ids() const { return free_; }        // manager +434
     const Stats& stats() const { return stats_; }
     const std::vector<std::string>& misses() const { return misses_; }
 
@@ -64,7 +79,11 @@ public:
 
 private:
     std::int32_t find(const std::string& key);
+    std::int32_t insert(std::string key, std::string container, std::vector<std::uint8_t> bytes);
+    void erase_deleted(std::int32_t index);   // 003801a0: erase first occurrence only
+    void destroy(std::int32_t index);
     std::vector<Entry> entries_;
+    std::deque<std::int32_t> deleted_, free_;
     std::vector<std::uint8_t> error_bytes_;
     bool error_set_{};
     Stats stats_;

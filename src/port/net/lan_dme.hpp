@@ -94,6 +94,42 @@
 //     `library`; it returns the bytes it consumed. Where DME returns 7 (no registry, a bad id, no callback, a
 //     negative or oversized consumption) LanDme throws, naming the address.
 
+// The original-wire mode (checkpoint 134x2, research/ORIGINAL_P2P_WIRE.md sections 4 and 7): on a transport whose
+// original_wire() is true (OriginalLanTransport: rt_udp + rt_p2p, the PS2's own wire) LanDme speaks the DME's class-0
+// messages (RegisterDMEmessages 0x002e8a00) instead of its control frames, and the payloads are the DME's message lists:
+//   - a game message (002de398) goes out as {category, id, data} with no {0x02, origin} prefix (the origin is the
+//     rt_p2p peer index the transport reports, which is the DME client index: MyClientConnectsPeerToPeer 0x002dfae8
+//     sets the world's +0x400 to it); a body of 0x1ff bytes or more goes as 0x1ea-byte PacketFragment pieces (id 2,
+//     the 0x14-byte NetHdr) with send mode | 0x50, as 002de398 does, and received fragments are put back together
+//     (PacketFragmentPacketHandler 0x002e7328) before the registry's callback.
+//   - START_READY = ArbitrateJoin (21) {3, client, the counts' low bytes} (NetJoin2 0x002e15e0); START_GO = AcceptClient
+//     (9) {clock, bases}, then SMMigrateOrder (23) {order} and three timebase pings (Ping 1 {clock, slot, 1})
+//     (AcceptClientIntoGame 0x002e8c50); CLIENT_INFO = UpdateClientStatus (22) {status, client, counts, persistent
+//     objects, migrate order, world +0x448} (SendMyClientStatus 0x002dca70, which the original sends where LanDme sends
+//     CLIENT_INFO: the session master's start 0x002e8730, the accepted client 0x002e6f40, and in answer to each
+//     ArbitrateJoin 0x002e8228); CLIENT_RECORD = ClientUpdate (15) (NetISendMyClientUpdate 0x002db550, also sent to
+//     everyone by the accepted client, 0x002e6f40); JOIN_ORDER = SMMigrateOrder to the accepted client only (the
+//     others learn its order from its UpdateClientStatus +8: SMMigrateOrderPacketHandler 0x002e85b8 stores the order
+//     and sends the status to everyone; UpdateClientStatusPacketHandler stores a nonzero +8 in the sender's +0x24).
+//     Every class-0 message goes to each client separately with send mode 0x50 (NetSendDmeMessage 0x002de880 to a
+//     client index), never as a broadcast.
+//   - received: ArbitrateJoin and UpdateClientStatus set the sender's state as 0x002e8228 / 0x002e8338 do (a status
+//     below 3 leaves LanDme's state, which keeps waiting for every connected client); the first UpdateClientStatus from
+//     a client while the local client is in state 3 is answered with ArbitrateJoin and resets that client to 0, as
+//     0x002e8338 does; a status 3 reaching the session master accepts the sender (AcceptClientIntoGame); a status 4 /
+//     5 or a ClientUpdate marks the client for the joined-the-game callback (CLIENT_INFO's role); AcceptClient is
+//     START_GO (its clock also sets the session clock offset, NetResetTime 0x002dd2d8); a Ping request is answered
+//     with the session clock (PingPacketHandler 0x002e7118); ClientConnects (the transport answers it), ServerVersion,
+//     ClientLeaves, the LAN server search and StreamMediaClientInfo are consumed; the other class-0 messages (object
+//     replication) and the game's classes go to the registry's callbacks as in LAN mode.
+//   - NetISetMyClientReceiveBroadcast(1) (0x002e1470 -> rt_p2p_receive_broadcasts) where the original calls it: the
+//     session master's start (0x002e8730), the alone start, and AcceptClient (0x002e6f40). A broadcast (to 0xffff) then
+//     reaches only the peers whose flag is set, as rt_p2p_send(-1) does.
+//   - PORT-ONLY: the backpack channel travels as class 5 id 0xba {origin, type, owner, backpack, target, contents};
+//     class 5 has no registration in the original (rt_parse_execute 0x00305a48 returns 7 and drops that payload [I]).
+// NetClientIndexToClientIndexPacket 0x002e6090 is `a0 & 255` (matched), so the status / update / connects client byte is
+// the sender's peer index. [I]: the persistent object count (NetGetMyPersistantObjectCount 0x002dcc08) is sent as 0.
+
 #include "level_load.hpp"
 #include "lan_dme_commit.hpp"
 #include "lan_transport.hpp"
@@ -111,7 +147,7 @@ public:
     using Invoke = std::function<void(LevelLoadMemory& memory, std::uint32_t function, std::uint32_t arg)>;
     using Library = std::function<std::uint32_t(LevelLoadMemory& memory, std::uint32_t address,
                                                 std::initializer_list<std::uint32_t> args)>;
-    LanDme(LanTransport& transport, LanClock clock, Invoke invoke, Library library, std::uint32_t scratch = 0x01ff0000);
+    LanDme(LanGameTransport& transport, LanClock clock, Invoke invoke, Library library, std::uint32_t scratch = 0x01ff0000);
 
     static bool is_dme_api(std::uint32_t address) { return address >= 0x2e9320 && address <= 0x2ecf08; }
     std::uint32_t call(LevelLoadMemory& memory, std::uint32_t address, std::initializer_list<std::uint32_t> args);
@@ -142,10 +178,21 @@ public:
     // after its category/type pair in the current DME frame. A standalone
     // direct callback has no frame bound (0xffffffff).
     std::uint32_t incoming_message_remaining() const { return incoming_message_remaining_; }
+    // 134x2: the transport speaks the original wire (the class-0 DME messages instead of the control frames).
+    bool original_wire() const { return original_; }
+    // 134x2 diagnostics: class-0 DME messages sent / received in the original-wire mode, fragments re-assembled.
+    std::uint32_t dme_messages_sent() const { return dme_sent_; }
+    std::uint32_t dme_messages_received() const { return dme_received_; }
+    std::uint32_t fragments_completed() const { return fragments_completed_; }
+    // PORT-ONLY (tests, 134x3c): one registered game message through its registry callback, as rt_parse_execute
+    // 0x00305a48's walk hands it on (dispatch); the consumed size, or -1 for a refused message.
+    std::int32_t replay_game_message(LevelLoadMemory& memory, std::uint16_t origin, std::uint32_t category,
+                                     std::uint32_t id, std::span<const std::uint8_t> rest) {
+        return dispatch(memory, origin, category, id, rest);
+    }
 
-    // PORT-ONLY transport for cNetBackpackMsg's exact observable six-byte payload, plus the target's LAN key.
-    // The native message class is still applied by CombatPlay; this channel replaces only NetMap routing and the
-    // unported generic cNetMsg table entry.
+    // PORT-ONLY transport for cNetBackpackMsg's observable payload, plus the target's LAN key.
+    // Original-wire mode uses the retail generic cNetMsg ID 22 through LanNetCore.
     // 133lt2: types 0 and 3 also carry cBackpack_Pack 002539b0's contents (cNetBackpackMsg_Pack 00281b40 appends
     // them after the ID for exactly those types); every other type carries none. At most kBackpackContentsMax
     // bytes (three slots of five entries of four pairs).
@@ -190,6 +237,15 @@ private:
     std::uint32_t next_join_order(LevelLoadMemory& memory);
     std::uint32_t update(LevelLoadMemory& memory);
     void control(LevelLoadMemory& memory, std::uint16_t origin, const std::vector<std::uint8_t>& bytes);
+    // 134x2, the original-wire mode (see the header).
+    void send_dme(std::uint16_t to, std::uint8_t id, const std::vector<std::uint8_t>& body, std::uint8_t mode = 0x50);
+    void send_status(LevelLoadMemory& memory, std::uint16_t to);
+    void original_payload(LevelLoadMemory& memory, std::uint16_t origin, const std::vector<std::uint8_t>& bytes);
+    void original_dme(LevelLoadMemory& memory, std::uint16_t origin, std::uint8_t id, std::span<const std::uint8_t> body);
+    // The registry's callback for {category, id} with `rest` (the bytes after the pair); the bytes it consumed, or -1
+    // when it refused the message (00305a48's 7).
+    std::int32_t dispatch(LevelLoadMemory& memory, std::uint16_t origin, std::uint32_t category, std::uint32_t id,
+                          std::span<const std::uint8_t> rest);
     void game_message(LevelLoadMemory& memory, std::uint16_t origin, const std::vector<std::uint8_t>& bytes);
     void sync_callback(LevelLoadMemory& memory, std::uint32_t status);
     void free_client_record(LevelLoadMemory& m, std::uint16_t client);  // 133lt3: NetClientLeaves' tail
@@ -201,8 +257,23 @@ private:
     std::uint32_t local_clock() const;
     std::uint32_t session_clock() const;
 
-    LanTransport& transport_;
+    LanGameTransport& transport_;
+    const bool original_;
     const std::uint16_t local_index_;
+    LevelLoadMemory* memory_ = nullptr;  // 134x2: the memory of the call in progress (the original-wire sends need it)
+    std::uint8_t my_objects_ = 0, my_streams_ = 0;  // the barrier's counts (low bytes), the status's +2 / +3
+    std::array<bool, kLanMaxClients> status_seen_{};  // 0x002e8338's client info +0x2a (the first status)
+    std::array<bool, kLanMaxClients> dme_connected_{};  // 134x3: 00429a90 called for the client (original wire)
+    struct Fragments {
+        std::uint8_t category = 0, id = 0, tag = 0;
+        std::uint32_t total = 0;
+        std::vector<std::uint8_t> data;
+        std::vector<bool> have;
+    };
+    std::array<std::vector<Fragments>, kLanMaxClients> fragments_{};
+    std::uint8_t fragment_tag_ = 0x5a;
+    std::uint8_t ping_slot_ = 0;
+    std::uint32_t dme_sent_ = 0, dme_received_ = 0, fragments_completed_ = 0;
     LanClock clock_;
     LanDmeCommitLog application_commits_;
     Invoke invoke_;

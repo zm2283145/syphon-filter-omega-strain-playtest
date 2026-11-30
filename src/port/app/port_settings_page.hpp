@@ -14,6 +14,7 @@
 //              (BARS / ZOOM). This replaces the misleading WIDE ZOOM aspect choice from issue #7.
 //   PERFORMANCE issue #4: GAMEPLAY FPS (native 29.97 Hz or enhanced 60 Hz, applied at the next level) and
 //              RESOLUTION (native 640 x 448 picture density or the window resolution times render_scale)
+//              On Vita, VITA MODE toggles reduced rendering (vita_performance), applied immediately.
 //   MODS       (checkpoint 132md4) mods (ALL MODS) and one row per mod folder of the mods folder (mod.<folder>=0|1,
 //              over its manifest's enabled=), in resolution order; more than 7 mods: 6 a time and MORE MODS. A mod
 //              change applies at the next start (the assets of a running session are not reloaded): a row whose
@@ -21,6 +22,10 @@
 //              Checkpoint 132md14: a mod row's value is its place in the load order and state ("#2 ON"); Cross
 //              toggles it, Left / Right move it up / down the order (the manifests' priority=, as the launcher's
 //              mod panel and omega_mod_tool move write them).
+//   CHARACTER  (checkpoint 134pc1, PORT-ONLY) PLAY AS: OFF (the default, the PS2 behaviour) or one character the game
+//              has as an NPC (port_settings.hpp play_as_characters: GABE, LIAN, STONE, LAWRENCE, MARA, IMANI), one at a
+//              time; the local player wears it from the next level load (play_main.cpp, CHARACTER_APPEARANCE.md
+//              section 15). A second row says the page is port-only. Shown on PC, Vita and PS5 alike.
 // KEY BINDINGS is a nested six-page submenu:
 //   PLAY KEYS  bind.play.<button> (16), bind.play.stick_left / stick_right.<dir> (8), walk, menu_dpad.<dir> (4)
 //   MENU KEYS  bind.menu.<button> (16)
@@ -95,9 +100,10 @@ public:
         menu_keys_2,
         media,
         performance,
-        mods
+        mods,
+        character  // 134pc1 (PORT-ONLY): play_as
     };
-    static constexpr std::int32_t page_count = 11;
+    static constexpr std::int32_t page_count = 12;
 
     PortSettingsPage(std::shared_ptr<PortSettingsStore> store, PortSettingsHooks hooks);
 
@@ -133,6 +139,7 @@ public:
     // row then cycles DISPLAY, INPUT, MODS. A hidden page is left for DISPLAY.
     void set_pc_rows(bool shown);
     bool pc_rows() const { return pc_rows_; }
+    void set_vita_rows(bool shown);
     bool binding_menu() const { return binding_menu_; }
     bool page_shown(std::int32_t p) const;
     std::int32_t rows_on_page() const;
@@ -161,6 +168,7 @@ private:
     std::size_t row_id(std::size_t r) const;      // a shown row's place in its page's full row list
 
     bool pc_rows_ = true;
+    bool vita_rows_ = false;
     bool binding_menu_ = false;
 
     const std::vector<mods::ModListing>& mod_list() const;  // 132md4: the MODS page's mods (cached)

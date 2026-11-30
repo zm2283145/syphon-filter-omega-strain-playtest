@@ -89,6 +89,13 @@ struct SoloCollisionWorld {
     // fails it neither blocks nor collides. Empty, or geometry without a game
     // object (terrain): eligible.
     std::function<bool(std::uint64_t object)> object_eligible;
+    // 134lt17: the terrain piece (TerrainDefinition id, the POP record key) whose COL resource i is (0: none). A terrain
+    // piece is a game object too: 001830d0 reads its +2d (its zone membership's presence) and +2c (the terrain constructor's
+    // 1 or the script's Enable / Disable), so an absent piece neither blocks (003c4f00) nor collides (00181260 / 001813f4).
+    // terrain_eligible answers for a key; unset (or key 0): eligible.
+    std::vector<std::uint32_t> terrain_keys;
+    std::function<bool(std::uint32_t key)> terrain_eligible;
+    void set_terrain_key(std::uint64_t handle,std::uint32_t key);
     CollisionCandidateBatch batch;
     // Parsed gather index of cols[i], built on its first query (cols only grow through add()).
     mutable std::vector<std::shared_ptr<const Col5Index>> col_indices;
@@ -103,6 +110,7 @@ struct SoloCollisionWorld {
     void clear_owner_velocities();
     std::span<const std::uint8_t> geometry(std::uint64_t handle) const;
     std::optional<CollisionMatrix> owner(std::uint64_t handle) const;
+    static Bounds local_query_bounds(const Bounds& world,const CollisionMatrix& owner);
     std::vector<ExpandedCollisionTriangle> expand(const Bounds& bounds) const;
     // Checkpoint 132win11 (port-side speed only): expand() with the caller's storage, kept across
     // queries (no per-gather allocation once warm). Returns scratch.triangles.
@@ -110,6 +118,19 @@ struct SoloCollisionWorld {
         ColGatherResult gathered;
         std::vector<CollisionTriangleDraft> drafts;
         std::vector<ExpandedCollisionTriangle> triangles;
+        // Previous results are read-only scratch state. Reuse is bounded to 4096 triangles/resources;
+        // large gathers and one-shot queries do not retain another expanded result.
+        bool reuse_previous=true;
+        std::size_t cache_hits=0;
+        struct Input {
+            std::shared_ptr<const Col5Index> resource;
+            std::optional<CollisionMatrix> owner;
+        };
+        std::vector<Input> previous_inputs,next_inputs;
+        std::vector<std::uint32_t> lookup,reused;
+        std::vector<ExpandedCollisionTriangle> next_triangles;
+        std::uint64_t previous_controls=0;
+        bool previous_valid=false;
     };
     // excluded_surface_flags: 00181270's a3 (scratchpad +8, tested by 001839f0 against surface byte 0);
     // the camera zoom gather 00181260 passes 4 (query +1f0).
@@ -380,6 +401,9 @@ struct ActorAiNotification {
     std::uint64_t object{};
     std::int32_t value{-1};
     std::uint8_t type_2c{},category_2d{};
+    // A network callback can resolve a nonzero subject ID to null. Keep that null distinct from the
+    // local script helpers' optional player shorthand when delivering Who/GetGOBJ.
+    bool network_received{};
     bool operator==(const ActorAiNotification&) const=default;
 };
 inline constexpr std::uint32_t actor_damage_message_key=0x005716f0;   // DamageMsg (003ccb00 -> 003ccc90)
@@ -515,7 +539,10 @@ struct SoloActorFrame {
     struct LinkMessageEvent {
         bool enable{};
         bool script_handled{};
-        enum class Effect {none,activated,deactivated} effect{};
+        // 134lt17: in a network game (005721c8 set) 001b3b60's multiplayer branches instead: net_activate (EnableMsg:
+        // 00157800 with the occupant's player), net_deactivate_local (DisableMsg: 001573d0 -> +c4 001577b0 cleared the
+        // occupant's enabled bit, another client's is still set) or net_deactivate_global (001577b0 left none: +c0 00157510).
+        enum class Effect {none,activated,deactivated,net_activate,net_deactivate_local,net_deactivate_global} effect{};
     };
     std::vector<LinkMessageEvent> link_messages;
     // The GOBJTriggerEventMsgs a type-3 box's enter (00172598) sent this
@@ -740,6 +767,9 @@ struct SoloActorController {
     ActorAiController* ai{};
     ActorNavigationTuning navigation{};        // 001a80e0 tuning (AI only)
     ActorNavigationEquipment equipment{};      // AI only
+    // cPlayer_HandleMessage 00177380 stores cActivateBodyTossMsg +24 at
+    // controller +188. NetPlayer 002d83b0 returns 0 for the same message.
+    std::uint8_t body_toss_188{};
 };
 // What an ActorWorld shares with its actors: the static collision world, the
 // game RNG state (00127dd0, one sequence for every actor) and the frame
@@ -919,6 +949,10 @@ public:
     // The actor update's weapon inventory call 00144080 (0x001b1d6c), after
     // the component update in actor logic; skipped while +3269 gates logic.
     void set_inventory_update(std::function<void(float dt)> update);
+    // 001b1710 -> 001a3200, after flashlight update and before recoil/vision.
+    // A combat inventory host calls this inside its frame stage; solo fallback
+    // calls it after the stage when no inventory host is installed.
+    void update_weapon_pickup_loc();
     // The death action's tail 001977f0(actor, 0) (0018c504) with a held item
     // reads the actor's fields (`input`; empty: that case throws), and
     // 001cb120(+3314, mode) applies the mode (`apply`; empty: recorded only).
@@ -1133,7 +1167,8 @@ public:
     using AiNotificationScriptFilter=std::function<bool(const ActorAiNotification&)>;
     void set_ai_notification_filter(AiNotificationScriptFilter filter);
     // 003c9420(notification, actor, 0): delivered by the next pump.
-    void queue_ai_notification(const ActorAiNotification& notification);
+    // 134x3d: received (from the network: 003c9350, so set_ai_notification_network is not asked).
+    void queue_ai_notification(const ActorAiNotification& notification,bool received=false);
     // Checkpoint 132zf8: the body carry (actor_body_carry.hpp) between the
     // actors of one world. The resolver gives the actor of an object handle
     // (null: none, or deleted: 0040c540 / 001adaf0 find nothing); the hooks
@@ -1142,6 +1177,7 @@ public:
         std::function<bool(std::uint64_t body)> backpack;               // +3464 != 0
         std::function<void(std::uint64_t body)> hide_backpack;          // 00256120(+3464)
         std::function<void(std::uint64_t body)> turn_on_weapon_pickup;  // 001b48f8 -> 001a3250(body)
+        std::function<void(std::uint64_t body)> set_weapon_pickup_loc;  // 001b1710 -> 001a3200(body), flag 0
     };
     using ActorResolver=std::function<SoloActorSimulation*(std::uint64_t handle)>;
     void set_actor_peers(ActorResolver resolve,const CarryHooks* hooks);
@@ -1169,8 +1205,12 @@ public:
     // activates (+5c(1)) an actor that is not present when its component's
     // virtual +44 (00157a40) holds; DisableMsg deactivates (+60(1)) a present
     // actor whose component's +141 bit 7 (radius-controlled) is clear. The
-    // player actor (no AI component) throws.
-    void queue_link_message(bool enable);
+    // player actor (no AI component) throws. 134lt17: client_24 is the message's +24 (-1: the load loop, or single player);
+    // with a network link receiver set (a network game, 005721c8) the receiver takes the unfiltered message instead of
+    // the single-player branch and answers what it did.
+    void queue_link_message(bool enable, std::int32_t client_24 = -1);
+    using NetworkLinkReceiver=std::function<SoloActorFrame::LinkMessageEvent::Effect(bool enable,std::int32_t client_24)>;
+    void set_network_link_receiver(NetworkLinkReceiver receiver);
     using LinkMessageScriptFilter=std::function<bool(bool enable)>;
     void set_link_message_filter(LinkMessageScriptFilter filter);
     // The enter of a type-3 box with links (MakeNPCInteractable's run-time
@@ -1243,6 +1283,9 @@ public:
     // MakeNPCInteractable's run-time type-3 box (add_runtime_hotbox): appended,
     // so the tracker's indices stay; the tracker sees it on its next update.
     std::size_t add_runtime_hotbox(std::uint32_t id,std::uint32_t npc_key,const NpcInteractableBounds& bounds);
+    // Selector 0x2a / 00170360: received NPC box with a supplied network ID;
+    // it is not appended to the script-created runtime list.
+    std::size_t add_network_npc_hotbox(std::uint32_t id,std::uint32_t npc_key,const NpcInteractableBounds& bounds);
     // An object's type-0x12 box (00170e20(*004ffbd0, object, 0, 1), add_object_hotbox),
     // the caller's writes to its +94 (the parameter) and +9c (the priority), and its
     // removal 00170db0 from the global list and this tracker (remove_object_hotbox).
@@ -1272,9 +1315,18 @@ void set_health_40(float value);
 // sets (001ad5e0).
 bool byte_31b5() const;
 void set_byte_31b5(bool value);
+    // 001b3b60: cEnableSuperJumpMsg writes human +31b1. Action 0x0f
+    // subsequently latches physical edge slot 4 when this byte is set.
+    bool super_jump_enabled() const;
+    void receive_super_jump(bool enabled);
+    bool super_jump_edge_requested() const;
 void set_killed_33a5(bool value);
 void set_physical_12_13(std::uint8_t value);
 void set_invulnerable_33a4(bool value);
+// 001b8740's linked cNetHuman mirror after the actor byte changes. The
+// callback receives the current actor +14; installing it does not replay
+// earlier setter calls or copy state when a link appears later.
+void set_invulnerability_link_sink(std::function<void(bool,std::uint8_t)> sink);
 // Checkpoint 132ms3: game::SetFootstepSoundRadius 00169b70: swc1 f20, +31f8 (the running_world radius).
 void set_running_31f8(float value);
 float running_31f8() const;
@@ -1327,6 +1379,8 @@ void fire_ignite();
         std::optional<ActorObjectActionNode> node;
         std::uint64_t world_object{};
         float time{-1.0F};
+        std::int32_t motion_id{-1};   // kind 7 +30
+        std::uint8_t byte_38{};      // kind 7 +38
         // Set: the 003e6910 kind-10 message (4/5-argument forms) with its
         // lowercased name and +64 byte. At the pump, 0018d2c0 (0018d300..
         // 0018d508, before the gate) looks the name up in the model's +24
@@ -1339,6 +1393,23 @@ void fire_ignite();
         std::uint8_t byte_64{};
     };
     void queue_object_action(const ObjectAction& action);
+    // 003e4af0's reconstructed category-2 ID47 message. Resolve +2c when
+    // 0018d2c0 takes the actor's queued message in the next pump, not at
+    // network receipt. A missing GOBJ yields nullopt. Receipt never sends.
+    struct TypedObjectAction {
+        std::uint8_t action{},kind{};
+        std::uint32_t object_id{0xffffffffU};
+        std::int32_t anchor{-1};
+        float scalar{-1.0F};
+        std::uint8_t flag{};
+    };
+    struct ResolvedObjectAction {
+        std::uint32_t object_id{};
+        std::optional<ActorObjectActionNode> node;
+        std::uint64_t world_object{};
+    };
+    using ObjectActionResolver=std::function<std::optional<ResolvedObjectAction>(std::uint32_t)>;
+    void queue_received_object_action(const TypedObjectAction& action,ObjectActionResolver resolve);
     // An action-0x28 request (game::StopPerformingAction 003e6300: kind 2,
     // +2c = 1) queued with transport 0; at the pump 001ad0e8 admits it
     // (actor_cancel_request_admitted) and queues action 0x29.
@@ -1380,9 +1451,14 @@ void fire_ignite();
     void finish_pending_world_object();
     // The current +2c/+2d/+2e of an object pushed by push_pending_world_object.
     std::optional<ActorWorldObjectSnapshot> hosted_world_object(std::uint64_t object) const;
+    // Install a non-pending camera resource's own +2c/+2d/+2e and +c
+    // snapshot before it enters the world stack. The NI event's +140 camera
+    // is a distinct GOBJ from the NI event object itself.
+    void register_world_object(std::uint64_t object,const ActorWorldObjectSnapshot& state);
     // Checkpoint 132ms2: PushCurrent / PopCurrent(GameCamera) 0017a160 / 0017a130: 00131320(G, object) /
     // 00131240(G) on world_objects (the object's +c is its population key). Pop returns the removed object.
     void push_world_object(std::uint64_t object);
+    void remove_world_object(std::uint64_t object);
     std::uint64_t pop_world_object();
     // Physical +3d0: 1 from the physical constructor (001eb990 at 001ebfa0),
     // cleared by the melee start 00196480 (001965f4 / 0019660c), set by the
@@ -1394,7 +1470,12 @@ void fire_ignite();
     // (sb a1, +346a), reached from the script native 0014a760 (actor vtable
     // slot +20c via SetNotTaserable 00148fb0) and the network handler 00199228.
     std::uint8_t stun_immune_346a() const;
-    void set_stun_immune_346a(std::uint8_t value);
+    void set_stun_immune_346a(std::uint8_t value, bool silent = false);
+    bool not_gasable_346b() const;
+    bool actor_flag_346c() const;
+    // 00198f90 / 00199040 / 001990f0; silent receive must never echo.
+    void set_human_flag(std::uint8_t selector, std::uint8_t value, bool silent = false);
+    void set_human_flag_sink(std::function<void(std::uint8_t,std::uint8_t)> sink);
     // The burning byte +326a (health().burning_326a) as the ignition 00186360
     // leaves it (the combat host's, actor_ignition.hpp).
     void set_burning_326a(bool value);
@@ -1462,6 +1543,10 @@ void fire_ignite();
     std::uint64_t handle() const;
     std::uint64_t controller_handle() const;
     bool player_controller() const;
+    // The immediate local cPlayer receiver for generic ID 33. This stores
+    // the byte; no further reader of +188 is matched in the player source.
+    void receive_player_body_toss(bool active);
+    bool player_body_toss_active() const;
     // The +58 controller's +54 / +58 / +5c as the damage path reads them: the player component's 1 / 0 / 0, else the
     // AI controller's (ActorAiController::damage_predicates).
     ActorDamageController damage_controller() const;
@@ -1477,6 +1562,8 @@ void fire_ignite();
     float step_dt() const;
     // Root object bytes +2c, +2d, +2e as stored.
     std::array<std::uint8_t,3> root_bytes() const;
+    // cGOBJ Enable/Disable 0015bf80 / 0015bf90 change only +2c.
+    void set_enabled(bool enabled);
     // Called by activate (true, after +2d = 1) and deactivate (false, after
     // +2d = 0), before the AI component's part: where 001b53d0 registers the
     // actor with the target manager 004f77c0 (0022c650 at 001b5410) and
@@ -1542,6 +1629,11 @@ void fire_ignite();
     // 003c9420 queued the message on this console too (003ca0e0); a queued one reaches the actor's pump as before.
     void set_network_game(bool network,bool host,std::function<bool(const ActorDamageEvent&)> send);
     bool network_game() const;
+    // 134x3d: QueueMessage 003c9420's network part for the AI script notices (every cAI*Msg has event byte +0x20 2:
+    // the session host or solo queues it; another console sends it to the session host when the actor is networked and
+    // drops its clone). In a network game queue_ai_notification and the type-7 damage's AIUnconsciousMsg first ask
+    // the route: true, the notice is not queued here. Received notices (003c9350, no network part) bypass it.
+    void set_ai_notification_network(std::function<bool(const ActorAiNotification&)> route);
     // Actor byte +346d: the water support flag 001e5cf0 publishes (001e5ea8).
     bool in_water_346d() const;
     // Actor virtual +5c (001b53d0): 001b5560,
@@ -1558,7 +1650,10 @@ void fire_ignite();
     // With an activation hook (required after a deactivation or when present)
     // its result is +31b2 (001977f0 at 001b571c) and +3524 +a0 = 0 (001b5730).
     // 001af460 and +3268 = 1 are not modelled.
-    void activate();
+    // False: the caller is executing NetActivate/another native network
+    // wrapper and owns its distinct network tail itself.
+    void activate(bool human_network_tail=true);
+    void set_human_activation_network_tail(std::function<void()> hook);
     // Actor virtual +60 (001b5190): +2d = 0, the presence hook (0022c720),
     // the deactivation hook (00185d40(actor, 0..2, off) at 001b51d8; required
     // when an activation hook is set), the component's part (003928d0), then
@@ -1581,6 +1676,11 @@ void fire_ignite();
     // +30d0 = (-sinf(yaw), cosf(yaw), 0, 0) with the executable's sinf/cosf
     // (00121928 / 00121688), +30e0 = speed, +30ac = 1.
     void receive_navigation_request(const RootVector& target,float yaw,float speed);
+    // 001a92a0 kind 0xd: the received +40 plane is retained at human +3570.
+    // A remote human has a NetPlayer controller in retail; the play represents
+    // that controller with an AI stand-in, so its role is marked separately.
+    void receive_remote_human_floor_plane(const RootVector& plane);
+    const RootVector& remote_human_floor_plane() const;
     // Kind 0xc (1a9330..1a9388): the control fields +31c0 = direction, +31d0 =
     // speed, +31d4 = turn and +31b7 (pose byte 2: 001ae3b0 computes it from
     // the latch +303c, speed 0 and |turn| > 1e-4; otherwise 001ae430 stores

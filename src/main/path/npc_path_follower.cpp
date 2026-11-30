@@ -37,6 +37,7 @@ std::int32_t npc_first_link_of_type(const NpcNodeGraph& graph,std::int32_t from,
 }
 void construct_npc_path_follower(NpcPathFollower& pf,std::int32_t capacity,std::int32_t hold){
     pf.hold_4c=hold;pf.capacity_78=capacity;
+    pf.route_74.reset();
     pf.destination_5c=-1;pf.current_50=-1;pf.previous_54=-1;pf.field_58=-1;
     pf.flags_60=static_cast<std::uint8_t>((pf.flags_60&0x80U)|0x78U);
     pf.direction_10={0,0,0,0};

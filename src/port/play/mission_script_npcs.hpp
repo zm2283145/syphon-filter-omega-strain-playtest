@@ -64,6 +64,13 @@ public:
     void connect_hotbox_links(SoloActorSimulation& box_owner, OtherLinkReceiver other = {});
     // 00172598's GOBJTriggerEventMsg to a link (the box owner's trigger sink; 133lt4: also a received network copy).
     void route_box_trigger(const HotboxType3Trigger& trigger);
+    // Network +c may differ from the authored figure ID. Resolve the live
+    // GOBJ first for bounds and later trigger delivery; never rewrite its wire ID.
+    using ActorGobjLookup = std::function<std::optional<std::size_t>(Word)>;
+    void set_actor_gobj_lookup(ActorGobjLookup lookup) { actor_gobj_lookup_ = std::move(lookup); }
+    std::optional<std::size_t> lookup_actor_gobj(Word id) const;
+    bool has_actor_box_trigger_receiver(std::size_t actor) const;
+
     // A type-3 box's GOBJTriggerEventMsg (00172598) to a link that is not a hosted NPC (the play's SND: objects,
     // checkpoint 132fx4): true when the receiver took it; otherwise the NPC lookup throws.
     using OtherTriggerReceiver = std::function<bool(const HotboxType3Trigger&)>;
@@ -85,6 +92,38 @@ public:
     };
     void set_follow_net(FollowNet net) { follow_net_ = std::move(net); }
     FollowNet follow_net_;
+    // cNetNPCMsgs methods 0x07/0x33/0x34. routing_flags is +20: 4 broadcasts,
+    // 8 sends to the actor's owner. The host global gate is installed before
+    // mission scripts; received selectors use receive_npc_method_002d63e0.
+    using NpcMethodSend = std::function<void(std::size_t actor,std::uint8_t selector,
+                                             std::uint8_t routing_flags,std::uint32_t word)>;
+    void set_npc_method_network(bool multiplayer,bool session_host,NpcMethodSend send){
+        npc_method_multiplayer_=multiplayer;npc_method_session_host_=session_host;npc_method_send_=std::move(send);
+    }
+    // The cNetNPC 0x08..0x0d wrappers send mode 8 with two raw payload
+    // words. Existing radius/teleport calls use one word; this sink carries
+    // fire mode 0x0c's signed priority b without changing their callback.
+    using NpcOwnerMethodSend=std::function<void(std::size_t actor,std::uint8_t selector,
+        std::uint8_t routing_flags,std::uint32_t a,std::uint32_t b)>;
+    void set_npc_owner_method_send(NpcOwnerMethodSend send){npc_owner_method_send_=std::move(send);}
+    using NpcLookMethodSend=std::function<void(std::size_t actor,std::uint8_t selector,
+        std::uint8_t routing_flags,std::uint32_t a,std::uint32_t b,std::uint32_t c)>;
+    void set_npc_look_method_send(NpcLookMethodSend send){npc_look_method_send_=std::move(send);}
+    // A role-3 player's live GOBJ +c is its create-message key. Its
+    // script/roster ID may be only a derived stand-in on this console.
+    void set_actor_gobj_id(std::function<std::uint32_t(std::size_t)> id){actor_gobj_id_=std::move(id);}
+    bool receive_npc_grenade_method_002d63e0(std::size_t actor,std::uint32_t id,
+        std::uint32_t scatter_word,std::uint32_t flag,std::optional<std::uint64_t> object);
+    bool receive_npc_look_method_002d63e0(std::size_t actor,std::uint8_t selector,
+        std::uint32_t a,std::uint32_t b,std::uint32_t c,std::optional<std::uint64_t> object);
+    bool receive_npc_method_002d63e0(std::size_t actor,std::uint8_t selector,std::uint32_t word);
+    // Active arm of 002d63e0, selectors 1..4 and 6. For selector 3 the
+    // caller supplies 0040c540's optional GOBJ lookup result; a missing
+    // object is a quiet native no-op. The remote arm has no such cases.
+    bool receive_npc_path_method_002d63e0(std::size_t actor,std::uint8_t selector,
+        std::uint32_t a,std::uint32_t b=0,std::optional<std::uint64_t> object={});
+    bool receive_npc_motion_method_002d63e0(std::size_t actor,std::uint8_t selector,
+        std::uint32_t a,std::uint32_t b=0);
     bool deactivate(Word npc) override;
     // game::ResetNpc (00148600): nothing for a generator-spawned NPC (+3598);
     // otherwise Deactivate (+4c) and the reset host's destructor and rebuild
@@ -98,6 +137,10 @@ public:
     };
     using ResetHost = std::function<ResetActor(Word npc, std::size_t old_actor)>;
     void set_reset_host(ResetHost host) { reset_ = std::move(host); }
+    // Enclose old-controller deactivation, destruction, reconstruction and
+    // script-entry rebind in one synchronous ownership transaction.
+    using ResetTransaction = std::function<void(const std::function<void()>&)>;
+    void set_reset_transaction(ResetTransaction run) { reset_transaction_ = std::move(run); }
     std::function<void(std::size_t actor)> deactivate_global_net_;
     bool reset_npc(Word npc) override;
     // Checkpoint 132ln5h8 (the play's LAN remote human): the NPC's actor was
@@ -105,13 +148,39 @@ public:
     // script ID names it from now on, connected as the old one was.
     void replace_controller(Word npc, NpcAiController& controller);
     bool deactivate_actor(Word npc) override;
+    bool deactivate_for_object(Word npc,const GobjTarget& target) override;
+    void set_deactivate_object_network(std::function<std::int32_t(std::uint32_t)> owner,
+        std::function<bool(std::size_t,std::int32_t)> disable){
+        deactivate_object_owner_=std::move(owner);deactivate_object_disable_=std::move(disable);
+    }
+    bool receive_npc_deactivate_002d63e0(std::size_t actor,std::uint8_t selector,
+        std::uint32_t id,std::optional<std::uint64_t> object);
+    std::function<std::int32_t(std::uint32_t)> deactivate_object_owner_;
+    std::function<bool(std::size_t,std::int32_t)> deactivate_object_disable_;
     // 0014ad30 on the component; the radius check 0015a440 then reads
     // actor_closest_player_distance_squared(actor) (003ce850).
     void activate_by_radius(Word npc, float radius) override;
     void set_not_gasable(Word npc, bool value) override;
+    bool set_team(Word npc, std::int32_t value) override;
+    void set_team_mirror(std::function<void(std::size_t,std::int32_t)> mirror){team_mirror_=std::move(mirror);}
+    std::function<void(std::size_t,std::int32_t)> team_mirror_;
+    bool set_skill(Word npc, float value) override;
+    bool owner_method_002d63e0(Word npc,std::uint8_t selector,std::uint32_t a,std::uint32_t b=0) override;
+    void set_skill_net(std::function<void(std::size_t,float)> send){skill_net_=std::move(send);}
+    std::function<void(std::size_t,float)> skill_net_;
+    // Script-side cNetNPCMsgs_SendMessage for the three state setters. The
+    // original checks global g_IsMultiplayer, which can be set before an
+    // actor's damage/network host is installed during mission startup. Set
+    // this before scripts start. The callback sends (actor, selector, 4-byte
+    // boolean value); received selectors use the quiet controller helper.
+    using NpcStateMessageSink = std::function<void(std::size_t, std::uint8_t, std::uint32_t)>;
+    void set_npc_state_network(bool multiplayer, NpcStateMessageSink send) {
+        npc_state_multiplayer_ = multiplayer;
+        npc_state_message_sink_ = std::move(send);
+    }
     // The perception natives on the NPC's NpcAiController (false: its
     // perception link is not set; object nullopt = the player's actor).
-    bool add_awareness(Word npc, std::optional<Word> object) override;
+    bool add_awareness(Word npc, std::optional<Word> object,Word gobj_id) override;
     bool add_awareness_of_players(Word npc) override;
     bool set_target(Word npc, std::optional<Word> object) override;
     bool set_target_node(Word npc, std::int32_t node) override;
@@ -121,15 +190,18 @@ public:
     bool set_grenade_target(Word npc, const GobjTarget& target) override;
     bool resume_ai_targeting(Word npc) override;
     bool resume_ai_mode(Word npc) override;
+    bool set_mode(Word npc,std::uint32_t mode) override;
+    bool set_travel_speed(Word npc,float value) override;
+    std::optional<float> set_firing_threshold(Word npc,float value) override;
     bool look_around(Word npc) override;
     bool stop_and_look_around(Word npc) override;
     bool request_action(Word npc, std::uint8_t action) override;
-    bool request_facial(Word npc, std::optional<Word> object, float duration) override;
+    bool request_facial(Word npc, std::optional<Word> object, Word gobj_id,float duration) override;
     bool request_facial_node(Word npc, std::int32_t node, float duration) override;
     bool request_facial_object(Word npc, Word object, float duration) override;
     bool request_facial_hotbox(Word npc, Word box, float duration) override;
     bool request_facial_sound(Word npc, Word sound, float duration) override;
-    bool request_look_at(Word npc, std::optional<Word> object, float duration) override;
+    bool request_look_at(Word npc, std::optional<Word> object, Word gobj_id,float duration) override;
     bool request_look_at_node(Word npc, std::int32_t node, float duration) override;
     bool request_look_at_object(Word npc, Word object, float duration) override;
     bool request_look_at_hotbox(Word npc, Word box, float duration) override;
@@ -265,6 +337,28 @@ public:
     // dead object). Unset: single player (the actor's +5c(1)).
     void set_activate_net(std::function<void(std::size_t actor, std::optional<Word> gobj)> net) { activate_net_ = std::move(net); }
     void activate_gobj(Word npc, std::optional<Word> gobj) override;
+    // 134lt17: a type-1/6/7 hotbox's EnableMsg / DisableMsg to an NPC in a network game (005721c8 set). The box event's
+    // message carries +24 = 003fb340 of its occupant (cHotbox_HandleEnter 00172400 at 00172450..00172460 always;
+    // cHotbox_HandleExit 00171ed0's multiplayer branch at 00171f70..00171f90 / 001720c8..001720e8), the load loop's -1
+    // (00172ae0 at 001731d4). cHuman_HandleMessage 001b3b60 then takes the multiplayer branches (unless the script filter
+    // took it): +24 < 0 does nothing; FindPlayer looks, on the host only (005721c0), for cNetObj_GetPlayer(i) whose owner
+    // is +24. EnableMsg: cGOBJ::Enable 0015bf80 (+2c = 1), then with a player found and the controller's +44
+    // (cNPC_WantsToBeActive 00157a40) cNPC_Activate_cGOBJP 00157800 with that player. DisableMsg: with a player found,
+    // cNPC_Deactivate_cGOBJP 001573d0: +141 bit 7 returns; otherwise its +c4 cNPC_DeactivateLocal 001577b0 with the
+    // player's slot (SetEnabled(slot, 0); nothing left enabled: +c0 cNPC_DeactivateGlobal 00157510 = deactivate_anonymous).
+    // So one player leaving the box only clears its own enabled bit while another player still has the NPC enabled.
+    struct LinkNet {
+        // 003fb340 of the occupant's +c (nullopt: this console's player).
+        std::function<std::int32_t(std::optional<std::uint32_t> occupant)> client_24;
+        bool host = false;   // 005721c0
+        // 00157800 on the NPC's block with cNetObj_GetPlayer(slot) as the GOBJ.
+        std::function<void(std::size_t actor, std::int32_t slot)> activate_player;
+        // 001577b0 on the NPC's block: SetEnabled(slot, 0); true when GetEnabled(-1) is then 0.
+        std::function<bool(std::size_t actor, std::int32_t slot)> deactivate_local;
+        std::function<std::optional<std::int32_t>(std::int32_t slot)> player_owner;
+    };
+    void set_link_net(LinkNet net);
+    SoloActorFrame::LinkMessageEvent::Effect receive_link_net(Word npc, bool enable, std::int32_t client_24);
     std::size_t actor_of(Word npc) const;
     NpcAiController& controller(Word npc);
 
@@ -274,16 +368,33 @@ private:
         NpcAiController* controller{};
     };
     void connect_one(Word npc, const Entry& e);
+    bool deactivate_gobj_001573d0(Word npc,const Entry& e,std::optional<Word> id,bool npc_target);
     const Entry& entry(Word npc) const;
     std::uint64_t actor_handle(std::optional<Word> npc) const;
     // 003cc820 (identity) of a script GOBJ argument as the NPC's perception
     // names it.
+    std::uint32_t ai_object_gobj_id(const Entry& e, const AiObject& object) const;
     std::uint64_t ai_object_handle(const Entry& e, const AiObject& object, const char* native) const;
     ActorWorld& world_;
     NpcAiSystem& system_;
     std::size_t player_actor_;
     NetworkPlayers network_players_;                                                       // 134lt14
+    bool npc_method_multiplayer_{},npc_method_session_host_{};
+    NpcMethodSend npc_method_send_;
+    NpcOwnerMethodSend npc_owner_method_send_;
+    NpcLookMethodSend npc_look_method_send_;
+    std::function<std::uint32_t(std::size_t)> actor_gobj_id_;
+    bool path_method_local(const Entry& e) const;
+    void path_method_send(const Entry& e,std::uint8_t selector,std::uint32_t a,std::uint32_t b=0) const;
+    bool kill_local(std::size_t actor);
+    void set_hit_points_local(std::size_t actor,std::int32_t hp);
+    bool owner_motion_method(Word npc,std::uint8_t selector,std::uint32_t a=0,std::uint32_t b=0);
+    bool path_region_method(Word npc,std::uint8_t selector,std::int32_t node);
+    bool request_look_target(Word npc,bool look,std::uint64_t object,Word gobj_id,float duration);
+    bool npc_state_multiplayer_{};                                                         // 005721c8 global gate
+    NpcStateMessageSink npc_state_message_sink_;                                          // 0014a890 / 0014ac90 / 0014a810
     std::function<void(std::size_t actor, std::optional<Word> gobj)> activate_net_;        // 134lt14
+    std::optional<LinkNet> link_net_;                                                      // 134lt17
     std::map<Word, Entry> npcs_;
     MissionScriptHost* host_{};
     std::int32_t port_overlay_first_{-1};
@@ -291,6 +402,7 @@ private:
     DamageHost damage_;
     OtherLinkReceiver other_link_receiver_;
     OtherTriggerReceiver other_trigger_receiver_;
+    ActorGobjLookup actor_gobj_lookup_;
     std::function<std::optional<Word>(std::uint64_t)> other_source_;
     std::function<bool(std::uint64_t)> unnamed_source_;
     std::function<std::optional<std::uint64_t>(Word)> object_handle_;
@@ -299,6 +411,7 @@ private:
     InteractTrigger interact_trigger_;
     InteractCode interact_code_;
     ResetHost reset_;
+    ResetTransaction reset_transaction_;
 };
 
 }

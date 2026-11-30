@@ -18,6 +18,27 @@
 #include <type_traits>
 
 namespace omega {
+std::optional<NpcAiSend> npc_remote_look_action_002d63e0(std::uint32_t a,std::uint32_t b,std::uint32_t c,
+    const std::function<bool(std::int32_t id)>& object_present){
+    NpcAiSend action;
+    action.kind=NpcAiSend::Kind::action;
+    action.transport=0;                         // QueueMessage(..., actor, 0)
+    action.action=0x3d;
+    if(a==0){
+        action.action_kind=1;                   // D_0048C420 is byte zero
+        action.word_2c=0;
+    }else if(b==0){
+        const auto id=std::bit_cast<std::int32_t>(a);
+        if(!object_present)throw std::runtime_error("002d63e0: selector 0x0e needs the live GOBJ lookup");
+        if(!object_present(id))return std::nullopt;
+        action.action_kind=5;
+        action.word_2c=id;
+    }else{
+        action.action_kind=4;
+        action.point={std::bit_cast<float>(a),std::bit_cast<float>(b),std::bit_cast<float>(c),1.0F};
+    }
+    return action;
+}
 namespace {
 bool dying_or_dead(std::uint8_t life){return life==2||life==3;}
 // PORT-ONLY diagnostic (134lt15): OMEGA_NPC_REMOTE_TRACE=N prints the remote controller's 002d5160 inputs every N
@@ -153,9 +174,9 @@ void NpcAiController::fresh_component(){
     perception_=NpcPerception{};
     port_route_event_.reset();
 }
-void NpcAiController::destroy_component(SoloActorSimulation& actor){
+void NpcAiController::destroy_component(SoloActorSimulation& actor,const std::function<void()>& generator_cleanup){
     // 00158550 with the actor's +2d cleared by 001ae450: 00157ad0's body for an active AI, else 00163c50; then
-    // 0042df20 (PORT-ONLY: nothing to release) and the path follower's route buffer.
+    // 0042df20 for a generated body and the path follower's route buffer.
     if(!component_.inactive_159){
         if(remote_)remote_deactivate(actor,true);                              // 002d5fa0: +150 = -1, virtual +4c
         else{
@@ -169,6 +190,12 @@ void NpcAiController::destroy_component(SoloActorSimulation& actor){
         }
     }
     if(system_.routes)npc_route_release(*system_.routes,route_client_->id);   // 00163c50
+    // A deferred delete supplies its retained-lifetime service explicitly. Do not also call
+    // the ordinary role-swap service; both occupy the same original destructor callsite.
+    if(generator_spawned()){
+        if(generator_cleanup)generator_cleanup();
+        else if(generator_controller_cleanup_)generator_controller_cleanup_();
+    } //00158550 +7c gate,0042df20 before child buffers
     release_npc_route_buffer(component_.path);
 }
 void NpcAiController::set_remote(SoloActorSimulation& actor){
@@ -191,7 +218,7 @@ void NpcAiController::set_remote(SoloActorSimulation& actor){
     actor.set_byte_14(0);                                                      // 132ln5h14c: another console owns it (+14 0)
     if(actor.eligible())remote_activate(actor);                                // virtual +48 = 002d40a0
 }
-void NpcAiController::make_fresh_ai(SoloActorSimulation& actor){
+void NpcAiController::make_fresh_ai(SoloActorSimulation& actor,bool activate){
     if(!remote_)return;                                                        // 001b3d98: virtual +88 == 1
     route_actor_=&actor;
     // 00158800 / 001588d0 -> 00158bc0: the constructor's draw, then 001ae450 destroys the remote (002d5fa0).
@@ -202,7 +229,7 @@ void NpcAiController::make_fresh_ai(SoloActorSimulation& actor){
     fresh_component();
     aggressiveness_6c_=0.25F+0.5F*(r/2147483648.0F);
     component_.aggressiveness_6c=aggressiveness_6c_;
-    if(actor.eligible())activated(actor);                                      // virtual +48 = 00157df0
+    if(activate&&actor.eligible())activated(actor);                            // virtual +48 = 00157df0
 }
 void NpcAiController::remote_deactivate(SoloActorSimulation& actor,bool destructor){
     auto& c=component_;
@@ -283,18 +310,34 @@ bool NpcAiController::remote_net_path_002d4ff0(SoloActorSimulation& actor,std::i
     auto& c=component_;auto& r=*remote_;
     route_actor_=&actor;
     r.node_20c=first_30;                                                       // +20c = +30
-    if(!system_.routes)throw std::runtime_error("NPC AI: 002d4ff0's route request 0015f9b0 needs the route manager");
     if(!point_34){
+        if(!system_.routes)throw std::runtime_error("NPC AI: 002d4ff0's route request 0015f9b0 needs the route manager");
         npc_route_request_15f9b0(*system_.routes,c.path,route_client_,last_2c,r.node_20c,nullptr);
     }else{
         r.point_1f0={point[0],point[1],point[2],1.0F};                         // 002d79a0: +38..+40, w = 1
-        if(r.node_20c>=0)npc_route_request_15f9b0(*system_.routes,c.path,route_client_,last_2c,r.node_20c,&r.point_1f0);
+        if(r.node_20c>=0){
+            if(!system_.routes)throw std::runtime_error("NPC AI: 002d4ff0's route request 0015f9b0 needs the route manager");
+            npc_route_request_15f9b0(*system_.routes,c.path,route_client_,last_2c,r.node_20c,&r.point_1f0);
+        }
         else{
             auto h=host(actor);
             npc_follow_point(c.path,graph_,r.point_1f0,npc_path_host(h));      // 0015fbd0(+1b0, +1f0, +5c)
         }
     }
     if(!actor.eligible())r.flags_214=static_cast<std::uint8_t>(r.flags_214|0x02U);   // b2D && b2C && !b2E
+    return true;
+}
+bool NpcAiController::remote_node_reached_002d3ff0(std::int32_t id){
+    if(!remote_)return false;
+    graph_.node(id);                                                            // cAIPathData_GetNode(id)
+    remote_->node_208=id;                                                       // +208 = id
+    remote_->node_1e8=id;                                                       // +1e8 = the node
+    return true;
+}
+bool NpcAiController::remote_node_210_0026fa90(std::int32_t node){
+    if(!remote_)return false;                                                   // +58's virtual +5c: 0
+    if(node>=0)graph_.node(node);                                               // cAIPathData_GetNode(id)
+    remote_->node_210=node<0?-1:node;                                           // +210 (null: -1)
     return true;
 }
 bool NpcAiController::remote_node_in_active_terrain(SoloActorSimulation& actor){
@@ -354,8 +397,10 @@ void NpcAiController::remote_update(SoloActorSimulation& actor,float dt){
         if(!combat_.aim)throw std::runtime_error("NPC AI: the remote NPC's aim 0022f5b0 needs the combat link (NpcCombatLink::aim)");
         combat_.aim(aim,script_active_weapon(),link->subtarget_c,c.skill_38);
     }
+    const auto net_motion=remote_link_.motion();                               // 0014bff0 mode 0: m_NetHuman->rotZ
     h.remote=NpcAiHost::RemoteVirtuals{remote_->speed_200,link?link->aiming_20:false,
-        link?RootVector{link->point_10[0],link->point_10[1],link->point_10[2],1.0F}:RootVector{0.0F,0.0F,0.0F,1.0F}};
+        link?RootVector{link->point_10[0],link->point_10[1],link->point_10[2],1.0F}:RootVector{0.0F,0.0F,0.0F,1.0F},
+        net_motion?net_motion->heading_40:0.0F};
     if(dying_or_dead(life)){remote_dead(actor,h);return;}                     // 002d5b58
     if(!combat_.inventory||!combat_.database)
         throw std::runtime_error("NPC AI: the remote NPC's update 002d5160 reads the inventory +3524 (NpcCombatLink::inventory)");
@@ -510,10 +555,8 @@ template<class T> void transfer_load(const NpcTransferBytes& b,std::size_t off,T
     std::memcpy(&v,b.data()+off,sizeof v);
 }
 void transfer_zero(NpcTransferBytes& b,std::size_t off,std::size_t n){std::memset(b.data()+off,0,n);}
-// The component's fields at their cNetworkTransferNpc offsets: cNpcTransfer (controller +60 at +000), cAiTransfer
-// (controller +44 at +0f0), the cAITarget's flag byte +20 (component perception_flags_20 at +130) and
-// cPathNavigatorTransfer (the follower +1b0 at +140).
-template<class F> void transfer_component_fields(NpcAiComponent& c,F&& f){
+// The raw controller ranges; target callbacks precede the separate navigator copy.
+template<class F> void transfer_controller_fields(NpcAiComponent& c,F&& f){
     f(0x000,c.travel_speed_60);f(0x004,c.speed_priority_64);f(0x008,c.flags_68);f(0x00c,c.aggressiveness_6c);
     f(0x010,c.query_70);f(0x014,c.query_74);f(0x018,c.firing_threshold_78);f(0x01c,c.stop_timer_7c);
     f(0x020,c.look_timer_80);f(0x024,c.field_84);f(0x028,c.field_88);f(0x02c,c.fire_delay_8c);
@@ -523,23 +566,31 @@ template<class F> void transfer_component_fields(NpcAiComponent& c,F&& f){
     for(std::size_t i=0;i<c.allowed_regions_bc.size();++i)f(0x05c+4*i,c.allowed_regions_bc[i]);   // +bc..+df
     f(0x080,c.firing_node_e0);f(0x084,c.cover_node_e4);f(0x088,c.timer_e8);f(0x08c,c.mode_counter_ec);
     f(0x090,c.carry_node_f0);f(0x094,c.object_f4);
+    f(0x098,c.transfer_padding_f8);
     f(0x0a0,c.follow_100);f(0x0a4,c.follow_104);f(0x0a8,c.follow_108);f(0x0ac,c.follow_10c);
     f(0x0b0,c.pending_tag_110);f(0x0b2,c.pending_mode_112);f(0x0b4,c.action_114);f(0x0b8,c.fire_priority_118);
     f(0x0bc,c.subtarget_11c);f(0x0c0,c.draw_priority_120);f(0x0c4,c.flags_124);f(0x0c8,c.timer_128);
     f(0x0cc,c.force_item_12c);f(0x0d0,c.force_count_130);f(0x0d4,c.force_delay_134);f(0x0d8,c.pending_node_138);
     f(0x0dc,c.state_13c);f(0x0dd,c.draw_13d);f(0x0de,c.byte_13e);f(0x0df,c.byte_13f);f(0x0e0,c.byte_140);
-    f(0x0e1,c.flags_141);
-    f(0x0f0,c.mode_44);f(0x0f4,c.requested_48);f(0x0f8,c.priority_4c);f(0x0fc,c.pending_50);f(0x100,c.team_54);
-    f(0x130,c.perception_flags_20);
-    auto& pf=c.path;
-    for(std::size_t i=0;i<4;++i){f(0x140+4*i,pf.target_00[i]);f(0x150+4*i,pf.direction_10[i]);f(0x160+4*i,pf.saved_20[i]);}
+    f(0x0e1,c.flags_141);f(0x0e2,c.transfer_padding_142);f(0x0e4,c.report_to_hit_threshold_144);
+    f(0x0e8,c.transfer_padding_148);
+    f(0x0f0,c.mode_44);f(0x0f4,c.requested_48);f(0x0f8,c.priority_4c);f(0x0fc,c.pending_50);
+    f(0x0fd,c.transfer_padding_51);f(0x100,c.team_54);
+}
+template<class F> void transfer_navigator_fields(NpcPathFollower& pf,F&& f){
+    for(std::size_t i=0;i<4;++i){
+        f(0x140+4*i,pf.target_00[i]);f(0x150+4*i,pf.direction_10[i]);
+        f(0x160+4*i,pf.saved_20[i]);f(0x170+4*i,pf.save_destination_30[i]);
+    }
     f(0x180,pf.remaining_40);f(0x184,pf.segment_44);f(0x188,pf.index_48);f(0x18c,pf.hold_4c);f(0x190,pf.current_50);
     f(0x194,pf.previous_54);f(0x198,pf.field_58);f(0x19c,pf.destination_5c);f(0x1a0,pf.flags_60);
+    f(0x1a1,pf.transfer_padding_61);
 }
-// The cAITarget's first 0x30 bytes (but +20, the component's) at +110.
-template<class P,class F> void transfer_perception_fields(P& p,F&& f){
+// The cAITarget's first 0x30 bytes at +110.
+template<class P,class F> void transfer_perception_fields(NpcAiComponent& c,P& p,F&& f){
     for(std::size_t i=0;i<4;++i)f(0x110+4*i,p.last_known_00[i]);
-    f(0x120,p.radius_10);f(0x124,p.half_angle_14);f(0x128,p.region_18);f(0x12c,p.priority_1c);f(0x131,p.flags_21);
+    f(0x120,p.radius_10);f(0x124,p.half_angle_14);f(0x128,p.region_18);f(0x12c,p.priority_1c);
+    f(0x130,c.perception_flags_20);f(0x131,p.flags_21);f(0x132,p.transfer_padding_22);
 }
 // A cTargetAwareness (0x40; +0 the handle's object, +4 its ID) relative to its slot.
 template<class R,class F> void transfer_record_fields(R& r,F&& f){
@@ -557,11 +608,8 @@ void transfer_construct_path(NpcPathFollower& pf){
 }
 
 void npc_transfer_get_00148b50(NpcTransferBytes& out,NpcAiComponent& c,const NpcPerception& p,const NpcTransferLink& link){
-    // The quadword copies (controller +60 0xf0, +44 0x14, cAITarget 0x30, the follower 0x70) also move the padding
-    // the port does not model; it is packed as zero.
-    transfer_zero(out,0x000,0xf0);transfer_zero(out,0x0f0,0x14);transfer_zero(out,0x110,0x30);transfer_zero(out,0x140,0x70);
-    transfer_component_fields(c,[&](std::size_t off,const auto& v){transfer_store(out,off,v);});
-    transfer_perception_fields(p,[&](std::size_t off,const auto& v){transfer_store(out,off,v);});
+    transfer_controller_fields(c,[&](std::size_t off,const auto& v){transfer_store(out,off,v);});
+    transfer_perception_fields(c,p,[&](std::size_t off,const auto& v){transfer_store(out,off,v);});
     // 0016ecc0: the target's ID (-1 when the handle is null or stale), then the first four awareness records.
     std::int32_t id=-1;
     if(p.target_40){
@@ -573,7 +621,6 @@ void npc_transfer_get_00148b50(NpcTransferBytes& out,NpcAiComponent& c,const Npc
         const std::size_t base=0x1e0+0x40*i;
         if(i<p.records.size()){
             const auto& r=p.records[i];
-            transfer_zero(out,base,0x40);
             transfer_store(out,base,static_cast<std::uint32_t>(r.object));   // PORT-ONLY: the handle's low word
             transfer_record_fields(r,[&](std::size_t off,const auto& v){transfer_store(out,base+off,v);});
         }else{
@@ -581,6 +628,7 @@ void npc_transfer_get_00148b50(NpcTransferBytes& out,NpcAiComponent& c,const Npc
         }
     }
     auto& pf=c.path;
+    transfer_navigator_fields(pf,[&](std::size_t off,const auto& v){transfer_store(out,off,v);});
     if(!pf.route_74)transfer_construct_path(pf);
     // 00161610 cPathTransfer::Get.
     const auto& b=*pf.route_74;
@@ -600,8 +648,8 @@ void npc_transfer_get_00148b50(NpcTransferBytes& out,NpcAiComponent& c,const Npc
 
 void npc_transfer_put_001489d0(const NpcTransferBytes& in,NpcAiComponent& c,NpcPerception& p,const NpcTransferLink& link,
     NpcRouteManager* routes){
-    transfer_component_fields(c,[&](std::size_t off,auto& v){transfer_load(in,off,v);});
-    transfer_perception_fields(p,[&](std::size_t off,auto& v){transfer_load(in,off,v);});
+    transfer_controller_fields(c,[&](std::size_t off,auto& v){transfer_load(in,off,v);});
+    transfer_perception_fields(c,p,[&](std::size_t off,auto& v){transfer_load(in,off,v);});
     const auto need_lookup=[&]{
         if(!link.lookup)throw std::runtime_error("NPC transfer: 0016e890 looks objects up by ID (0040c540; NpcTransferLink::lookup)");
     };
@@ -631,8 +679,9 @@ void npc_transfer_put_001489d0(const NpcTransferBytes& in,NpcAiComponent& c,NpcP
         r.object=o;r.id_4=rid;                                                 // Set(&e->h, o)
         p.records.insert(p.records.begin(),r);                                 // push_front
     }
-    // 001613e0 is in transfer_component_fields; then the cPath and 001614c0.
+    // 001613e0 follows the target's lookup/allocation callbacks, then the cPath and 001614c0.
     auto& pf=c.path;
+    transfer_navigator_fields(pf,[&](std::size_t off,auto& v){transfer_load(in,off,v);});
     if(!pf.route_74)transfer_construct_path(pf);
     auto& b=*pf.route_74;
     RootVector point{};
@@ -641,6 +690,7 @@ void npc_transfer_put_001489d0(const NpcTransferBytes& in,NpcAiComponent& c,NpcP
     transfer_load(in,0x1c0,b.destination_10);
     transfer_load(in,0x1c4,b.start_14);
     transfer_load(in,0x1c8,b.end_18);
+    transfer_load(in,0x1cc,b.transfer_padding_1c);
     if(!b.array_20){b.array_20=true;b.nodes.clear();}                          // cMemMan_Allocate(+24 * 4)
     if(b.start_14>=0){
         if(!routes)throw std::runtime_error("NPC transfer: 001614c0 restores the route (0015f3d0) without the route manager");
@@ -664,7 +714,10 @@ void NpcAiController::convert_to_npc_002d5ee0(SoloActorSimulation& actor,const N
     if(!remote_)throw std::runtime_error("NPC AI: cNetNPC_ConvertToNpc 002d5ee0 outside the remote NPC controller");
     auto& think=system_.think_list;                                            // 0015ad70(actor)
     for(auto i=think.begin();i!=think.end();){if(i->actor_id==actor_id_)i=think.erase(i);else ++i;}
-    make_fresh_ai(actor);                                                      // cHuman_CreateGobjController(a, 2, ..)
+    // 134lt18: cHuman_CreateGobjController(a, 2, ..) does not Activate the new cNPC; 00148cd0 below runs its +48 (00157df0)
+    // once, with +5c = the actor present, so a present NPC posts no AIActivatedMsg (cAI_Activate 0016f1c0 tests +5c) and
+    // its script's AIActivatedMsg handler does not run again on the new owner.
+    make_fresh_ai(actor,false);
     actor.set_byte_14(1);                                                      // +30 -> +14 = 1
     apply_copy_00148cd0(actor,in);
 }

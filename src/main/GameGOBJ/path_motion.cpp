@@ -47,6 +47,20 @@ std::array<float,9> quaternion_basis(const std::array<float,4>& q) {
 }
 
 PathMotion::PathMotion(const PopulationObject& object) : pose_(object) {
+    local_storage_=std::make_shared<std::array<std::uint32_t,3>>(
+        std::array<std::uint32_t,3>{0,1,0xffffffffU});
+    PathedStorage storage;
+    storage.read_word=[weak=std::weak_ptr(local_storage_)](std::uint32_t offset){
+        if(offset>8||offset%4)throw std::runtime_error("Pathed local block: invalid word offset");
+        const auto words=weak.lock();if(!words)throw std::runtime_error("Pathed local block already released");
+        return words->at(offset/4);
+    };
+    storage.write_word=[weak=std::weak_ptr(local_storage_)](std::uint32_t offset,std::uint32_t value){
+        if(offset>8||offset%4)throw std::runtime_error("Pathed local block: invalid word offset");
+        const auto words=weak.lock();if(!words)throw std::runtime_error("Pathed local block already released");
+        words->at(offset/4)=value;
+    };
+    storage_=std::move(storage);
     const auto& motion = object.motion;
     if (!std::isfinite(object.position.x) || !std::isfinite(object.position.y) || !std::isfinite(object.position.z))
         throw std::runtime_error("Nonfinite stored object position");
@@ -88,6 +102,36 @@ PathMotion::PathMotion(const PopulationObject& object) : pose_(object) {
     if (!motion.points.empty()) lengths_.push_back(0.F);
 }
 
+void PathMotion::read_shared() const {
+    if(!storage_)throw std::runtime_error("unhosted(0x00216c60): PathedGOBJ dereferences null +d0");
+    for(std::uint32_t i=0;i<3;++i)shared_snapshot_[i]=storage_->read_word(i*4);
+    state_.index=std::bit_cast<std::int32_t>(shared_snapshot_[0]);
+    state_.direction=std::bit_cast<std::int32_t>(shared_snapshot_[1]);
+    state_.replicated_stop_target=std::bit_cast<std::int32_t>(shared_snapshot_[2]);
+}
+void PathMotion::write_shared(){
+    if(!storage_)throw std::runtime_error("PathedGOBJ write through null +d0");
+    const std::array<std::uint32_t,3> words{static_cast<std::uint32_t>(state_.index),
+        static_cast<std::uint32_t>(state_.direction),static_cast<std::uint32_t>(state_.replicated_stop_target)};
+    for(std::uint32_t i=0;i<3;++i)if(words[i]!=shared_snapshot_[i])storage_->write_word(i*4,words[i]);
+    shared_snapshot_=words;
+}
+void PathMotion::release_local_storage(){
+    if(!storage_||storage_->network_handle)throw std::runtime_error("PathedGOBJ local release without a local attachment");
+    local_storage_.reset();
+}
+void PathMotion::attach_storage(std::optional<PathedStorage> storage){
+    if(storage&&(!storage->read_word||!storage->write_word))throw std::runtime_error("PathedGOBJ incomplete storage accessor");
+    storage_=std::move(storage);
+}
+void PathMotion::network_host_attached(){
+    read_shared();
+    if(state_.stop_target!=state_.replicated_stop_target){
+        state_.stop_target=state_.replicated_stop_target;
+        state_.stopped=false;
+    }
+}
+
 void PathMotion::notice(const char* kind, int waypoint) { events_.push_back({kind,waypoint}); }
 void PathMotion::trigger() {
     events_.clear(); state_.stopped=false; notice("moving"); state_.progress=0;
@@ -98,26 +142,36 @@ void PathMotion::prepare_trigger() {
 void PathMotion::reset_path() {
     if (pose_.motion.points.empty()) throw std::runtime_error("Reset of an empty path is unsupported");
     events_.clear(); publish(0,0,0,true);
+    read_shared();
     state_.direction=1; state_.index=0; state_.progress=0;
+    write_shared();
 }
 void PathMotion::stop() {
     events_.clear();
-    if (!state_.stopped) state_.stop_target=state_.replicated_stop_target=state_.index+state_.direction;
+    if (!state_.stopped){read_shared();state_.stop_target=state_.replicated_stop_target=state_.index+state_.direction;write_shared();}
 }
 void PathMotion::seek(int index) {
     events_.clear();
-    if (index<0 || index>=static_cast<int>(pose_.motion.points.size()) || index==state_.index) return;
+    if (index<0 || index>=static_cast<int>(pose_.motion.points.size())) return;
+    read_shared();
+    if(index==state_.index)return;
     state_.progress=0; state_.direction=index>state_.index ? 1 : -1;
     state_.stop_target=state_.replicated_stop_target=index; state_.stopped=false;
+    write_shared();
     notice("moving",index);
 }
 void PathMotion::replicated_seek(int index) {
     events_.clear();
-    if (index>=0 && index<=static_cast<int>(pose_.motion.points.size())-1 && state_.index!=index) {
+    if (index>=0 && index<=static_cast<int>(pose_.motion.points.size())-1) {
+      read_shared();
+      if(state_.index!=index){
+        state_.progress=0;
         state_.direction=state_.index<index ? 1 : -1;
         state_.stop_target=state_.replicated_stop_target=index;
         state_.stopped=false;
+        write_shared();
         notice("moving",index);
+      }
     }
     state_.stopped=false;
     notice("moving",0);
@@ -128,7 +182,9 @@ void PathMotion::set_speed(float speed) {
 void PathMotion::restore_state(const MotionState& state) {
     if (!std::isfinite(state.speed) || !std::isfinite(state.progress) || !std::isfinite(state.delay))
         throw std::runtime_error("Nonfinite restored motion state");
+    read_shared();
     events_.clear(); state_=state;
+    write_shared();
 }
 
 // 00218ea0: unparented, the point itself (00218fd0); parented (+6c), the point
@@ -194,6 +250,7 @@ void PathMotion::tick(float timestep) {
         // reference; the host answers this event. Then the motion continues.
         notice("delay_end");
     }
+    read_shared();
     const int n=static_cast<int>(pose_.motion.points.size());
     const auto clamp=[n](int i) { return std::clamp(i,0,n-1); };
     float length;
@@ -211,15 +268,17 @@ void PathMotion::tick(float timestep) {
     s.progress=progress;
     if (progress!=1.F) {
         // 00217fd8: the lerp of the two points, 00218c80(to, from, progress), vt+94.
+        write_shared();
         publish(clamp(s.index),clamp(s.index+s.direction),progress,false);
         return;
     }
-    s.index+=s.direction; notice("waypoint",s.index);
+    s.index+=s.direction; write_shared(); notice("waypoint",s.index);
     if (s.index==s.stop_target) {
         // 002170a8: the +cc point and rotation through vt+ac.
         const int c=clamp(s.stop_target);
         publish_endpoint(c,c); s.stopped=true; notice("stopped",s.index);
         s.stop_target=-1; s.progress=0;
+        write_shared();
         return;
     }
     s.progress=0;
@@ -230,6 +289,7 @@ void PathMotion::tick(float timestep) {
             // index n - 1, then the endpoint through vt+ac.
             s.stopped=true; notice("stopped",s.index);
             s.delay=0; s.direction=-1; s.index=n-1;
+            write_shared();
             publish_endpoint(s.index,rotation);
         } else if (s.index<=0) {
             // 00217688: point and rotation 0 through vt+ac, stopped, PathedNotice
@@ -238,6 +298,7 @@ void PathMotion::tick(float timestep) {
             s.delay=0; s.direction=1; s.index=0;
         }
         // An intermediate arrival publishes nothing (00217680).
+        write_shared();
         return;
     }
     // Mode 3 (00217b88).
@@ -251,6 +312,7 @@ void PathMotion::tick(float timestep) {
         publish_endpoint(0,0); s.stopped=true; notice("stopped",s.index);
         s.progress=1.F; s.delay=0; s.direction=1; s.index=0;
     }
+    write_shared();
 }
 
 void write_motion_state(std::ostream& out, const PathMotion& motion) {

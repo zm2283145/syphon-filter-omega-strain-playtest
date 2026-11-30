@@ -12,7 +12,9 @@ bool OnlineClient::connect(const std::string& host_port, std::string* error, int
         if (error) *error = "bad server address '" + host_port + "'";
         return false;
     }
+    if (net_tracing()) net_trace("resolving " + hp->first);
     const auto ip = resolve_ipv4(hp->first);
+    if (net_tracing()) net_trace(ip ? "resolved " + hp->first : "cannot resolve " + hp->first);
     if (!ip) {
         if (error) *error = "cannot resolve '" + hp->first + "'";
         return false;
@@ -40,6 +42,7 @@ void OnlineClient::hello(Platform platform, std::uint32_t build, std::uint32_t c
     h.platform = platform;
     h.build = build;
     h.caps = caps;
+    h.os = std::string(this_platform_os());  // PORT-ONLY (134web1): the build's own system, filled per target
     send_ext(ext::Hello, encode_hello(h));
 }
 

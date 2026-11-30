@@ -53,8 +53,11 @@ public:
     // then the reference check.
     bool start_level();
 
-    // Engine (game::) variables are host cells; scripts link to them by name.
-    void define_engine_variable(const std::string& name, Value value);
+    // Engine cells retain registration order and an optional canonical type key.
+    // Omitted metadata preserves legacy/custom host behavior; never infer a
+    // type from Word storage because float cells use that representation too.
+    void define_engine_variable(const std::string& name, Value value,
+                                std::optional<std::string> type_key = std::nullopt);
     const Value& engine_variable(const std::string& name) const;
 
     // Calls the unique definition with this name and arity among the modules.
@@ -75,7 +78,8 @@ public:
         std::size_t word{};
     };
     std::optional<NativeCallSite> native_call_site(const Script& script) const;
-    // A group's entries in order; nullopt is a null object.
+    // Stored entries in order: runtime ID words or context-owned handles;
+    // nullopt is a null object. Get resolves runtime IDs through the host.
     const std::vector<std::optional<Value>>& group_members(const Value& group);
     // 003d9f40(00555070, object): for every Group in creation order (the
     // interpreter's vector +4e4c, count +4e50, data +4e54, filled by 003de280),
@@ -123,6 +127,9 @@ public:
     // 003e1aa0 after the projection: pass 0 then pass 1 (always both); true
     // when any handler was selected. Handler return values are discarded.
     bool dispatch(const Receiver& receiver, const Value& message, const std::string& message_type);
+    // 003e1aa0 reprojects the target before each pass, even when pass 0 handled the message.
+    bool dispatch_resolved(const std::function<Receiver()>& resolve, const Value& message,
+                           const std::string& message_type);
 
     // A delivered message: its script type and the answers its getter natives
     // give, by native name (HotboxMsg: Action = byte +0x24, Who = actor +0x30,
@@ -135,6 +142,7 @@ public:
     // (the original deletes the message after 003e1aa0); a getter called on an
     // expired handle throws.
     bool deliver(const Receiver& receiver, Message message);
+    bool deliver_resolved(const std::function<Receiver()>& resolve, Message message);
 
     static constexpr ObjectHandle interpreter{ObjectHandle::Kind::script_interpreter, 0};
 
@@ -154,6 +162,12 @@ private:
         std::deque<std::pair<std::string, Value>> cells;
     };
 
+    struct VariableRegistration {
+        Module* module{}; // null selects an engine cell
+        std::size_t index{};
+        std::optional<std::string> engine_type;
+    };
+    std::vector<VariableRegistration> variable_registrations_;
     Host& natives_;
     Loader loader_;
     std::uint64_t step_limit_;
@@ -164,8 +178,8 @@ private:
     std::vector<std::string> log_;
     std::vector<std::string> skipped_;
     // Groups made by opcode 63, owned by the context like the original's list
-    // at interpreter+0x4e4c. Entries are object identities; nullopt is the
-    // null object's ID (-1).
+    // at interpreter+0x4e4c. Runtime entries hold ID words, not generation
+    // snapshots; context-owned objects keep their handles. nullopt is ID -1.
     std::deque<std::vector<std::optional<Value>>> groups_;
     // Arrays made by game::CreateArray (002689f0): fixed capacity of floats
     // and a live count, kept on the context like the original's list at 004f83e0.
@@ -207,6 +221,7 @@ private:
     std::optional<Value> group_method(const std::string& name, std::vector<std::optional<Value>>& members,
                                       const std::vector<Value>& arguments);
     std::vector<std::optional<Value>>& group(const Value& value);
+    std::optional<Value> group_identity(const Value& value);
     bool node_list_native(const Script& script, const Function& function) const;
     std::optional<Value> call_node_list_native(const Function& function, const std::vector<Value>& arguments);
     const NodeList& node_list(const Value& value) const;
