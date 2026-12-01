@@ -53,7 +53,7 @@ struct NpcSenseObject {
     std::int32_t team{-1};                      // 003cc950: the controller's virtual +68, -1 without one
     std::uint8_t contact_158{};                 // AI: component +158
     std::int32_t region_5c{-1};                 // AI: path follower +5c
-    std::uint64_t aim_target{};                 // player: 003ea550, its +28/+2c handle resolved (0: none)
+    std::uint64_t aim_target{};                 // controller: 003ea550, its +28/+2c handle resolved (0: none)
     std::uint64_t ai_target{};                  // AI: its perception's target +40/+44 resolved (0: none)
     std::uint64_t lit_spot{};                   // 00199700 (actor class only; 0: no lit spot)
     RootVector lit_spot_position{};             // the spot's virtual +e4

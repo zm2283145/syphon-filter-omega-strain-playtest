@@ -3144,13 +3144,13 @@ NpcPerceptionLink CombatPlaySession::npc_perception_link(CombatPerceptionWorld w
             v.kind_5b0=floor;v.kind_580=floor;
             if(!self->config.team)fail("teams are not supplied");
             v.team=self->config.team(*a);                                               // 003cc950: controller +68
+            const auto& aim=self->combat->aim(*a);                                      // 003ea550, also read for AI controllers
+            if(aim.target_28){
+                const auto t=self->find_index(aim.target_28);
+                if(t&&self->actor_gobj_id(*t)==aim.target_id_2c)v.aim_target=aim.target_28;
+            }
             if(s.damage_controller().player_54||self->net_player(*a)){
                 v.controller=NpcSenseObject::Controller::player;
-                const auto& aim=self->combat->aim(*a);                                  // 003ea550
-                if(aim.target_28){
-                    const auto t=self->find_index(aim.target_28);
-                    if(t&&self->actor_gobj_id(*t)==aim.target_id_2c)v.aim_target=aim.target_28;
-                }
             }else{
                 v.controller=NpcSenseObject::Controller::ai;
                 const NpcAiController* c=world->controller(*a);
