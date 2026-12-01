@@ -1281,13 +1281,14 @@ struct CombatPlaySession::Impl {
         const auto life=world.actor(index(object)).life_state();
         return (life==2||life==3)?0:2;
     }
-    // Actor virtual +bc (00184af0): node 0049d020[3] = 9 of a present actor.
+    // Actor virtual +bc (00184af0): node 0049d020[3] = 9 of a present actor,
+    // otherwise its activation point +e0 (00133e00).
     // A GOB's (00153860) jumps to +e4 (003cd260), as does the lit spot's.
     RootVector eye_bc(std::uint64_t object) const{
         if(const auto s=spot_owner(object))return spot_position(*s);
         if(const auto g=gob(object))return g->eye;
         const auto& a=world.actor(index(object));
-        if(!a.eligible())fail("the eye +bc of an actor that is not present (+e0, 00133e00) is not hosted");
+        if(!a.eligible())return a.position_e0();
         return a.skeleton_node_world_position(9);
     }
     // 003cc8e0(a, b): a's controller +6c (IsEnemyTeam 0022f440) of b's team (+68).

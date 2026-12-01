@@ -119,24 +119,17 @@ NpcAiHost NpcAiController::host(SoloActorSimulation& actor){
     a.falling_dead_1d_1e=[p]{return ((p->actions().active_actions>>29)&3U)!=0;};
     a.land_dead=[p]{p->land_dead_ground_snap();};
     a.land_reset=[p]{p->land_reset_ground_snap();};
-    // Virtual +e0 (00133e00): the physical position plus +380 once the
-    // physical tail is initialized, else the component translation.
+    // Virtual +e0 (00133e00), including its component-lifetime branches.
     a.dying_ground_probe=[p]{
         if((p->control_history()[1]&2U)==0){
-            const auto& f=p->physical();
-            const RootVector base=f.tail.initialized?f.integrator.position:p->component();
-            RootVector e0{};for(std::size_t i=0;i<4;++i)e0[i]=base[i]+f.response.physical.offset_380[i];
-            if(trace_world_los(p->world(),{e0,{0.0F,0.0F,-100.0F,0.0F},0,0x40}))return true;   // 00148290
+            if(trace_world_los(p->world(),{p->position_e0(),{0.0F,0.0F,-100.0F,0.0F},0,0x40}))return true;   // 00148290
         }
         p->set_control_flags_3038(2U);
         return false;
     };
     a.secondary_3314=combat_.secondary;
     if(system_.actor_region)a.region_2fe0=[this,p]{
-        const auto& f=p->physical();
-        const RootVector base=f.tail.initialized?f.integrator.position:p->component();
-        RootVector e0{};for(std::size_t i=0;i<4;++i)e0[i]=base[i]+f.response.physical.offset_380[i];   // virtual +e0 (00133e00)
-        return system_.actor_region(p->handle(),e0);
+        return system_.actor_region(p->handle(),p->position_e0());
     };
     a.deliver=[p](const NpcAiSend& s){
         if(s.kind==NpcAiSend::Kind::navigation_request){p->receive_navigation_request(s.target,s.yaw,s.speed);return;}

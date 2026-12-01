@@ -2666,10 +2666,7 @@ void SoloActorSimulation::Impl::prevent_remote_terrain_fall(){
     bool grounded=false;
     if(dead){
         if((control_3030[1]&2U)==0){
-            const auto& p=frame_state.response.physical;
-            const RootVector base=frame_state.tail.initialized?frame_state.integrator.position:component;
-            RootVector origin{};for(std::size_t i=0;i<4;++i)origin[i]=base[i]+p.offset_380[i];
-            grounded=trace_world_los(world(),{origin,{0.0F,0.0F,-100.0F,0.0F},0,0x40,{handle,0}}).has_value();
+            grounded=trace_world_los(world(),{owner->position_e0(),{0.0F,0.0F,-100.0F,0.0F},0,0x40,{handle,0}}).has_value();
         }
         if(!grounded)control_3030[2]|=2U;
     }
@@ -3985,8 +3982,10 @@ RootVector SoloActorSimulation::published_position() const{
 RootVector SoloActorSimulation::model_centroid() const{return impl_->anchor_local;}
 RootVector SoloActorSimulation::position_e4() const{return impl_->position_e4();}
 RootVector SoloActorSimulation::position_e0() const{
+    if(!impl_->physical_present)return published_position();
     const auto& f=impl_->frame_state;
-    const RootVector base=f.tail.initialized?f.integrator.position:impl_->component;
+    const RootVector base=f.tail.initialized?f.integrator.position:
+        impl_->model?impl_->model->skeleton_node_world_position(0):impl_->component;
     RootVector out{};
     for(std::size_t i=0;i<4;++i)out[i]=base[i]+f.response.physical.offset_380[i];
     return out;

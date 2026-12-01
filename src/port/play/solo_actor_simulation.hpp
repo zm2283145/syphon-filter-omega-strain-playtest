@@ -1071,8 +1071,10 @@ public:
     // published_position() only while the centroid is (0,0,0,1). Throws
     // before the first physical publication.
     RootVector position_e4() const;
-    // Actor virtual +e0 (00133e00): physical +2f0 once the physical tail has
-    // run (else the component translation), plus physical +380.
+    // Actor virtual +e0 (00133e00): physical +2f0 after its first tail,
+    // else bone 0's world translation, plus physical +380. No physical:
+    // component translation. Model-free port simulations retain their
+    // component-translation substitute for bone 0.
     RootVector position_e0() const;
     // Actor virtual +88 (00184380): actor +2e80, the model context's bounds
     // +30/+40 (skeleton space) as the last world entry's 003a9220 stored them
