@@ -57,7 +57,7 @@ void update_weapon_inventory(WeaponInventory& inv,const WeaponDatabase& db,float
             inv.spinup_cc[h]=v<0.0F?0.0F:v;
         }
     }
-    if(discharge.player){
+    if(host.controller_player.value_or(discharge.player)){
         const auto value=weapon_carried_value(inv,db);
         if(value!=inv.selection_a4){
             inv.selection_a4=value;

@@ -52,6 +52,10 @@ Host::ScheduleCapture Host::schedule_capture(const Script&, Word) {
     throw std::runtime_error("Deferred object argument type is unsupported");
 }
 
+Host::ScheduledObject Host::clone_scheduled_object(const Value&) {
+    throw std::runtime_error("Deferred message clone is not hosted");
+}
+
 std::optional<Address> Host::external_member(const ScriptType& type, Word, const Value&) {
     throw std::runtime_error("Entity script member (003de680) of " + type.name + " is not hosted");
 }
@@ -264,8 +268,10 @@ Script parse_script(std::span<const std::uint8_t> bytes) {
         script.enums.push_back(std::move(type));
     }
     for (Word i = 0, count = reader.count(); i < count; ++i) {
-        reader.word();
-        reader.name();
+        ScriptSubscript subscript;
+        subscript.id = reader.word();
+        subscript.name = reader.name();
+        script.subscripts.push_back(std::move(subscript));
     }
     for (Word i = 0, count = reader.count(); i < count; ++i) {
         Variable variable;
@@ -882,6 +888,7 @@ std::optional<Value> Vm::execute(const Function& function, const std::vector<Val
                     throw std::runtime_error("Schedule argument count mismatch");
                 std::vector<Value> values;
                 std::vector<std::size_t> resolved;
+                std::vector<std::shared_ptr<void>> owned;
                 values.reserve(count);
                 bool refused = false;
                 for (const auto type : target.parameters) {
@@ -911,9 +918,18 @@ std::optional<Value> Vm::execute(const Function& function, const std::vector<Val
                             value = host_.object_to_id(value);
                             resolved.push_back(values.size());
                             break;
-                        case Host::ScheduleCapture::clone:
-                            throw std::runtime_error("Deferred message arguments are not hosted");
+                        case Host::ScheduleCapture::clone: {
+                            auto clone = host_.clone_scheduled_object(value);
+                            if (!clone.lifetime) throw std::runtime_error("Deferred clone has no owner");
+                            value = std::move(clone.value);
+                            owned.push_back(std::move(clone.lifetime));
+                            break;
+                        }
                         case Host::ScheduleCapture::retain: {
+                            // 003df400 retains Group pointers verbatim, including null.
+                            // 003df710 replays them; native null skipping happens later.
+                            if (const auto* raw = std::get_if<Word>(&value);
+                                (raw && *raw == 0) || null_handle(value)) break;
                             const auto* group = std::get_if<ObjectHandle>(&value);
                             if (!group || group->kind != ObjectHandle::Kind::group)
                                 throw std::runtime_error("Deferred group argument is not a group");
@@ -930,7 +946,7 @@ std::optional<Value> Vm::execute(const Function& function, const std::vector<Val
                 }
                 // Captures are owned by this nonmovable VM and destroyed with it.
                 const auto handle = schedules_->enqueue(delay, [this, index, values = std::move(values),
-                                                                resolved = std::move(resolved)] {
+                                                                resolved = std::move(resolved), owned = std::move(owned)] {
                     if (initialized_ != InitState::ready) throw std::runtime_error("Scheduled VM is not initialized");
                     auto arguments = values;
                     // 003df710 -> 003e0400: a vanished object comes back null

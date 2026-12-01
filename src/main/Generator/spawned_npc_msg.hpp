@@ -19,6 +19,17 @@ using SpawnedNpcPredicate =
 // nonzero v0 (a player) gives 0. Otherwise +24 and +58 are read again (+24
 // without a null check) and the component, or 0, goes through the identity
 // 0014a670 (sw / lw: the low word). Returns that word.
+template<class Memory, class Predicate>
+std::uint32_t generator_message_get_npc(Memory& memory, std::uint32_t arguments, Predicate&& predicate) {
+    const auto message=memory.read(arguments);
+    if(const auto actor=memory.read(message+0x24U)){
+        if(const auto current=memory.read(actor+0x58U))
+            if(predicate(memory,memory.read(memory.read(current)+0x54U),current)!=0)return 0;
+        return memory.read(memory.read(message+0x24U)+0x58U);
+    }
+    return 0;
+}
+
 std::uint32_t spawned_npc_msg_get_npc(SpawnedActorMemory& memory, std::uint32_t arguments,
                                       const SpawnedNpcPredicate& predicate);
 

@@ -83,7 +83,7 @@ NpcRemoteInstall npc_remote_install(const NpcAiComponent* old,bool old_removable
         else if(old->path.current_50>=0){s1=old->path.current_50;i.state.node_210=old->path.current_50;}
         i.flags_141=static_cast<std::uint8_t>((i.flags_141&~0x04U)|(old_removable_164?0x04U:0U));   // virtual +164 & 1
     }
-    i.state.node_1e8=s1>=0?s1:-1;                                              // 0015c120 (identity; -1: null)
+    i.state.node_1e8=s1>=0?s1:-1;                                              // 0015ddb0 node lookup represented by node ID; -1: null
     i.state.node_208=s1;
     i.state.flags_214=static_cast<std::uint8_t>(i.state.flags_214&~0x07U);
     i.state.speed_200=0.0F;
@@ -197,16 +197,24 @@ void NpcAiController::destroy_component(SoloActorSimulation& actor,const std::fu
         else if(generator_controller_cleanup_)generator_controller_cleanup_();
     } //00158550 +7c gate,0042df20 before child buffers
     release_npc_route_buffer(component_.path);
+    // cSystem::~cSystem (003cb368) retires the old target even when no new
+    // controller is attached immediately (ResetNpc / generated deletion).
+    ++component_generation_;
+    queue_.clear();pending_.clear();
 }
 void NpcAiController::set_remote(SoloActorSimulation& actor){
     if(remote_)return;                                                         // 001b3d98: virtual +88 == 2
+    create_remote(actor,true);
+}
+void NpcAiController::create_remote(SoloActorSimulation& actor,bool activate){
     if(!remote_link_.link||!remote_link_.motion||!remote_link_.write_position||!remote_link_.word_150||!remote_link_.object_live
        ||!remote_link_.object_by_key||!remote_link_.generator_message)
         throw std::runtime_error("NPC AI: the remote NPC controller 0x004de2a0 needs its network link (NpcRemoteLink)");
     route_actor_=&actor;
     // 002d6030 -> 00158740: the constructor's draw (00127dd0) for +6c, then the copies from the AI.
     const float r=game_int_to_float(static_cast<std::int32_t>(combat_.random?combat_.random():next_game_random(*random_state_)));
-    const NpcRemoteInstall install=npc_remote_install(&component_,npc_corpse_removable_164(corpse_view(actor)),start_node_,
+    const NpcRemoteInstall install=npc_remote_install(remote_?nullptr:&component_,
+        !remote_&&npc_corpse_removable_164(corpse_view(actor)),start_node_,
         npc_ai_constructor_flags_141(0));
     destroy_component(actor);                                                  // 001ae450(actor, 4, 0, new)
     fresh_component();
@@ -215,8 +223,9 @@ void NpcAiController::set_remote(SoloActorSimulation& actor){
     component_.flags_141=install.flags_141;
     component_.radius_squared_98=install.radius_squared_98;
     remote_=install.state;
+    if(controller_attachment_)controller_attachment_(); // 003cce30 -> 002300d0
     actor.set_byte_14(0);                                                      // 132ln5h14c: another console owns it (+14 0)
-    if(actor.eligible())remote_activate(actor);                                // virtual +48 = 002d40a0
+    if(activate&&actor.eligible())remote_activate(actor);                       // role-swap caller only; named creation activates separately
 }
 void NpcAiController::make_fresh_ai(SoloActorSimulation& actor,bool activate){
     if(!remote_)return;                                                        // 001b3d98: virtual +88 == 1
@@ -229,6 +238,7 @@ void NpcAiController::make_fresh_ai(SoloActorSimulation& actor,bool activate){
     fresh_component();
     aggressiveness_6c_=0.25F+0.5F*(r/2147483648.0F);
     component_.aggressiveness_6c=aggressiveness_6c_;
+    if(controller_attachment_)controller_attachment_(); // fresh AI script holder
     if(activate&&actor.eligible())activated(actor);                            // virtual +48 = 00157df0
 }
 void NpcAiController::remote_deactivate(SoloActorSimulation& actor,bool destructor){

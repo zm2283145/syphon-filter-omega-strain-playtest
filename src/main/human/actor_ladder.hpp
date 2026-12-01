@@ -130,14 +130,15 @@ std::optional<ActorLadderExitMessage> dismount_actor_ladder(const ActorAnimation
 // override {0.5, 0.5, 2, 2} (0049d038), the numeric node of the message
 // (0018a420 tag 1) replaces (tokens {0x62 for action 0x20 else 0x5d, 0x5e, -,
 // 0x5f, -, 0x60, 0x61}) and the retained motion +326c is queued (no tokens).
-// An object reference with a transform component (195ee0/195de0) is not
-// native; node 0 (the missing-name value of type 0) throws.
+// Object-relative exits use the owner transform (195ee0/195de0).
+// Node 0 (the missing-name value of type 0) throws.
 struct ActorLadderInstallHost {
     std::function<void(const RootParentTransform&)> place_edge_root;
     std::function<void(std::size_t,const RootParentTransform& local,std::uint64_t object)> bind_support;
     std::function<ActorMotionRegistration(std::uint32_t)> resolve_id;    // tag 1
     std::function<ActorMotionRegistration()> retained;                    // tag 2, +326c
     std::function<void(const MotionRequest&,MotionInstallMode)> install;
+    std::function<std::optional<RootParentTransform>(std::uint64_t)> owner_placement;
 };
 void install_actor_ladder_exit(std::uint8_t life_state,bool physical_present,const ActorLadderExitMessage& message,
     ActorMotionTransitionState& transition,std::uint64_t receiver,const ActorLadderInstallHost& host);

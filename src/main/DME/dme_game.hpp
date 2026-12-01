@@ -436,6 +436,9 @@ std::uint32_t recv_named_character_002c7630(LevelLoadMemory& m, LevelLoadHost& h
 // message is copied (0036b180(0, 0x430, "NetCreateCharacterMsg.cc", 0x11)) and kept in the NetMap
 // (003fa8c0(client, key, copy, 1)) for 00185840. Returns 0x430.
 std::uint32_t recv_character_002c7810(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t client, std::uint32_t msg);
+// Shared 002c6690/002c6b70 Euler construction using retail sinf/cosf and row layout.
+std::array<std::array<float,4>,4> network_character_creation_matrix(
+    const std::array<float,3>& angles,const std::array<float,3>& position);
 // 002c6b70(msg, client) (human.cc): a remote human. An existing character with the key (0040b6d0 on the list
 // *0x004ffd44) is removed first (003fb750(client), 0040b720, 003cb230(.., 0.1)). The matrix from the angles
 // (cos 00140e80 / sin 00140e70, 00140e20) and the position; the descriptor 00406ec0; the 0x35a0-byte human
@@ -505,8 +508,11 @@ void remote_actions_002d7ed0(LevelLoadMemory& m, LevelLoadHost& host, std::uint3
 // +0x3584 while zero; the held item follows +6 (001439b0(inventory, item)); the locked object 0040c540(&id) when
 // its virtual +0x108 does not answer 3 and it is eligible gets the aim update (virtual +0x60(this, it, item, -1));
 // then 002d7ed0(this, it or 0).
+// Optional port replay boundary for the held-item comparison; absent uses the retail body directly.
+using NetworkWeaponComparison = std::function<void(std::uint32_t inventory,std::uint32_t wanted)>;
 void remote_controller_update_002d83c0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
-                                       std::uint32_t stack = 0x1f00000);
+                                       std::uint32_t stack = 0x1f00000,const NetworkWeaponComparison& comparison = {},
+                                       const std::function<void()>& before_target = {});
 // 003cb4b0(this, type): the game object base: +0 = 0x004dfde0, +4 = 0xbebaafde (the live tag), +8 = type, +0xc and
 // +0x10 = -1, byte +0x14 = 1, +0x18 = 0. Returns this.
 std::uint32_t object_base_construct_003cb4b0(LevelLoadMemory& m, std::uint32_t self, std::uint32_t type);
@@ -736,6 +742,8 @@ void net_record_init_00316a00(LevelLoadMemory& m, std::uint32_t p);
 // 00316a30(p, mode): its release: 00100740(p, mode) when p is set and (s16)mode > 0. Returns p.
 std::uint32_t net_record_release_00316a30(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t p, std::uint32_t mode);
 // 003fbb10(id): the NetMap (0x0055c7a0) entry's object slot (node + 0x10) when the id has one with an object set.
+// Tree lookup used by callbacks that distinguish absent entries from null objects.
+std::uint32_t net_map_field_001bb080(const LevelLoadMemory& m, std::uint32_t id);
 std::uint32_t net_map_object_003fbb10(LevelLoadMemory& m, std::uint32_t id);
 // 002d1ff0(this, id): in a networked level (byte 0x005721d0) the local human's cNetHuman: a 0x58-byte block on the
 // frame (+0x30; 00316a00 on it, +0x2c = id, +0x29 = 1, +0x30 = h 4, +0x38 = 1000.0f) created by 002eaf28(&handle,
@@ -1091,7 +1099,8 @@ void player_net_update_001770f0(LevelLoadMemory& m, LevelLoadHost& host, std::ui
 // 001b2d20(human): the held weapon against the network block's counters (+0x1c)'s +6. A remote human (+0x14 == 0)
 // first finds its block through 003fbb10(+0xc) and switches to the sent weapon with 001439b0(inventory, weapon);
 // the local human writes its held weapon (0xffffffff in slot 6) into the counters.
-void human_weapon_sync_001b2d20(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t human);
+void human_weapon_sync_001b2d20(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t human,
+                              const NetworkWeaponComparison& comparison = {});
 // 001b1710's network part 001b173c..001b1bec (frame 0x340; runs only when 005721c8 is set). Remote: the block's
 // health (+0x38) through 003cc990(human, health, 1), the killed flag +0x35 into +0x33a5 and the flashlight +0x52
 // through 0045b610. Local: the health, the flashlight and +0x33a5 into the block. Then 001b2d20, the controller
@@ -1445,16 +1454,31 @@ std::uint32_t death_action_receive_003e4f70(LevelLoadMemory& m, LevelLoadHost& h
 // The AI's Deactivate (00157c3c) and the remote NPC controller's (002d4554) send it to the generator of +150: +0x24
 // the actor, byte +0x28 = 1 (00221610: GenInfo 0043b190). The base vtable is 0x004db660 (cGeneratorMessageBase).
 // 00157d20(msg, flag): the destructor (+8: the vtables 0x004db600, 0x004db660, 003c9d60, 00100740 when flag > 0).
+std::uint32_t generator_base_message_destroy_00157d90(LevelLoadMemory& m, LevelLoadHost& host,
+                                                     std::uint32_t msg, std::uint32_t flag);
 std::uint32_t generator_release_message_destroy_00157d20(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
                                                          std::uint32_t flag);
 // 00222410(msg): the clone (+0xc; 0x2c bytes, 0x004a4c88 line 0xe3): the header words, +0x24 and byte +0x28.
 std::uint32_t generator_release_message_clone_00222410(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg);
+// Generator_22.c base/spawn/despawn clones: 40 bytes; preserve header and subject.
+std::uint32_t despawned_npc_message_clone_00222530(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg);
+std::uint32_t spawned_npc_message_clone_00222640(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg);
+std::uint32_t generator_base_message_clone_00222750(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg);
+std::uint32_t despawned_npc_message_destroy_0021d990(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag);
+std::uint32_t spawned_npc_message_destroy_0021da00(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag);
 // 0021d370(msg, key, typeptr, .., cap t1, buf t2): the 0x14-byte record: 003c9ca0's header, +0xc the actor's key
 // (+0xc), byte +8 = 3 (kind), halfword +0x10 = byte +0x28; *typeptr = [0x004f56c8]. -1 for cap < 0x14 or no buf;
 // without typeptr the record is written and -1 returned.
 std::uint32_t generator_release_message_serialise_0021d370(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
                                                            std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap,
                                                            std::uint32_t buf);
+// Base/spawn/despawn 20-byte wire records; unused release halfword is untouched.
+std::uint32_t generator_base_message_serialise_0021d580(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+    std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap, std::uint32_t buf);
+std::uint32_t spawned_npc_message_serialise_0021d4d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+    std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap, std::uint32_t buf);
+std::uint32_t despawned_npc_message_serialise_0021d420(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+    std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap, std::uint32_t buf);
 // 0021d6c0(.., buf a3): the receive: in the level, for the NetMap node of buf +4 (001bb080 on 0x0055c7a0), a
 // "GeneratorBase Message" (003c9e30 type 0x004a4a70; +0x24 the actor 0040c540(&buf +0xc)) of the kind byte buf +8
 // (0 vtable 0x004db660, 1 0x004db640, 2 0x004db620, 3 0x004db600 with byte +0x28 = halfword buf +0x10) delivered to

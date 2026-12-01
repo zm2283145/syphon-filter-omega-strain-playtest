@@ -56,9 +56,12 @@ struct NpcCombatLink {
     // death notice, the dead-state drop) so the host can publish it.
     std::function<WeaponInventory*()> inventory;
     std::function<void()> inventory_changed;
+    // Original kind4 inventory mutations; absent or no-op for offline hosts.
+    std::function<void(std::uint8_t op,std::uint8_t slot,std::int32_t value)> inventory_network;
     const WeaponDatabase* database{};
     std::function<std::optional<NpcKillerView>(std::uint64_t killer)> killer;
     std::function<bool(std::uint64_t killer)> killer_hostile;          // 003cc8e0(killer, actor)
+    std::function<std::uint8_t()> ignition_credit_3488;                // victim's 00186360 ignition state
     std::function<void(std::uint64_t victim,std::uint64_t killer,std::uint8_t type,std::uint8_t category)> remote_statistics;
     AgentStatistics* statistics{};                                     // the local agent record (00333f10 / 00333ee0)
     // 0018c770(killer, line): the player killer's friendly-kill voice line (00186f30). Empty: recorded only.
@@ -84,9 +87,9 @@ struct NpcCombatLink {
     // 001a3520's multiplayer tail (133lt2): cNetBackpackMsg type 0 with the packed contents after the drop
     // (unset: single player, 005721c8 clear).
     std::function<void(std::uint64_t backpack)> backpack_network_created;
-    // The destroy 00254770 of a backpack this actor owns writes the actor's
-    // +3464 = 0: true once that happened to the given backpack (unset: never).
-    std::function<bool(std::uint64_t backpack)> backpack_cleared_3464;
+    // Shared actor +3464, including received replacements and destruction.
+    // nullopt means this host has not supplied an external value yet.
+    std::function<std::optional<std::uint64_t>()> backpack_owner_3464;
     // N5b (npc_attack.hpp); with these and the perception link the update
     // runs the aim, look-at, posture and firing stages. aim: 0022f5b0 on the
     // actor's aim block (virtual +60; the block's skill +38 is the
@@ -215,15 +218,14 @@ public:
     // 0) is sent before the event.
     void hit_notice_78(SoloActorSimulation& actor,std::uint64_t source,std::int32_t amount) override;
     // Virtual +7c (0014f680, npc_death_notice.hpp) with the combat link's
-    // inventory, killer view and RNG. The actor's +3468 (SetPickupable,
-    // 00149230 -> virtual +1d4 = 0014a890; no TORONTO1 call site) is 0 from the
-    // constructor and +3488 is written only by the ignition 00186360, which
-    // is not hosted, so both are 0 here. The script death notice (004ff278)
+    // inventory, killer view and RNG. The actor supplies +3468 (SetPickupable);
+    // the combat link supplies the ignition system's +3488 credit flag.
+    // Without an ignition provider the constructor's zero remains. The script death notice (004ff278)
     // is queued on the actor as an AI notification.
     void death_notice_7c(SoloActorSimulation& actor,const ActorDeathNotice& notice) override;
     // 001a3520 with the combat link's inventory and backpack host. Actor
     // +3464 is kept here (001a3520 reads and writes it; the backpack's
-    // destroy 00254770 clears it, NpcCombatLink::backpack_cleared_3464); +3468
+    // destroy 00254770 clears it, NpcCombatLink::backpack_owner_3464); +3468
     // is 0 (see death_notice_7c).
     void dead_state_drop(SoloActorSimulation& actor) override;
     std::uint64_t backpack_3464() const{return backpack_3464_;}
@@ -232,6 +234,7 @@ public:
     void controller_message(SoloActorSimulation& actor,std::int32_t code) override;
     // The same message delivered at once (transport 1): 00151d30 now.
     void controller_message_immediate(SoloActorSimulation& actor,std::int32_t code) override;
+    void hotbox_message_immediate(SoloActorSimulation& actor,const HotboxActorEvent& event) override;
     // Port-only (--coop-partner, coop_partner.hpp): while held, the animation
     // controller code 6 (JumpGrabLedge's token 0x14) is kept instead of being
     // answered (00151ad0 answers it at once with 0x11 / 0x13); release
@@ -248,7 +251,7 @@ public:
     // controller (002d85d0, vtable 004de530) replays the other console's network block; the port stands it in with
     // an NPC figure, so its AI think (update) and activation radius (always_run) are skipped and only the remote
     // controller's actions (LanNetCore) drive it.
-    void port_remote_controlled(bool on){port_remote_controlled_=on;}
+    void port_remote_controlled(bool on);
     bool port_is_remote_controlled() const{return port_remote_controlled_;}
     // 132ln5h13: 0014bff0's network game hooks (NpcAiHost::network_contact / network_speed / network_heading),
     // copied into every host(); set by the play for a generator NPC of a LAN game.
@@ -269,8 +272,11 @@ public:
     // Activate 00157df0 when eligible. In remote mode update is 002d5160, activated 002d40a0, deactivated 002d4460,
     // the radius check is not made (+3c is the AI's but 0015a440 is not reached for it, PORT-ONLY: skipped), +78 does
     // nothing, +7c is 002d4640 (throws) and +84 answers 1.
+    void set_controller_attachment(std::function<void()> attach){controller_attachment_=std::move(attach);}
     void set_remote_link(NpcRemoteLink link){remote_link_=std::move(link);}
     void set_remote(SoloActorSimulation& actor);
+    // 002c6690 always constructs a fresh cNetNPC; 001ae450 attachment does not activate it.
+    void create_remote(SoloActorSimulation& actor,bool activate=false);
     // 134lt18: `activate` false for cNetNPC_ConvertToNpc 002d5ee0, whose cHuman_CreateGobjController(a, 2, ..) (001ae450)
     // only constructs and attaches the cNPC (cGOBJ_AttachController 003cce30 -> +8c 002300d0: the scriptlet, no +48).
     void make_fresh_ai(SoloActorSimulation& actor,bool activate=true);
@@ -369,7 +375,7 @@ public:
     // weapon-fired notice (AIWeaponFiredMsg, 004ff2a0) the pump 003c8de0
     // offers it first; true: a script handler took it. Unset: none (the
     // message then goes to 00151d30, which does not test its key).
-    void set_weapon_fired_filter(std::function<bool(std::uint64_t target,bool thrown)> filter){weapon_fired_filter_=std::move(filter);}
+    void set_weapon_fired_filter(std::function<bool(std::uint64_t target,bool thrown,std::int32_t weapon_id,std::int32_t count)> filter){weapon_fired_filter_=std::move(filter);}
     // The same filter for the perception's dead-object notice
     // (AIPickupableAwarenessMsg, 004ff2a8; object = +24). Unhandled it goes
     // to 00151d30, which never loads its key (003cb210).
@@ -382,6 +388,13 @@ public:
     // 132fx2: the same filter for AITimeElapsedMsg (004ff280; 0016f2d0 when the script timer +58 set by
     // SendTimeElapsedMessage 0016ab50 crosses 0). Unhandled, 003cb210 drops it.
     void set_time_elapsed_filter(std::function<bool()> filter){time_elapsed_filter_=std::move(filter);}
+    struct ControllerMessageTarget {
+        std::function<bool()> alive;
+        std::function<bool()> filter;
+    };
+    // Capture the queued native target now, before a controller/key replacement.
+    void set_controller_message_target(std::function<ControllerMessageTarget()> capture){controller_message_target_=std::move(capture);}
+
     // 132fx2: ChangeWeapon(NPC) 001499e0 -> +1b0 = 0014b9e0.
     void script_change_weapon();
     // 132fx2: GetAimPercent(NPC) 00149120 -> +1e4 = 00149150: the aim block's +20 (progress).
@@ -645,6 +658,7 @@ private:
     void debug_startup_event(SoloActorSimulation& actor, const char* phase);
 #endif
     NpcAiHost host(SoloActorSimulation& actor);
+    void dispatch_native(const NpcAiMessage& message,NpcAiHost& host);
     std::int32_t radius_half(SoloActorSimulation& actor);   // 0015a440's radius half (check_npc_activation_radius): act
     void script_weapon(const char* what,const std::function<void(WeaponInventoryOps&)>& body);
     // npc_remote.cpp
@@ -669,6 +683,7 @@ private:
     std::uint64_t* random_state_;   // the game RNG state (00127dd0) when the combat link has none
     bool level_loaded_{true};
     std::function<void()> generator_controller_cleanup_;
+    std::function<void()> controller_attachment_;
     std::shared_ptr<NpcRouteClient> route_client_;
     SoloActorSimulation* route_actor_{};
     std::optional<std::uint8_t> port_route_event_;
@@ -680,7 +695,14 @@ private:
     bool port_hold_fire_{};std::uint32_t port_held_shots_{};
     NpcAiComponent component_;
     float aggressiveness_6c_{};
-    std::deque<NpcAiMessage> queue_,pending_;
+    struct QueuedMessage {
+        NpcAiMessage message;
+        ControllerMessageTarget target;
+    };
+    void enqueue(NpcAiMessage message);
+    std::function<ControllerMessageTarget()> controller_message_target_;
+    std::deque<QueuedMessage> queue_,pending_;
+    std::uint64_t component_generation_{}; // native wrapper survives original controller replacement
     NpcAiControllerFrame frame_;
     std::vector<NpcAiControllerFrame> history_;
     bool keep_history_{};
@@ -689,7 +711,7 @@ private:
     NpcPerception perception_;
     NpcCombatLink combat_;
     NpcPerceptionLink perception_link_;
-    std::function<bool(std::uint64_t,bool)> weapon_fired_filter_;
+    std::function<bool(std::uint64_t,bool,std::int32_t,std::int32_t)> weapon_fired_filter_;
     std::function<bool(std::uint64_t)> pickupable_awareness_filter_;
     std::function<bool(std::uint8_t)> mode_change_filter_;
     std::function<bool()> time_elapsed_filter_;

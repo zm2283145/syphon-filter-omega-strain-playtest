@@ -43,6 +43,11 @@ void PathWorld::set_filter(Filter filter) {
     if (pumping_) throw std::runtime_error("Cannot replace object filter during delivery");
     filter_ = std::move(filter);
 }
+void PathWorld::set_filter_authority(std::function<bool()> authority) {
+    ready();
+    if (pumping_) throw std::runtime_error("Cannot replace object authority query during delivery");
+    filter_authority_ = std::move(authority);
+}
 void PathWorld::send(std::uint32_t id, ObjectMessage message) {
     const auto generation = entry(id).generation;
     if (message.kind != ObjectMessage::Kind::trigger && message.kind != ObjectMessage::Kind::pathed_notice)
@@ -122,7 +127,8 @@ std::vector<ObjectDelivery> PathWorld::pump() {
             auto found = objects_.find(envelope.receiver);
             auto outcome = ObjectDelivery::Outcome::stale;
             if (found != objects_.end() && found->second.generation == envelope.generation) {
-                const bool intercepted = filter_ && filter_(envelope.receiver, envelope.message);
+                const bool local = !filter_authority_ || filter_authority_();
+                const bool intercepted = local && filter_ && filter_(envelope.receiver, envelope.message);
                 // A filter may catch a failed mutating operation. Failure still closes this world.
                 ready();
                 // Native safety: a callback may remove or replace the target. Never deliver to its replacement.

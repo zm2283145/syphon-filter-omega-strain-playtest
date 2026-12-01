@@ -16,6 +16,11 @@ enum class ActorTeleportMode : std::uint8_t {
     compose=4,     // rows 0-2 composed with the current flor orientation
 };
 using ActorTeleportMatrix=std::array<RootVector,4>;   // message rows 0..3
+constexpr std::array<float,16> actor_matrix_words(const ActorTeleportMatrix& rows){
+    std::array<float,16> words{};
+    for(std::size_t r=0;r<4;++r)for(std::size_t c=0;c<4;++c)words[r*4+c]=rows[r][c];
+    return words;
+}
 // Throws for a mode above 4.
 bool actor_teleport_translates(ActorTeleportMode mode);
 bool actor_teleport_rotates(ActorTeleportMode mode);

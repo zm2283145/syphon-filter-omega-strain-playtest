@@ -246,6 +246,13 @@ struct NiEventWorldHost {
     std::function<bool(std::uint32_t object,std::uint64_t target_generation,
                        std::optional<std::uint32_t> who,std::uint64_t generation)> received_beam;
     bool session_host{};
+    // Optional shared pending queue. Copy the delivery closure; never execute
+    // it inline. Clear removes pending entries only, not an active snapshot.
+    std::function<void(std::function<void()>)> queue_message;
+    std::function<void()> clear_messages;
+    std::function<void(std::uint32_t,std::int32_t)> shuttle_broadcast; // flags5 local producers only
+    std::function<bool(std::uint32_t)> shuttle_message; // generic Message filter before native SHUTTLE
+    std::function<bool()> message_is_host; // 003c8de0 samples authority at each queued script delivery
     std::function<bool()> beam_is_host; // 0023af48 samples host role for every hit
     // Checkpoint 132ms2: the kind-5 camera's preupdate 0017e1b0 (asset vt +48, called by 0023a5cc while the
     // switch +dc is on): with the camera present (+2d, mirrored from the NIE by the present walks' asset
@@ -314,10 +321,13 @@ public:
     // position 003cd260 and the model COL 0023fed0) and the draw walk 0013e270.
     void set_enabled(std::uint32_t id, bool enable);
     bool enabled(std::uint32_t id) const;
+    // Standalone queue only (empty when the host supplies the shared queue).
     // Snapshots the queued SHUTTLE / NOTICE messages (003c8de0); returns
     // their count. deliver() delivers exactly those; messages queued while
     // delivering wait for the next take_pending().
     std::size_t take_pending();
+    // 003c8c70: discard pending values; an active delivery snapshot survives.
+    void clear_pending();
     void deliver();
     // 0023a560 / 00237b50 for every object in load order (roots only).
     void update(float dt);
@@ -437,7 +447,8 @@ private:
     struct Message { int node{}; bool notice{}; int mode{}; bool byte_20{}; std::int32_t value_24{}; bool beam{}; bool received_beam{}; std::uint64_t actor{}; std::uint32_t flags{}; bool human_seen{}; bool received_human_seen{}; std::optional<std::uint32_t> who{}; std::uint64_t who_generation{},target_generation{}; };
     int find(std::uint32_t id) const;
     int need(std::uint32_t id, const char* what) const;
-    void queue_shuttle(int node, int mode, bool byte_20);
+    void queue_message(const Message& message);
+    void queue_shuttle(int node, int mode, bool byte_20, bool received=false);
     void queue_notice(int node, std::int32_t value);
     void receive(const Message& message);
     void step(int n, float dt);

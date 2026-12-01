@@ -156,6 +156,7 @@ void receive_player_hotbox_event(PlayerButtonState& s,const PlayerHotboxEvent& e
             if(host.close_menu_for)host.close_menu_for(e.word_2c);
             return;
         }
+        if(!host.controller_enabled)return;                           // 00177520: controller +14
         s.interaction_12c=false;s.pickup_16c=true;                         // 0017752c / 00177534
         host.trigger_object(e.word_2c,s);                                  // 00177548 / 0017755c
         return;

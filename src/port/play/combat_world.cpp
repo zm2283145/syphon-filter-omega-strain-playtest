@@ -30,7 +30,7 @@ void CombatWorld::construct_inventories(const std::vector<bool>& with_object){
     point_bytes_.assign(actors_.size(),{});hidden_bytes_.assign(actors_.size(),{});
     for(std::size_t i=0;i<actors_.size();++i){
         std::vector<WeaponInventoryEvent> events;
-        WeaponInventoryHost host;host.player=actors_.player(i);host.byte_14=actors_.byte_14(i);
+        WeaponInventoryHost host;host.player=controller_is_player(i);host.byte_14=actors_.byte_14(i);
         if(models_)host.apply=[this,i](const WeaponInventoryEvent& e){apply_event(i,e);};
         inventories_.push_back(WeaponInventoryOps::construct(actors_.object(i),with_object[i],db_,host,events));
         check_events(events);
@@ -42,7 +42,7 @@ void CombatWorld::append_inventory(bool with_object){
     if(actors_.size()!=i+1)throw std::runtime_error("Combat world: append one inventory right after the actors append one");
     aims_.emplace_back();inventory_hosts_.emplace_back();attach_.emplace_back();shells_.emplace_back();point_bytes_.emplace_back();hidden_bytes_.emplace_back();
     std::vector<WeaponInventoryEvent> events;
-    WeaponInventoryHost host;host.player=actors_.player(i);host.byte_14=actors_.byte_14(i);
+    WeaponInventoryHost host;host.player=controller_is_player(i);host.byte_14=actors_.byte_14(i);
     if(models_)host.apply=[this,i](const WeaponInventoryEvent& e){apply_event(i,e);};
     inventories_.push_back(WeaponInventoryOps::construct(actors_.object(i),with_object,db_,host,events));
     check_events(events);
@@ -52,7 +52,7 @@ void CombatWorld::reset_inventory(std::size_t i,bool with_object){
     if(i>=inventories_.size())throw std::runtime_error("Combat world: reset of an unknown inventory");
     aims_[i]=WeaponAimState{};inventory_hosts_[i]=WeaponInventoryHost{};attach_[i]=ModelAttachTable{};shells_[i]=ShellEjectState{};
     std::vector<WeaponInventoryEvent> events;
-    WeaponInventoryHost host;host.player=actors_.player(i);host.byte_14=actors_.byte_14(i);
+    WeaponInventoryHost host;host.player=controller_is_player(i);host.byte_14=actors_.byte_14(i);
     if(models_)host.apply=[this,i](const WeaponInventoryEvent& e){apply_event(i,e);};
     inventories_[i]=WeaponInventoryOps::construct(actors_.object(i),with_object,db_,host,events);
     check_events(events);
@@ -77,7 +77,8 @@ WeaponInventoryOps CombatWorld::inventory_ops(std::size_t actor,bool increased_a
 }
 
 WeaponInventoryHost CombatWorld::inventory_host(std::size_t actor,bool increased_ammo,bool send_network){
-    WeaponInventoryHost host;host.player=actors_.player(actor);host.byte_14=actors_.byte_14(actor);host.increased_ammo=increased_ammo;
+    WeaponInventoryHost host;host.player=controller_is_player(actor);host.byte_14=actors_.byte_14(actor);host.increased_ammo=increased_ammo;
+    if(inventory_ammo_perk_)if(const auto perk=inventory_ammo_perk_(actor))host.increased_ammo=*perk;
     // actor +60 +2410: models are attached only from record +13c, a runtime
     // resource the native loader leaves 0 without the weapon model library
     // (00145710 preload is not run), so the table stays empty; an attach
@@ -87,7 +88,9 @@ WeaponInventoryHost CombatWorld::inventory_host(std::size_t actor,bool increased
         host.apply=[this,actor](const WeaponInventoryEvent& e){apply_event(actor,e);};
     }else host.attached=[](std::uint8_t){return false;};
     host.position_c0=[this,actor]{return actors_.eye_c0(actor,-1);};
-    if(send_network&&inventory_network_&&host.player)
+    // 003c9420: inventory kind 4 broadcasts for any network-registered target.
+    // Registration/key lookup belongs to the app hook; quiet receives never send.
+    if(send_network&&inventory_network_)
         host.network=[this,actor](std::uint8_t op,std::uint8_t slot,std::int32_t value){inventory_network_(actor,op,slot,value);};
     return host;
 }
@@ -171,7 +174,7 @@ WeaponDischargeHost CombatWorld::discharge_host(std::size_t actor,std::vector<Co
     WeaponDischargeHost h;
     h.random=[this]{return next_game_random(random_);};
     h.shot_frame=[this,actor](bool second,bool aim_view){return actors_.shot_frame(actor,second,aim_view);};
-    h.hit_roll=[this,actor]{return weapon_hit_roll(aims_.at(actor),actors_.player(actor),[this]{return next_game_random(random_);},
+    h.hit_roll=[this,actor]{return weapon_hit_roll(aims_.at(actor),controller_is_player(actor),[this]{return next_game_random(random_);},
         npc_dmg_aim_thresh_?npc_dmg_aim_thresh_():0.9F);};
     h.bullet=[this,actor,&events](const ShotRequest& r){
         std::vector<BulletEvent> be;
@@ -201,7 +204,7 @@ WeaponDischargeHost CombatWorld::discharge_host(std::size_t actor,std::vector<Co
         effects_.launch(ObjectWeakHandle{actors_.object(actor),actors_.object_id(actor)},r,point,arc);};
     if(air_taser_.fire)h.air_taser=[this,actor](std::uint64_t target,bool aim_view,std::int32_t subtarget){
         return air_taser_.fire(actor,target,aim_view,subtarget);};
-    h.player=actors_.player(actor);h.ai=actors_.npc(actor);h.byte_14=actors_.byte_14(actor);h.multiplayer=multiplayer_;
+    h.player=controller_is_player(actor);h.ai=actors_.npc(actor)&&!(controller_player_&&h.player);h.byte_14=actors_.byte_14(actor);h.multiplayer=multiplayer_;
     return h;
 }
 
@@ -242,7 +245,7 @@ BulletPoolHost CombatWorld::pool_host(std::vector<CombatEvent>& events){
         const auto v=actor_of(o);
         if(!v&&list_.base_object&&list_.base_object(o))return 0;          // 0015c0a0
         if(!v)throw std::runtime_error("Combat world: a bullet reached a non-actor object (its +104 is not hosted)");
-        BulletHitVictim victim{o,actors_.player(*v),actors_.armor_33a0(*v),actors_.invulnerable_33a4(*v),actors_.port_agent_slot(*v)};
+        BulletHitVictim victim{o,controller_is_player(*v),actors_.armor_33a0(*v),actors_.invulnerable_33a4(*v),actors_.port_agent_slot(*v)};
         std::optional<BulletHitShooter> shooter;
         std::optional<std::size_t> s;
         const BulletObjectShooter* object_shooter=nullptr;
@@ -267,7 +270,7 @@ BulletPoolHost CombatWorld::pool_host(std::vector<CombatEvent>& events){
                 const auto t=actor_of(block.target_28);
                 if(t&&actors_.alive_handle(*t)&&actors_.object_id(*t)==block.target_id_2c)aimed=block.target_28;
             }
-            sh.controller=BulletHitShooter::Controller{actors_.player(*s),aimed,actors_.port_agent_slot(*s)};
+            sh.controller=BulletHitShooter::Controller{controller_is_player(*s),aimed,actors_.port_agent_slot(*s)};
             shooter=sh;
         }
         BulletHitHost hh;
@@ -285,12 +288,12 @@ BulletPoolHost CombatWorld::pool_host(std::vector<CombatEvent>& events){
         return category;};
     h.local_player_controller=[this](std::uint64_t o){
         const auto a=actor_of(o);
-        return a&&actors_.player(*a)&&actors_.byte_14(*a);};
+        return a&&controller_is_player(*a)&&actors_.byte_14(*a);};
     h.static_damage=[this](std::uint64_t o,std::uint64_t s,std::uint8_t type,float amount){actors_.static_damage(o,s,type,amount);};
     h.is_actor=[this](std::uint64_t o){return actor_of(o).has_value();};
     h.effect_id=[this](std::int32_t i){return actors_.effect_id(i);};
     h.controller_player=[this](std::uint64_t o){
-        if(const auto a=actor_of(o))return actors_.player(*a);
+        if(const auto a=actor_of(o))return controller_is_player(*a);
         // A script's SetTarget node or GOB: +58 is null (003cf0e0 at 003cf144..003cf164).
         if(list_.base_object&&list_.base_object(o))return false;
         throw std::runtime_error("Combat world: the +58 controller of a bullet victim that is neither an actor, a node nor a hosted GOB is not hosted");};
@@ -372,6 +375,7 @@ void CombatWorld::update_inventory(std::size_t actor,float dt,std::vector<Combat
         host.target_stance=[this,o=inv.burst_target_90]{return target_stance_c8(o,"burst");};
         host.projectile_target=[this,o=inv.burst_target_90]{return projectile_target_e4(o);};
         WeaponUpdateHost uh;
+        if(controller_player_)uh.controller_player=controller_player_(actor);
         uh.valid=[this](std::uint64_t o,std::int32_t id){
             if(const auto a=actor_of(o))return actors_.alive_handle(*a)&&actors_.object_id(*a)==id;
             if(list_.base_object&&list_.base_object(o))return actors_.static_object_id(o)==id;

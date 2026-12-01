@@ -69,6 +69,9 @@ public:
     // (SoloActorSimulation::replace_in_step) and the old object lives until the step ends.
     void rebuild_ai(std::size_t index,const SoloActorConfig& config,SoloActorAnimation* animation,ActorAnimationTuning tuning,
         const SoloActorController& controller,bool present,SoloActorControlFields initial={});
+    // Native lifetime only: keep dependencies of an actor rebuilt inside step
+    // alive until its old callback stack and retired actor have unwound.
+    void retain_step_dependency(std::shared_ptr<void> dependency);
     std::size_t size() const;
     SoloActorSimulation& actor(std::size_t index);
     const SoloActorSimulation& actor(std::size_t index) const;
@@ -175,6 +178,7 @@ private:
         std::vector<SoloActorFrame>* frames{};const std::vector<SoloActorFrameInput>* inputs{};};
     StepView step_view_;
     std::vector<std::unique_ptr<SoloActorSimulation>> retired_;
+    std::vector<std::shared_ptr<void>> retired_dependencies_;
     std::shared_ptr<SoloCollisionWorld> world_;
     std::vector<std::unique_ptr<SoloActorSimulation>> actors_;
     std::function<void(std::size_t,std::uint8_t,std::uint8_t)> human_flag_sink_;

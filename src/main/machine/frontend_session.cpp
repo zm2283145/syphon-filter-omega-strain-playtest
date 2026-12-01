@@ -228,11 +228,140 @@ void FrontendSession::frame(std::uint16_t held) {
     OMEGA_ZONE("fs.game_flow");
     run_game_flow_frame(g_, gui_, app_, *this, held);
     if (loading_hide_frame_ >= 0 && frames_ >= loading_hide_frame_) loading_hide(false);
-    // 00168bcc: the lobby state 5 runs later in the same frame. Only the state-3 multiplayer path with app +32 set
-    // and +33 clear reaches it (00168008), and no retail code stores a nonzero +32 (132ln4: the one store 002a544c
-    // is in the unreferenced 002a5440), so neither the LAN host nor the LAN joiner gets here.
-    if (g_.state_50 == 5)
-        unreachable(0x168bcc, "the lobby state 5 (00167630: IALOBBYN.HOG, the create 0042a870(0) / connect 0042a780)");
+    if (g_.state_50 == 5) lan_lobby_frame();
+}
+
+void FrontendSession::lan_lobby_back() {
+    if (lan_joining_) lan_join_cancel();
+    lan_joining_.reset();
+    lan_browse(false);
+    lan_lobby_.reset();
+    g_.previous_51 = g_.state_50;
+    g_.state_50 = 2;
+    gui_.done_35 = 1;
+    gui_.mp_33 = 0;
+    gui_start();
+    music(1);
+}
+
+void FrontendSession::lan_lobby_enter(const LanGame& game, bool host) {
+    const auto level = gui::online_mission_levels.at(static_cast<std::size_t>(game.mission));
+    in_runtime([&] {
+        rt_.cc_level_block(level);
+        rt_.g.level_name = gui::cc_level_names.at(static_cast<std::size_t>(level));
+        rt_.g.app_180 = game.agents_max;
+        rt_.g.app_254 = game.agents_max;
+        rt_.g.app_185 = game.join_filter;
+        rt_.g.app_33 = host ? 1 : 0;
+        rt_.g.b_21c0 = host ? 1 : 0;
+        rt_.g.app_state_prev = rt_.g.app_state;
+        rt_.g.app_state = 0xe;
+        profiles_clear_b70();
+        if (host) level_progress(current_profile(), level + 1, 6, 1);
+    });
+    lan_browse(false);
+    lan_joining_.reset();
+    lan_lobby_.reset();
+    record(host ? "prototype LAN lobby: hosting, level handoff" : "prototype LAN lobby: joined, level handoff");
+}
+
+void FrontendSession::lan_lobby_frame() {
+    if (!rt_.g.lan_mode) unreachable(0x168bcc, "the non-LAN lobby state 5");
+    if (!lan_lobby_) {
+        const auto asset = services_.decor ? services_.decor("IALOBBYN") : std::nullopt;
+        if (!asset || !asset->file) throw std::runtime_error("LAN lobby: COMMON\\IALOBBYN.HOG is unavailable");
+        lan_lobby_ = std::make_unique<HudNetLobby>(IeScreen::load(*asset->file, default_font(), asset->textures));
+        lan_browse(true);
+        previous_held_ = held_;
+        g_.lobby_first_48a008 = 0;
+        record("prototype LAN lobby: IALOBBYN");
+    }
+    lan_pump();
+    const auto pressed = static_cast<std::uint16_t>(held_ & ~previous_held_);
+    if (lan_joining_) {
+        if (lan_lobby_->input(pressed) == HudNetLobby::Action::back) {
+            lan_join_cancel();
+            lan_joining_.reset();
+            lan_lobby_->connecting(false);
+            lan_lobby_->notice("Join cancelled.");
+        } else {
+            const auto joined = lan_join_state();
+            if (joined == LanJoin::accepted) {
+                lan_lobby_enter(*lan_joining_, false);
+                return;
+            }
+            if (joined == LanJoin::rejected || joined == LanJoin::failed || lan_clock_ms() >= lan_join_deadline_) {
+                const auto message = joined == LanJoin::rejected
+                    ? lan_join_notice().value_or(get_string("F_TO_JOINGAME").value_or("The host refused the join."))
+                    : get_string("F_TO_CONNECT").value_or("Could not connect to the LAN game.");
+                lan_join_cancel();
+                lan_joining_.reset();
+                lan_lobby_->connecting(false);
+                lan_lobby_->notice(message);
+            }
+        }
+    } else {
+        const auto games = lan_games();
+        std::vector<HudNetLobby::Game> rows;
+        for (const auto& game : games) {
+            const bool valid = game.mission >= 0 && game.mission < static_cast<int>(gui::online_mission_levels.size()) &&
+                               game.agents_max >= 2 && game.agents_max <= 4 && game.agents_now >= 1;
+            const bool full = game.state == 2 || game.agents_now >= game.agents_max;
+            std::string label = game.host_name + " - ";
+            if (valid) {
+                const auto* level = gui::cc_level_names.at(static_cast<std::size_t>(gui::online_mission_levels[game.mission]));
+                const auto title = get_string(level).value_or("");
+                label += title.empty() ? level : title;
+            } else label += "unknown mission";
+            label += " (" + std::to_string(game.agents_now) + "/" + std::to_string(game.agents_max) + ")";
+            if (game.mismatch) label += " [incompatible]";
+            else if (full) label += " [full]";
+            rows.push_back({game.session_id, std::move(label), valid && !game.mismatch && !full});
+        }
+        lan_lobby_->refresh(rows);
+        switch (lan_lobby_->input(pressed)) {
+        case HudNetLobby::Action::back:
+            lan_lobby_back();
+            return;
+        case HudNetLobby::Action::join: {
+            const auto id = lan_lobby_->selected();
+            const auto game = std::find_if(games.begin(), games.end(), [&](const LanGame& g) { return id && g.session_id == *id; });
+            if (game == games.end()) throw std::logic_error("LAN lobby: selected game is not in the displayed list");
+            if (lan_join(game->session_id)) {
+                lan_joining_ = *game;
+                lan_join_deadline_ = lan_clock_ms() + 60000;
+                lan_lobby_->connecting(true);
+                lan_lobby_->notice("Connecting...");
+            } else {
+                lan_lobby_->notice(get_string("F_TO_CONNECT").value_or("Could not connect to the LAN game."));
+            }
+            break;
+        }
+        case HudNetLobby::Action::create: {
+            const auto mission = rt_.g.app_248;
+            if (mission < 0 || mission >= static_cast<int>(gui::online_mission_levels.size())) {
+                lan_lobby_->notice("Select a multiplayer mission in the Command Center first.");
+                break;
+            }
+            const LanHostRequest request{profile_name(current_profile()).value_or(""), mission, rt_.g.app_180, rt_.g.app_185};
+            if (lan_host(request)) {
+                LanGame game;
+                game.mission = mission;
+                game.agents_max = request.num_agents;
+                game.join_filter = request.join_filter;
+                lan_lobby_enter(game, true);
+                return;
+            }
+            lan_lobby_->notice("Could not host a LAN game.");
+            break;
+        }
+        case HudNetLobby::Action::unavailable:
+            lan_lobby_->notice("This game is full or incompatible.");
+            break;
+        default: break;
+        }
+    }
+    lan_lobby_->update(1.0F / 60.0F);
 }
 
 void FrontendSession::schedule(std::int32_t delay, std::function<void()> event) {

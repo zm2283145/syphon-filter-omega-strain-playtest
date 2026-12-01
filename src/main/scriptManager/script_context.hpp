@@ -137,6 +137,8 @@ public:
     struct Message {
         std::string type;
         std::map<std::string, Value> getters;
+        // Pointer-backed getters are evaluated on each native call; clones copy their resolver.
+        std::map<std::string, std::function<Value()>> dynamic_getters;
     };
     // dispatch() with a message handle that expires when the delivery returns
     // (the original deletes the message after 003e1aa0); a getter called on an
@@ -175,6 +177,16 @@ private:
     ScriptScheduler schedules_;
     EngineCells engine_;
     std::vector<std::unique_ptr<Module>> modules_;
+    struct SubscriptObject {
+        Word metadata_id{};
+        std::string name;
+        bool base_enabled{true};
+        bool activation_enabled{};
+    };
+    std::deque<SubscriptObject> subscript_objects_;
+    // 003dd9f0/003d6d00 capture the parent field count at registration time.
+    struct ClassLayout { std::size_t local_count{}, offset{}; bool initialized{}; };
+    std::map<std::string, ClassLayout> class_layouts_;
     std::vector<std::string> log_;
     std::vector<std::string> skipped_;
     // Groups made by opcode 63, owned by the context like the original's list
@@ -196,7 +208,8 @@ private:
         Value group;
     };
     std::map<Word, NodeList> node_lists_;
-    std::map<Word, Message> messages_;
+    using MessageStore = std::map<Word, Message>;
+    std::shared_ptr<MessageStore> messages_{std::make_shared<MessageStore>()};
     Word next_message_{1};
     std::optional<Value> call_message_getter(const Script& script, const Function& function, const ObjectHandle& handle);
     // Rebuilt when a module is added (descriptors link at load).
@@ -242,6 +255,7 @@ private:
     Word group_size(const Value& group) override;
     Value group_entry(const Value& group, std::int32_t index) override;
     ScheduleCapture schedule_capture(const Script& script, Word type) override;
+    ScheduledObject clone_scheduled_object(const Value& object) override;
     std::optional<Address> external_member(const ScriptType& type, Word member, const Value& object) override;
     bool script_cast(const ScriptType& type, const Value& object) override;
     bool ai_policy(const Script& script, Word type);

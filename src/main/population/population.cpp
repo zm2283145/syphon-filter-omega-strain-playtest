@@ -606,6 +606,12 @@ SpawnPose npc_spawn_pose(const Population& population, std::size_t index) {
     return pose;
 }
 
+std::array<float,16> npc_spawn_matrix(const SpawnPose& pose) {
+    const auto& b=pose.basis;
+    return {b[0],b[1],b[2],0, b[3],b[4],b[5],0, b[6],b[7],b[8],0,
+        pose.position.x,pose.position.y,pose.position.z,1};
+}
+
 void write_population(std::ostream& out, const Population& p) {
     out << std::setprecision(9) << "{\"version\":70,\"terrain\":[";
     for (std::size_t i = 0; i < p.terrain.size(); ++i) {

@@ -154,9 +154,9 @@ struct BackpackObjectCreate {
     std::uint32_t id_40c240{};                // 0040c240(&id, 0xf5)
     std::uint32_t clock_4f7f70{};             // *004f7f70 (float bits)
     // cNetBackpackMsg type 0 constructs a remote copy with the sender's full
-    // network ID and authority rather than allocating this console's prefix.
+    // network ID rather than allocating this console's prefix. NetMap binding
+    // still uses session authority; the receiver assigns pickup ownership later.
     std::optional<std::uint32_t> network_id;
-    std::optional<std::uint32_t> network_owner;
     // 00257640's a1: zero for the player's D-pad Down drop menu. The actor
     // still supplies the placement matrix, but is not kept as the owner.
     bool keep_owner{true};

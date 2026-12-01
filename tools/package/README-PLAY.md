@@ -419,6 +419,24 @@ a small example mod to copy.
   `iso=` setting, as the PS2 game writes them), so the save shows its icon and title in the PS2 / PCSX2 memory card
   browser. Without a known disc image the export goes on without the icon (the log says so).
 
+## LAN play (port-only)
+
+Set `lan_play=1` in `local\port_settings.txt`, or launch `OmegaStrain.exe --lan-play`.
+After loading an agent, choose **Play LAN** to go straight to Command Center.
+
+- **Host:** choose a multiplayer mission, open its panel, choose **Create Game**, configure the mission, and begin.
+- **Join:** open a multiplayer mission's panel and choose **Join Mission**. The restored prototype browser lists
+  games across missions using friendly in-game mission names, host names and player counts. Up/Down selects a game
+  and Cross joins; the selected host's mission overrides your earlier mission selection.
+- **Back:** Triangle opens the browser's original Create/Join choice; Triangle again returns to Command Center.
+  While connecting, Triangle cancels the pending join.
+
+LAN needs no online account, matchmaking server or relay. Use the same port build and compatible mods on all PCs,
+and allow the game on your private network (UDP 47524 for discovery and UDP 47525 for gameplay).
+Frontend-to-gameplay checks passed with two independent processes on one Windows machine in TORONTO1 and TORONTO2;
+physical-PC broadcast discovery and firewall behavior still need testing. Headset voice is not enabled, and this
+LAN mode is not compatible with PS2/PCSX2 LAN clients.
+
 ## Online play and omega_server (port-only, in progress)
 
 Sony's online servers are gone, so the port has its own server, **omega_server** (built from the source as
@@ -446,8 +464,8 @@ the game runs as a LAN game between the players. LAN play needs no server.
 - **Check it:** `omega_server.exe demo 127.0.0.1:10075` runs scripted test clients against a running server (policy,
   sign-up, login, a hosted and a joined game, chat) and prints the result.
 - In the game, `online_server=` in `local\port_settings.txt` names the server (default `127.0.0.1:10075`).
-- PS2 consoles and PCSX2 cannot reach it yet (they need the original network encryption and a DNAS bypass; see
-  `research\ONLINE.md` §8).
+- Native PS2/PCSX2 support is separate experimental interoperability work; do not assume port/native cross-play
+  or native-client security is verified. See `research\ONLINE.md` §8.
 
 ### Hosting behind a home router (port-only)
 

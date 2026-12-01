@@ -92,7 +92,6 @@ struct CombatPlaySession::Impl {
     std::vector<float> shake;                      // actor +352c
     std::int32_t fp{};
     std::vector<CombatBackpack> backpacks;
-    std::vector<std::uint32_t> pending_network_pickups;
     CombatPlayInput input;
     bool in_frame{};
     CombatPlayFrame frame;
@@ -110,16 +109,18 @@ struct CombatPlaySession::Impl {
         ActorAimMessage aim;
     };
     std::deque<PendingAction> pending;
+    CombatPlaySession::NestedNetworkAction nested_network_action;
+    PendingAction network_action(std::size_t actor,const NpcAiSend& action);
+    void deliver_pending_action(const PendingAction& action);
     // The AI controllers' fire notices +cc (0014f460) by actor.
     std::vector<std::function<void(std::uint64_t,bool)>> fire_notices;
     std::unique_ptr<CombatThrows> throws;          // CombatPlayConfig::throws
     // CombatPlayConfig::backpack_world: the list *004f7f30, the clock *004f7f70
-    // (0 at the session start) and, per actor, whether a backpack destroy
-    // 00254770 wrote its +3464 = 0 since its last drop.
+    // (0 at the session start) and each actor's exact +3464 backpack handle.
     BackpackObjectList backpack_list;
     std::uint32_t backpack_clock{};
     std::vector<BackpackCrateSnapshot> crate_snapshots;   // *004f7f48 (00256b40)
-    std::map<std::size_t,bool> owner_cleared_3464;
+    std::map<std::size_t,std::uint64_t> owner_backpack_3464;
     // The flashlight objects +33ec (roles 1 / 3) by actor, their lit spots'
     // IDs (0040c240 category 0xe7 over session-local counters), the local
     // player's pad state (input +a6 / +104), the Flash* variables and the
@@ -364,10 +365,24 @@ struct CombatPlaySession::Impl {
                         config.net_backpack_unbind(b.object.word(0x10),b.address);
                 }
                 break;
-            case K::clear_owner_3464:owner_cleared_3464[actor_at(e.a)]=true;break;
+            case K::clear_owner_3464:owner_backpack_3464[actor_at(e.a)]=0;break;
             case K::net_bind:
                 if(!config.net_backpack_bind)fail("003fb650: the LAN backpack NetMap bridge is not supplied");
                 config.net_backpack_bind(e.a,e.b,e.c);
+                break;
+            case K::release:
+                // Every 00254770 caller schedules the backpack's destructor,
+                // including timeout and RemoveAllBackpacks, not only pickups.
+                // Hotbox releases have a separate address domain.
+                if(e.a==b.address){
+                    if(const auto& release=config.backpack_world->release_3cb230)
+                        release(b.address,[this,address=b.address]{
+                            auto& removed=backpack_at(address);
+                            removed.object.set_word(4,0);           // 003cb330: dead receiver
+                            removed.object.set_word(0xc,0xf0fffff0U);
+                            removed.deleted=true;
+                        });
+                }
                 break;
             case K::inventory_send:
                 if(!config.net_backpack_send)fail("003c9420: the LAN backpack message bridge is not supplied");
@@ -384,9 +399,6 @@ struct CombatPlaySession::Impl {
         backpack_object_destroy(b.address,backpack_list,object_host(),b.object_events);   // 00254770
         b.destroyed=true;
         apply_object_events(b,from);
-        // 00254974: 003cb230(bp, 0.1), the deferred delete (Checkpoint 132el6: hosted when the play supplies it).
-        if(const auto& release=config.backpack_world->release_3cb230)
-            release(b.address,[this,address=b.address]{backpack_at(address).deleted=true;});
     }
     // The contents' events from index `from`: 003ce980 (+2d = 1), 0040c9d0,
     // the box words and removal, and the destroy 00254770 at check_empty.
@@ -434,7 +446,7 @@ struct CombatPlaySession::Impl {
         c.keep_owner=keep_owner;
         BackpackDropActor d=drop_actor(a);
         backpack_object_construct(c,d,backpack_list,object_host(),b.object_events,db);
-        if(keep_owner)owner_cleared_3464[a]=false;
+        if(keep_owner)owner_backpack_3464[a]=b.handle;
         apply_object_events(b,0);
         // The death path 001a3520 sends cNetBackpackMsg type 0 only after cWeapon_InitBackpack and the flak jacket
         // (send_dead_drop_backpack, 133lt2: the message packs the contents). D-pad Down calls 00257640 directly and
@@ -467,6 +479,9 @@ struct CombatPlaySession::Impl {
     }
     void receive_backpack(std::uint8_t type,std::uint8_t owner,std::uint32_t id,std::uint32_t target,
                           const std::vector<std::uint8_t>& contents){
+        // 002816cc reads owner with lb; keep its signed word and routing sentinel.
+        const auto owner_word=static_cast<std::uint32_t>(static_cast<std::int32_t>(std::bit_cast<std::int8_t>(owner)));
+        const auto owner_recipient=static_cast<std::uint16_t>(owner_word);
         // 00281680 cBackpack_Unpack for types 0 and 3 (133lt2): the sender's contents replace the local ones.
         const auto unpack=[&](CombatBackpack& b){
             if(contents.empty())fail("00281680: a cNetBackpackMsg type "+std::to_string(type)+" without its packed contents");
@@ -484,7 +499,7 @@ struct CombatPlaySession::Impl {
         if(type==0){
             // PORT-ONLY: a backpack this console already holds under the ID is updated in place (the original
             // allocates a second object under the same ID; nGobjManager's duplicate handling is not established).
-            if(bp){bp->object.set_word(0x308,owner);unpack(*bp);return;}
+            if(bp){bp->object.set_word(0x308,owner_word);unpack(*bp);return;}
             if(!config.net_actor||!config.backpack_world)fail("00281680: the remote backpack constructor is not hosted");
             const auto actor=config.net_actor(target);
             if(!actor)fail("00281680: a cNetBackpackMsg target is not an actor of the session");
@@ -495,13 +510,15 @@ struct CombatPlaySession::Impl {
             BackpackObjectCreate c;
             c.object=&b.object;c.address=b.address;c.transform=&b.transform;
             c.transform_address=0xb8000000U+static_cast<std::uint32_t>(n);
-            c.clock_4f7f70=backpack_clock;c.network_id=id;c.network_owner=owner;
+            c.clock_4f7f70=backpack_clock;c.network_id=id;
+            c.keep_owner=!(world.actor(*actor).player_controller()||net_player(*actor));   // 00281700..00281748: !controller->IsPlayer()
             if(config.backpack_world->register_remote_id)config.backpack_world->register_remote_id(id);
             backpack_object_construct(c,drop_actor(*actor),backpack_list,object_host(),b.object_events,db);
             apply_object_events(b,0);
             auto& made=backpacks[n];
+            made.object.set_word(0x308,owner_word);   // receiver assignment follows constructor NetMap binding
             unpack(made);
-            if(made.object.byte(0x2f1)==0)owner_cleared_3464[*actor]=false;   // if (t && !+2f1) t->+3464 = bp
+            if(made.object.byte(0x2f1)==0)owner_backpack_3464[*actor]=made.handle;   // if (t && !+2f1) t->+3464 = bp
             frame.backpacks.push_back(n);
             return;
         }
@@ -525,32 +542,32 @@ struct CombatPlaySession::Impl {
         const auto local=static_cast<std::uint8_t>(config.net_local_index());
         if(type==2){
             if(bp->object.word(0x308)==local&&bp->object.byte(0x2f2)==0){
-                bp->object.set_word(0x308,owner);
+                bp->object.set_word(0x308,owner_word);
                 config.net_backpack_send(4,owner,id,id,0xffff,{});
-                config.net_backpack_send(3,0xff,id,id,owner,packed_contents(*bp));
-            }else config.net_backpack_send(5,static_cast<std::uint8_t>(bp->object.word(0x308)),id,id,owner,{});
+                config.net_backpack_send(3,0xff,id,id,owner_recipient,packed_contents(*bp));
+            }else config.net_backpack_send(5,static_cast<std::uint8_t>(bp->object.word(0x308)),id,id,owner_recipient,{});
         }else if(type==3){
             unpack(*bp);                                        // 00281680: cBackpack_Unpack before the switch
             if(bp->object.word(0x308)!=local){
                 bp->object.set_word(0x308,local);
                 bp->object.set_byte(0x2f2,1);
-                pending_network_pickups.push_back(id);
+                world.actor(config.player).receive_backpack_acceptance(id,[this](std::uint32_t key,PlayerButtonState& state){
+                    trigger_backpack(key,state,true);
+                });
             }
         }else if(type==4){
-            if(owner!=local)bp->object.set_word(0x308,owner);
+            if(owner!=local)bp->object.set_word(0x308,owner_word);
         }else if(type==5){
-            bp->object.set_word(0x308,owner);                  // p->obj->owner = p->owner
+            bp->object.set_word(0x308,owner_word);                  // p->obj->owner = p->owner
             frame.notes.push_back("00281680: Backpack already in use");
         }
     }
     // The actor's +3464: its last dropped backpack until a destroy 00254770
-    // cleared the word (owner_cleared_3464).
+    // cleared the word. Store the exact handle; later unrelated drops do not replace it.
     CombatBackpack* carried_backpack(std::size_t a){
-        const auto it=owner_cleared_3464.find(a);
-        if(it==owner_cleared_3464.end()||it->second)return nullptr;
-        for(auto b=backpacks.rbegin();b!=backpacks.rend();++b)
-            if(!b->crate&&b->actor==a&&!b->destroyed)return &*b;
-        return nullptr;
+        const auto it=owner_backpack_3464.find(a);
+        if(it==owner_backpack_3464.end()||it->second==0)return nullptr;
+        return &backpack(it->second);
     }
     // Loader_LoadInventoryDefs 001c2a10 ("INV:"): per record 00257480,
     // Mem_Alloc(0, 0x318), cBackpack_ctor 00257f30 and 00257620(*004f7f30,
@@ -648,10 +665,10 @@ struct CombatPlaySession::Impl {
     // +54 true, +14 = 1, virtual +68 = the local DME client in multiplayer
     // (otherwise 0), +178 = 0: CombatPlayConfig::backpack_world), then the
     // picker's +1bc / +17c written back.
-    void trigger_backpack(std::uint32_t key,PlayerButtonState& buttons){
+    void trigger_backpack(std::uint32_t key,PlayerButtonState& buttons,bool direct_acceptance=false){
         const auto i=backpack_of_key(key);
         if(!i)fail("001774c8: a trigger to an object that is not a backpack of the session");
-        if(!in_frame)fail("a backpack pickup outside begin_frame / end_frame");
+        if(!direct_acceptance&&!in_frame)fail("a backpack pickup outside begin_frame / end_frame");
         auto& b=backpacks[*i];
         const auto a=config.player;
         actors->collect_inventory_view(a,*combat);
@@ -667,7 +684,9 @@ struct CombatPlaySession::Impl {
         picker.word_184=buttons.zone_count_134;
         const auto from=b.events.size();
         const auto host=weapon_host(b.address,&ops);
-        WeaponBackpackOps(b.object,db,host,b.events).receive(true,picker,actor);
+        WeaponBackpackOps bp(b.object,db,host,b.events);
+        if(direct_acceptance)bp.picker_update(picker,actor);   // 001762c0; no 00254600 ownership/fade gate
+        else bp.receive(true,picker,actor);
         buttons.pickup_16c=picker.pickup_1bc!=0;buttons.interaction_12c=picker.confirm_17c!=0;
         combat->check_events(inventory_events);
         actors->publish_inventory_view(a,*combat);
@@ -1769,7 +1788,10 @@ struct CombatPlaySession::Impl {
                 continue;
             }
             if(!e.discharge||e.discharge->kind!=WeaponDischargeEvent::Kind::reload_action)continue;
-            PendingAction q;q.actor=e.actor;q.kind=PendingAction::Kind::reload;pending.push_back(q);
+            if(nested_network_action){
+                NpcAiSend action;action.kind=NpcAiSend::Kind::action;action.action=0x3c;action.action_kind=0;action.transport=0;
+                nested_network_action(e.actor,action);
+            }else{PendingAction q;q.actor=e.actor;q.kind=PendingAction::Kind::reload;pending.push_back(q);}
         }
     }
     // Checkpoint 132f12: the player statistics into the local agent record
@@ -2165,6 +2187,15 @@ CombatPlaySession::CombatPlaySession(ActorWorld& world,const WeaponDatabase& dat
     s.combat->set_weapon_models(s.config.weapon_models);
     if(s.config.npc_dmg_aim_thresh)s.combat->set_npc_dmg_aim_thresh(s.config.npc_dmg_aim_thresh);
     s.combat->set_multiplayer(static_cast<bool>(s.config.net_record));      // 005721c8 (132ln5h): 0013ff40's cOutOfAmmoMsg gate
+    s.combat->set_controller_player([self=&s](std::size_t actor){
+        return self->world.actor(actor).player_controller()||self->net_player(actor);
+    });
+    s.combat->set_inventory_ammo_perk([self=&s](std::size_t actor)->std::optional<bool>{
+        if(actor==self->config.player)return self->config.increased_ammo.value_or(false);
+        if(self->net_player(actor))return self->config.network_ammo_perk?
+            self->config.network_ammo_perk(actor).value_or(false):false;
+        return std::nullopt;
+    });
     s.combat->construct_inventories(s.config.with_object);
     s.shake.assign(n,0.0F);
     for(std::size_t a=0;a<n;++a)s.create_flashlight(a);                  // 001b5fe0 -> 0045bad0
@@ -2237,6 +2268,8 @@ CombatPlaySession::CombatPlaySession(ActorWorld& world,const WeaponDatabase& dat
     }
     if(s.config.innocent_hit_chance)s.combat->set_innocent_hit_chance(s.config.innocent_hit_chance);
     PadCombatHooks hooks;
+    hooks.dead=[self]{self->state.pick_c8={};self->pad.lock_c0=0;self->pad.lock_id_c4=-1;self->recent.clear();};
+    hooks.respawn=[self]{self->pad.timer_11c=0.0F;self->pad.buffer_120=0.0F;};
     hooks.targeting=[self](PadCombatFields& f){self->targeting_stage(f);};
     hooks.weapon=[self](PadCombatFields& f){self->weapon_stage(f);};
     hooks.crosshair=[self](PadCombatFields& f){self->crosshair_stage(f);};
@@ -2363,50 +2396,41 @@ CombatPlaySession::~CombatPlaySession(){
 
 void CombatPlaySession::set_lights(LevelLights* lights){impl_->config.lights=lights;impl_->actors->set_torch_lights(lights);}
 
+void CombatPlaySession::Impl::deliver_pending_action(const PendingAction& q){
+    if(q.kind==PendingAction::Kind::reload){
+        reload(q.actor);
+        actors->collect_inventory_views(*combat);
+    }else if(q.kind!=PendingAction::Kind::aim){
+        ActorFireRequest r=q.fire;
+        if(q.kind==PendingAction::Kind::ai_fire){
+            r.target=r.target_id==-1?0:find(r.target_id);
+            if(r.target==0)r.target_id=-1;
+        }
+        const auto from=frame.events.size();
+        combat->queue_fire(q.actor,r);
+        combat->pump(frame.events);
+        actors->publish_inventory_views(*combat);
+        ai_fire_notices(frame.events,from);
+        queue_reloads(frame.events,from);
+        actors->collect_inventory_views(*combat);
+    }else if(!handle_actor_aim_action(actors->aim_state(q.actor),q.aim,aim_host(q.actor)))
+        fail("an AI action the aim handler does not take");
+}
+
 void CombatPlaySession::begin_frame(const CombatPlayInput& input){
     auto& s=*impl_;
     if(s.in_frame)fail("begin_frame twice");
     if(!(input.dt>0.0F))fail("dt must be positive");
     s.in_frame=true;s.input=input;
-    auto notes=std::move(s.frame.notes);   // registrations and drops made between frames
-    auto dropped=std::move(s.frame.backpacks);
-    auto flashlight=std::move(s.frame.flashlight); // network state changes arrive before begin_frame
-    s.frame=CombatPlayFrame{};s.frame.notes=std::move(notes);s.frame.backpacks=std::move(dropped);
-    s.frame.flashlight=std::move(flashlight);
-    auto network_pickups=std::move(s.pending_network_pickups);
-    s.pending_network_pickups.clear();
-    for(const auto key:network_pickups){
-        // The queued player zone event resolves its ID again (00177380); a removed object does nothing.
-        if(!s.backpack_of_key(key))continue;
-        PlayerButtonState buttons;
-        buttons.pickup_16c=true;
-        s.trigger_backpack(key,buttons);
-    }
+    // end_frame clears the previous result. Retain events produced by ordered
+    // network delivery between frames, including fire/reload effects.
     s.actors->collect_inventory_views(*s.combat);
     // The pump (001a92a0) in send order: 001aa000 -> 001960c0 for a fire
     // request, the aim / look handlers for the NPCs' actions.
     auto pending=std::move(s.pending);s.pending.clear();
-    for(auto& q:pending){
-        if(q.kind==Impl::PendingAction::Kind::reload){
-            s.reload(q.actor);
-            s.actors->collect_inventory_views(*s.combat);
-        }else if(q.kind!=Impl::PendingAction::Kind::aim){
-            ActorFireRequest r=q.fire;
-            if(q.kind==Impl::PendingAction::Kind::ai_fire){
-                r.target=r.target_id==-1?0:s.find(r.target_id);
-                if(r.target==0)r.target_id=-1;
-            }
-            const auto from=s.frame.events.size();
-            s.combat->queue_fire(q.actor,r);
-            s.combat->pump(s.frame.events);
-            s.actors->publish_inventory_views(*s.combat);
-            s.ai_fire_notices(s.frame.events,from);
-            s.queue_reloads(s.frame.events,from);
-            s.actors->collect_inventory_views(*s.combat);
-        }else if(!handle_actor_aim_action(s.actors->aim_state(q.actor),q.aim,s.aim_host(q.actor)))
-            fail("an AI action the aim handler does not take");
-    }
-    s.apply_shakes(s.frame.events,0);
+    const auto event_begin=s.frame.events.size();
+    for(const auto& q:pending)s.deliver_pending_action(q);
+    s.apply_shakes(s.frame.events,event_begin);
     s.actors->publish_inventory_views(*s.combat);
 }
 
@@ -2480,9 +2504,12 @@ std::string CombatPlaySession::net_weapon_message(std::size_t actor,std::int8_t 
     auto& s=*impl_;
     s.actors->collect_inventory_view(actor,*s.combat);
     std::vector<WeaponInventoryEvent> ev;
-    // The received message uses the network-driven weapon forms; even a message to this console's own player must
-    // never send a second cNetWeaponMsg. The false argument before events is IncreasedAmmo, not the send switch.
-    auto ops=s.combat->inventory_ops(actor,false,ev,false);
+    // Received operations are quiet, but 001861f0 still consults the addressed player's own perk.
+    const auto remote=s.config.network_ammo_perk?s.config.network_ammo_perk(actor):std::nullopt;
+    const bool increased=actor==s.config.player?s.config.increased_ammo.value_or(false):remote.value_or(false);
+    auto host=s.combat->inventory_host(actor,increased,false);
+    if(remote)host.player=true; // retail NetPlayer virtual +54 (002d7c70), despite the port's AI stand-in
+    WeaponInventoryOps ops(s.combat->inventory(actor),s.db,host,ev);
     if((op==0||op==1||op==3||op==4)&&ops.inventory().slots.size()<=slot)
         fail("001b3b60: a cNetWeaponMsg slot "+std::to_string(slot)+" past the slot array");
     std::string note;
@@ -2768,9 +2795,8 @@ std::string CombatPlaySession::add_player_item(std::int32_t item){
     return text;
 }
 
-void CombatPlaySession::queue_network_actor_action(std::size_t actor,const NpcAiSend& m){
-    auto& s=*impl_;
-    if(actor>=s.world.size())fail("a received actor action for an absent human");
+CombatPlaySession::Impl::PendingAction CombatPlaySession::Impl::network_action(std::size_t actor,const NpcAiSend& m){
+    if(actor>=world.size())fail("a received actor action for an absent human");
     if(m.kind!=NpcAiSend::Kind::action||m.transport!=0)
         fail("a received actor action with the wrong message kind or transport");
     const auto kind=m.action_kind;
@@ -2781,19 +2807,34 @@ void CombatPlaySession::queue_network_actor_action(std::size_t actor,const NpcAi
     const bool fire=m.action==0x3b&&kind==0xb;
     const bool reload=m.action==0x3c&&kind==0;
     if(!aim&&!fire&&!reload)fail("a received actor action or parameter kind that combat does not host");
-    Impl::PendingAction q;q.actor=actor;
+    PendingAction q;q.actor=actor;
     if(fire){
-        q.kind=Impl::PendingAction::Kind::ai_fire;
+        q.kind=PendingAction::Kind::ai_fire;
         q.fire.target_id=m.word_30;q.fire.subtarget=m.word_34;
         q.fire.aim_view=m.byte_38!=0;q.fire.point=m.point;q.fire.power=m.power_50;
-    }else if(reload)q.kind=Impl::PendingAction::Kind::reload;
+    }else if(reload)q.kind=PendingAction::Kind::reload;
     else{
-        q.kind=Impl::PendingAction::Kind::aim;
+        q.kind=PendingAction::Kind::aim;
         q.aim.action=static_cast<std::uint8_t>(m.action);q.aim.kind=kind;
         q.aim.word_2c=static_cast<std::uint32_t>(m.word_2c);q.aim.point_30=m.point;
         if(kind==0xb){q.aim.object_30=m.word_30;q.aim.subtarget_34=m.word_34;}
     }
-    s.pending.push_back(q);
+    return q;
+}
+void CombatPlaySession::queue_network_actor_action(std::size_t actor,const NpcAiSend& message){
+    impl_->pending.push_back(impl_->network_action(actor,message));
+}
+void CombatPlaySession::receive_network_actor_action(std::size_t actor,const NpcAiSend& message,NestedNetworkAction nested){
+    auto& s=*impl_;
+    auto previous=std::move(s.nested_network_action);
+    struct Restore{NestedNetworkAction& target;NestedNetworkAction previous;~Restore(){target=std::move(previous);}} restore{s.nested_network_action,std::move(previous)};
+    s.nested_network_action=std::move(nested);
+    const auto action=s.network_action(actor,message);
+    s.actors->collect_inventory_views(*s.combat);
+    const auto from=s.frame.events.size();
+    s.deliver_pending_action(action);
+    s.apply_shakes(s.frame.events,from);
+    s.actors->publish_inventory_views(*s.combat);
 }
 
 NpcCombatLink CombatPlaySession::npc_combat_link(std::size_t actor){
@@ -2839,6 +2880,9 @@ NpcCombatLink CombatPlaySession::npc_combat_link(std::size_t actor){
     // actor's own step, the death notice between steps).
     link.inventory=[self,actor]{self->actors->collect_inventory_view(actor,*self->combat);return &self->combat->inventory(actor);};
     link.inventory_changed=[self,actor]{self->actors->publish_inventory_view(actor,*self->combat);};
+    link.inventory_network=[self,actor](std::uint8_t op,std::uint8_t slot,std::int32_t value){
+        self->combat->send_inventory_network(actor,op,slot,value);
+    };
     link.database=&self->db;
     link.killer=[self](std::uint64_t k)->std::optional<NpcKillerView>{
         const auto v=self->find_index(k);
@@ -2848,6 +2892,7 @@ NpcCombatLink CombatPlaySession::npc_combat_link(std::size_t actor){
         return NpcKillerView{self->world.actor(*v).player_controller()||self->net_player(*v),self->world.actor(*v).byte_14()!=0};
     };
     link.killer_hostile=[self,actor](std::uint64_t k){return self->enemy(k,self->world.actor(actor).handle());};
+    link.ignition_credit_3488=[self,actor]{return self->throws?self->throws->ignition(actor).byte_3488:std::uint8_t{0};};
     link.remote_statistics=[self,actor](std::uint64_t victim,std::uint64_t killer,std::uint8_t type,std::uint8_t category){
         if(!self->config.net_actor_key||!self->config.net_kill_statistics)
             fail("00186f30's remote-player cNetUpdateStatsMsg bridge is not supplied");
@@ -2902,10 +2947,11 @@ NpcCombatLink CombatPlaySession::npc_combat_link(std::size_t actor){
     link.add_backpack_armor=[self](std::uint64_t h,std::int32_t armor,std::int32_t max_armor){
         self->backpack(h).armor=std::array<std::int32_t,2>{armor,max_armor};
         self->add_backpack_contents(h,[&](WeaponBackpackOps& ops){ops.add_armor(armor,max_armor);});};
-    link.backpack_cleared_3464=[self,actor](std::uint64_t h){
-        (void)self->backpack(h);
-        const auto it=self->owner_cleared_3464.find(actor);
-        return it!=self->owner_cleared_3464.end()&&it->second;};
+    link.backpack_owner_3464=[self,actor]()->std::optional<std::uint64_t>{
+        const auto it=self->owner_backpack_3464.find(actor);
+        if(it==self->owner_backpack_3464.end())return std::nullopt;
+        return it->second;
+    };
     // N5b: the AI's aim block (virtual +60 = 0022f5b0, the component's skill
     // +38), its transport-0 combat actions, the gate's direct discharge and
     // the fire notice +cc of the discharges the session runs.
@@ -3319,7 +3365,7 @@ std::vector<NpcDeathNoticeEvent> CombatPlaySession::apply_remote_kill_statistics
     in.type=type;in.category=category;
     NpcDeathNoticeHost h;
     h.actor=s.world.actor(victim).handle();
-    h.actor_3488=0;
+    h.actor_3488=s.throws?s.throws->ignition(victim).byte_3488:0;
     h.killer=[&s](std::uint64_t killer)->std::optional<NpcKillerView>{
         const auto k=s.find_index(killer);
         if(!k)return std::nullopt;
@@ -3378,6 +3424,24 @@ const CombatThrows* CombatPlaySession::throws() const{return impl_->throws.get()
 CombatThrows* CombatPlaySession::throws(){return impl_->throws.get();}
 const Flashlight* CombatPlaySession::flashlight(std::size_t actor) const{return impl_->flashlight_of(actor);}
 bool CombatPlaySession::flashlight_on(std::size_t actor) const{return flashlight_is_on(impl_->flashlight_of(actor));}
+void CombatPlaySession::initialize_remote_human_inventory(std::size_t actor,const std::array<std::int16_t,6>& items){
+    auto& s=*impl_;
+    if(actor>=s.config.with_object.size()||s.world.actor(actor).player_controller())
+        fail("002c6b70 inventory requires a remote human stand-in");
+    s.config.with_object[actor]=true;
+    s.config.record_items[actor]=std::array<std::uint32_t,2>{0xffffffffU,0xffffffffU}; // 0048c0c8
+    s.combat->reset_inventory(actor,true);
+    s.hook(actor);
+    const auto perk=s.config.network_ammo_perk?s.config.network_ammo_perk(actor):std::nullopt;
+    auto host=s.combat->inventory_host(actor,perk.value_or(false),false);
+    host.player=true; // NetPlayer +54; +14 is clear, so no local switch sound
+    std::vector<WeaponInventoryEvent> events;
+    WeaponInventoryOps ops(s.combat->inventory(actor),s.db,host,events);
+    for(const auto item:items)if(item!=-1)ops.add(item,true,true);
+    if(items[0]!=-1)(void)ops.equip_item(items[0]);
+    s.combat->check_events(events);
+    s.actors->publish_inventory_view(actor,*s.combat);
+}
 void CombatPlaySession::create_remote_flashlight(std::size_t actor){
     auto& s=*impl_;
     if(actor>=s.config.with_object.size()||s.world.actor(actor).player_controller())

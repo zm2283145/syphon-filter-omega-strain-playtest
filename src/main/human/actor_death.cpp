@@ -158,12 +158,16 @@ ActorDeathResult handle_actor_death(ActorAnimationReceiverState& actions,std::in
     h.self_action(0x24);                                                 // 0018aa68 (transport 1)
     if(kind!=2)return result;                                            // 0018aa90
     result.handled=true;
+    if(h.network_death)h.network_death(code);                        // after kind check, before camera/physical changes
     if(actor.controller_is_player&&actor.byte_14&&actor.byte_326b){
         if(!h.pop_world_object)throw std::runtime_error("Actor death: world-pop host required for player +326b");
         h.pop_world_object();                                           // 0018ab68: 00131240(004ffb50)
         result.byte_326b=std::uint8_t{0};                               // 0018ab70
     }
-    if(actor.physical_present&&!(actor.controller_is_player&&actor.byte_14))result.physical_14=std::uint8_t{2};   // 0018abd0
+    if(actor.physical_present&&!(actor.controller_is_player&&actor.byte_14)){
+        result.physical_14=std::uint8_t{2};   // 0018abd0, before motion installs/dead-state callbacks
+        if(h.physical_shape)h.physical_shape(2);
+    }
     std::string name;
     float blend=bits(0x3f000000U);                                       // 0049d038 (0.5) at sp+89c
     bool immediate_dead=false;
@@ -231,7 +235,10 @@ ActorDeathResult handle_actor_death(ActorAnimationReceiverState& actions,std::in
             h.install(q,MotionInstallMode::reset);                       // 003ad500 (a2 = 3)
             result.motion=final_pose;
         }
-        if(actor.physical_present)result.physical_11=std::uint8_t{1};    // physical +11
+        if(actor.physical_present){
+            result.physical_11=std::uint8_t{1};    // physical +11 precedes 001a3780
+            if(h.physical_reset)h.physical_reset(1);
+        }
         h.dead_state();result.dead_state=true;                           // 001a3780
     }else{
     if(!h.resolve_id||!h.install)throw std::runtime_error("Actor death: motion install host required");

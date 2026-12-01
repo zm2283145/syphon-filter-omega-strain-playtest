@@ -127,6 +127,7 @@ struct ActorAnimationReceiverHost {
     // Both original sends use mode0. The first is descriptor4ea150 with its
     // sole word+24 item identifier; the second uses the resolved selection
     // sound preset4f1950 and owner virtual+c0(-1) position. Neither is immediate.
+    std::function<bool()> inventory_multiplayer; // live 005721c8; suppresses throw out-of-ammo notification
     std::function<void(std::uint64_t,std::int32_t,const ActorAnimationReceiverState&)> enqueue_inventory_empty;
     std::function<void(std::uint64_t,const ActorAnimationReceiverState&)> enqueue_inventory_selection_sound;
     // Original direct child-list clear, at the token's actual call point.

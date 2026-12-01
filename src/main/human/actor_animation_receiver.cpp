@@ -131,7 +131,8 @@ void release_inventory(ActorAnimationReceiverState& s,const ActorAnimationReceiv
     auto& entry=item.entries[mode];
     if(entry.count<1) {
         const auto owner=host.inventory_owner(item.owner);
-        if(owner.controller&&owner.player)host.enqueue_inventory_empty(owner.controller,entry.item,s);
+        if(owner.controller&&owner.player&&!(host.inventory_multiplayer&&host.inventory_multiplayer()))
+            host.enqueue_inventory_empty(owner.controller,entry.item,s);
         entry.item=-1;
         cycle_inventory_forward(s,cfg,host);
     } else {

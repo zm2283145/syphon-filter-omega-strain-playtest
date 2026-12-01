@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -47,6 +48,11 @@ struct Function {
     std::array<Word, 5> dispatch_fields{0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU, 0};
 };
 
+struct ScriptSubscript {
+    Word id{};
+    std::string name;
+};
+
 struct Script {
     Word version{};
     std::vector<Word> code;
@@ -55,6 +61,8 @@ struct Script {
     std::vector<ScriptEnum> enums;
     std::vector<Variable> variables;
     std::vector<Function> functions;
+    // Original loader uses these IDs to resolve function activation contexts.
+    std::vector<ScriptSubscript> subscripts;
 
     std::string type_key(Word type) const;
 };
@@ -77,7 +85,7 @@ struct Address {
 
 struct ObjectHandle {
     // message: a delivered message, valid only while its delivery runs.
-    enum class Kind { objective_manager, objective, script_interpreter, group, array, message };
+    enum class Kind { objective_manager, objective, script_interpreter, group, array, message, subscript };
     Kind kind{};
     Word id{};
     bool operator==(const ObjectHandle&) const = default;
@@ -179,6 +187,12 @@ public:
     // The default host captures no objects and throws.
     enum class ScheduleCapture { keep, id, clone, retain, refuse };
     virtual ScheduleCapture schedule_capture(const Script& script, Word type);
+    struct ScheduledObject {
+        Value value;
+        std::shared_ptr<void> lifetime;
+    };
+    // Own the clone until the scheduled callback is destroyed (including cancel).
+    virtual ScheduledObject clone_scheduled_object(const Value& object);
     // 003de680 (opcode 48): the address of member `member` of the script
     // class `type` (an entity script type such as NPC_Patroler) in the
     // non-null `object`'s entity storage: the type's link slot, then 003d9d20

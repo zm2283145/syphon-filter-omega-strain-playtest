@@ -136,9 +136,10 @@ void generator_send_pause_state(const GeneratorState& s, const GeneratorNetHost&
 void generator_send_min_spawn_distance(const GeneratorState& s, const GeneratorNetHost& net);  // 0021ca30
 void generator_send_reset_pulse(const GeneratorState& s, const GeneratorNetHost& net);       // 0021c9a0
 // 00221610's GeneratorData branch (00221a00..00221a88, the message type 004a4a78): kind 0 +d1 = value != 0, 1 +b8 =
-// cvt.s.w(value), 2 +c0 = 0, 3 *004f56c0 = the video frame counter (a word nothing else reads: no state here); any
+// cvt.s.w(value), 2 +c0 = 0, 3 *004f56c0 = the video frame counter (shared across generators); any
 // other kind nothing. Returns 1 (00221a8c).
-bool generator_receive_data(GeneratorState& s, std::uint8_t kind, std::int32_t value);
+bool generator_receive_data(GeneratorState& s, std::uint8_t kind, std::int32_t value,
+                            std::uint32_t& frame_stamp_4f56c0, std::uint32_t frame_5383c8);
 
 // 00221d20 for one GEN: record: +2c, +7c, +84, +88, +8c and +d2 from the
 // record, then (00222320..00222348) +c0 = +c4 = 0, +c8 = +c4, +d0 = 0,

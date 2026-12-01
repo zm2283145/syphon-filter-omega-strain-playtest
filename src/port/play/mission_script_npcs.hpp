@@ -76,6 +76,7 @@ public:
     using OtherTriggerReceiver = std::function<bool(const HotboxType3Trigger&)>;
     void set_other_trigger_receiver(OtherTriggerReceiver other) { other_trigger_receiver_ = std::move(other); }
     NpcAiComponent* component(Word npc) override;
+    std::optional<std::array<std::int32_t, 3>> remote_node_queries(Word npc) override;
     void activate(Word npc) override;
     bool activate_component(Word npc) override;
     void deactivate_anonymous(Word npc) override;
@@ -135,7 +136,10 @@ public:
         std::size_t actor{};
         NpcAiController* controller{};
     };
-    using ResetHost = std::function<ResetActor(Word npc, std::size_t old_actor)>;
+    // Save constructor inputs before invoking deactivate; destroy/rebuild only
+    // after it returns. 00148600 reads +3398 and the checkpoint before +4c.
+    using ResetHost = std::function<ResetActor(Word npc, std::size_t old_actor,
+        const std::function<void()>& deactivate)>;
     void set_reset_host(ResetHost host) { reset_ = std::move(host); }
     // Enclose old-controller deactivation, destruction, reconstruction and
     // script-entry rebind in one synchronous ownership transaction.
@@ -374,6 +378,7 @@ private:
     // 003cc820 (identity) of a script GOBJ argument as the NPC's perception
     // names it.
     std::uint32_t ai_object_gobj_id(const Entry& e, const AiObject& object) const;
+    std::uint32_t received_actor_gobj_id(std::uint64_t object, std::uint32_t fallback) const;
     std::uint64_t ai_object_handle(const Entry& e, const AiObject& object, const char* native) const;
     ActorWorld& world_;
     NpcAiSystem& system_;

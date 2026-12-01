@@ -87,6 +87,23 @@ void RuntimeObjectRegistry::remove(Word id) {
     objects_.erase(id);
 }
 
+RuntimeObjectHandle RuntimeObjectRegistry::unlink_retained(Word id) {
+    const auto& value=entry(id);
+    const RuntimeObjectHandle owner{RuntimeObjectHandle::Kind::world_object,id,value.generation};
+    retained_.emplace(value.generation,std::pair{id,value});
+    objects_.erase(id);
+    return owner;
+}
+
+void RuntimeObjectRegistry::destroy_retained(RuntimeObjectHandle owner) {
+    if(owner.kind!=RuntimeObjectHandle::Kind::world_object)
+        throw std::runtime_error("Retained destruction requires its owner handle");
+    const auto found=retained_.find(owner.generation);
+    if(found==retained_.end()||found->second.first!=owner.id)
+        throw std::runtime_error("Unknown retained runtime lifetime");
+    retained_.erase(found);
+}
+
 bool RuntimeObjectRegistry::visible(Word scope) const {
     if (!current_scope_) throw std::runtime_error("Runtime lookup has no current scope");
     for (std::optional<Word> cursor = scope; cursor; cursor = scopes_.at(*cursor))
@@ -111,19 +128,40 @@ Word RuntimeObjectRegistry::id_word(RuntimeObjectHandle handle) const {
     return handle.kind == RuntimeObjectHandle::Kind::world_object ? handle.id | 0x80000000U : handle.id;
 }
 
+const RuntimeObjectRegistry::Entry* RuntimeObjectRegistry::lifetime(RuntimeObjectHandle handle) const {
+    if(!handle.generation)return nullptr;
+    const auto matches=[&](const Entry& value){
+        return handle.kind==RuntimeObjectHandle::Kind::world_object?handle.generation==value.generation:
+            value.controller&&handle==*value.controller;
+    };
+    const auto current=objects_.find(handle.id);
+    if(current!=objects_.end()&&matches(current->second))return &current->second;
+    if(handle.kind==RuntimeObjectHandle::Kind::world_object){
+        const auto retained=retained_.find(handle.generation);
+        if(retained!=retained_.end()&&retained->second.first==handle.id)return &retained->second.second;
+    }else{
+        for(const auto& [generation,retained]:retained_)
+            if(retained.first==handle.id&&matches(retained.second))return &retained.second;
+    }
+    return nullptr;
+}
+
+RuntimeObjectHandle RuntimeObjectRegistry::project_owner(RuntimeObjectHandle owner, bool component) const {
+    if(owner.kind!=RuntimeObjectHandle::Kind::world_object)
+        throw std::runtime_error("Actor projection requires its owner handle");
+    const auto* value=lifetime(owner);
+    if(!value)throw std::runtime_error("Actor projection requires a live owner");
+    return component&&value->controller?*value->controller:owner;
+}
+
 bool RuntimeObjectRegistry::alive(RuntimeObjectHandle handle) const {
-    if (handle.generation == 0) return false;
-    const auto found = objects_.find(handle.id);
-    if (found == objects_.end()) return false;
-    if (handle.kind == RuntimeObjectHandle::Kind::world_object)
-        return handle.generation == found->second.generation;
-    return found->second.controller && handle == *found->second.controller;
+    return lifetime(handle)!=nullptr;
 }
 
 RuntimeObjectHandle RuntimeObjectRegistry::get_gobj(RuntimeObjectHandle controller) const {
     if ((controller.kind != RuntimeObjectHandle::Kind::ai && controller.kind != RuntimeObjectHandle::Kind::player)
         || !alive(controller)) throw std::runtime_error("GetGOBJ requires a live controller owner");
-    const auto& owner = objects_.at(controller.id);
+    const auto& owner = *lifetime(controller);
     return {RuntimeObjectHandle::Kind::world_object, controller.id, owner.generation};
 }
 

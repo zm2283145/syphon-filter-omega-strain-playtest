@@ -302,6 +302,9 @@ struct SoloActorConfig {
     // Fall start +30a4 before the first logic frame. Every actor loaded with the level holds -FLT_MAX (ff7fffff,
     // the teleport tail's value 001bd55c; emulator, EMULATOR_COMPARISON.md); 0 with a floor below about -19.5 is a death on frame 0.
     float fall_start_30a4{};
+    // 001b5fe0: full constructor matrix; 001b3460 initializes root/heading,
+    // and +33f0 keeps the original matrix. Overrides start/yaw when supplied.
+    std::optional<std::array<float,16>> initial_matrix;
 };
 // Actor +14 is 1 for the solo actor, as for every locally constructed object
 // (003cb0e0 in the root object constructor; cleared only for multiplayer
@@ -746,6 +749,9 @@ public:
     // The same message with transport 1 and event byte bit 0 (003c9420 calls
     // the component at once), e.g. the stance codes 2/3 and 4/5 of
     // 0019a700..0019a8f8.
+    // 001b3cb0 calls the actual NPC receiver synchronously for forwarded zone codes.
+    virtual void hotbox_message_immediate(SoloActorSimulation&,const HotboxActorEvent&){
+        throw std::runtime_error("Actor AI controller: a hotbox message is not hosted");}
     virtual void controller_message_immediate(SoloActorSimulation&,std::int32_t){
         throw std::runtime_error("Actor AI controller: an immediate animation controller message is not hosted");}
     // 00186da4..00186df8 (the kill, death code 2 outside category 2 with
@@ -848,6 +854,10 @@ struct PadCombatFields {
     bool far_200{};
 };
 struct PadCombatHooks {
+    // 00176d30: after fade/callback scheduling, clear input target handles/list.
+    std::function<void()> dead;
+    // 0024b410: CAS 17 clears input +11c/+120 after resetting pending priority.
+    std::function<void()> respawn;
     std::function<void(PadCombatFields&)> targeting;
     std::function<void(PadCombatFields&)> weapon;
     // 0x0024f928..0x0024f964: the crosshair 00241ec0 (after the button tail);
@@ -1169,6 +1179,8 @@ public:
     // 003c9420(notification, actor, 0): delivered by the next pump.
     // 134x3d: received (from the network: 003c9350, so set_ai_notification_network is not asked).
     void queue_ai_notification(const ActorAiNotification& notification,bool received=false);
+    // Already dequeued by the shared world pump: dispatch without another queue or network send.
+    bool deliver_ai_notification(const ActorAiNotification& notification);
     // Checkpoint 132zf8: the body carry (actor_body_carry.hpp) between the
     // actors of one world. The resolver gives the actor of an object handle
     // (null: none, or deleted: 0040c540 / 001adaf0 find nothing); the hooks
@@ -1183,6 +1195,7 @@ public:
     void set_actor_peers(ActorResolver resolve,const CarryHooks* hooks);
     // The pickup menu's kind-3 line (0025220c): the actor message (key
     // 0055d480) action 0x2b, +28 kind, +2c the body's key, queued (transport 0).
+    void receive_network_carry_pickup(std::uint64_t body,std::uint8_t kind_28);
     void queue_carry_pickup(std::uint64_t body,std::uint8_t kind_28);
     // 001e8ca0: the root of the relation tree +2fc0 (001ad8c0 links a carried
     // body under its carrier); the actor's own handle when unrelated.
@@ -1238,6 +1251,12 @@ public:
     // 0x11): the controller's script filter (00175fd0 -> 003e1aa0, type
     // NotifyCheckpointMsg) when the pump delivers it. Without a filter, or
     // when no handler takes it, it has no effect.
+    struct ControllerMessageTarget {
+        std::function<bool()> alive;
+        std::function<bool()> filter;
+    };
+    // CAS transport 0 targets the controller itself, captured at enqueue.
+    void set_controller_message_target(std::function<ControllerMessageTarget()> capture);
     using NotifyCheckpointScriptFilter=std::function<bool()>;
     void set_notify_checkpoint_filter(NotifyCheckpointScriptFilter filter);
     // cOutOfAmmoMsg (key 004ea150, vtable 004d91e0, +24 the item) to the
@@ -1253,10 +1272,16 @@ public:
     void queue_out_of_ammo(std::int32_t item);
     // MSGGAME_RESPAWN (key 004f7940, +24 = 0) queued to this actor: game::ReSpawn 0022e1d0 sends it as the
     // fade poll 00177c60 does; delivery is 001b45dc (revive 001898f0, or a live player's dead state 001a3780).
-    void queue_respawn();
+    void queue_respawn(std::optional<std::uint32_t> stamp = std::nullopt);
+    // Called while replaying the ordered remote actor message snapshot.
+    void receive_network_respawn(std::uint32_t stamp);
+    void set_message_clock(std::function<std::uint32_t()> clock);
+    void queue_received_ignition(std::uint32_t stamp,std::function<void()> apply);
+    std::uint32_t respawn_stamp() const;
     // 132ln5h14c: a death action (action 0x42 kind 2) another console sent (003e4f70's 003c9350, transport 0):
     // delivered at the next pump, 001a92a0 case 0x42 -> 0018a950(code).
     void queue_network_death(std::int32_t code);
+    void receive_network_death(std::int32_t code);
     using OutOfAmmoScriptFilter=std::function<bool(std::int32_t item)>;
     void set_out_of_ammo_filter(OutOfAmmoScriptFilter filter);
     // cWeaponVisChangeMsg (key 00583968, vtable 004e1140, byte +20 = 2, word
@@ -1272,6 +1297,7 @@ public:
     void queue_weapon_vis_change(std::int32_t value);
     using WeaponVisChangeScriptFilter=std::function<bool(std::int32_t value)>;
     void set_weapon_vis_change_filter(WeaponVisChangeScriptFilter filter);
+    void set_remote_weapon_vis_change_filter(WeaponVisChangeScriptFilter filter);
     // Script Enable/Disable(Hotbox) (0016fcd0/0016fbb0 -> virtual +0x64/+0x68
     // of vtable 004d9ac0 = 0016fd00/0016fbe0): +2c = 1/0. Their multiplayer
     // replication message (005721c8 set) is not sent in a solo game. The
@@ -1304,11 +1330,15 @@ public:
     using ObjectExists=std::function<bool(std::uint32_t key)>;
     using ObjectTrigger=std::function<void(std::uint32_t key,PlayerButtonState& component)>;
     void set_object_trigger_hooks(ObjectExists exists,ObjectTrigger trigger);
+    // 00281680 ->001762c0: use live player pickup flags without replaying a zone trigger.
+    void receive_backpack_acceptance(std::uint32_t key,ObjectTrigger begin_pickup);
 // The armor fields +33a0/+339c as the backpack pickup (WeaponBackpackOps) leaves them.
 void set_armor(std::int32_t armor_33a0,std::int32_t max_armor_339c);
 // Checkpoint 132zf4: the script stores SetHitPoints (003cc990: +40 = cvt.s.w(hp)) and SetInvulnerable
 // (001b8750: byte +33a4), and SetOnFire's 00186360(actor, 1, 0, 0, 0, -1.0) through the fire hooks'
 // ignite (fire_ignite throws naming 00186360 when the hooks have none).
+void set_named_character_health(std::int16_t value); // 002c6874: maximum and current health
+std::uint8_t network_death_code() const; // +3590 for named-character replication
 void set_health_40(float value);
 // Checkpoint 132ln5h4: the network section 001b1710 on a remote human (research/NET_INLEVEL.md 4.15): +0x31b5
 // (block +0x50 bit 0x20), the killed byte +0x33a5 (block +0x35) and the physical's +0x12 / +0x13 the action 0x43
@@ -1354,6 +1384,9 @@ void fire_ignite();
     // (action 0x1f set, so the revive's 001a3780 only clears 0x1b) is revived; anything else throws.
     void port_revive();
     const ActorCheckpoint& checkpoint() const;
+    // 002c6b70 -> 001b8130/001b5fe0: role3 constructor vitals/checkpoint
+    // from the create packet, after appearance selection and before activation.
+    void initialize_remote_human_health_checkpoint(const std::array<float,16>& matrix,std::int32_t health);
     void set_checkpoint(const std::array<float,3>& node_position,float node_yaw,std::string label="Checkpoint");
     // MSGGAME_ADD_CHECKPOINT sent with transport 0 (script SetCheckpoint,
     // 0022e080): queued behind the actor's pending messages; the next step's
@@ -1410,10 +1443,12 @@ void fire_ignite();
     };
     using ObjectActionResolver=std::function<std::optional<ResolvedObjectAction>(std::uint32_t)>;
     void queue_received_object_action(const TypedObjectAction& action,ObjectActionResolver resolve);
+    void receive_network_object_action(const TypedObjectAction& action,ObjectActionResolver resolve);
     // An action-0x28 request (game::StopPerformingAction 003e6300: kind 2,
     // +2c = 1) queued with transport 0; at the pump 001ad0e8 admits it
     // (actor_cancel_request_admitted) and queues action 0x29.
     void queue_cancel_request(std::uint8_t kind,std::uint32_t word_2c);
+    void receive_network_cancel_request(std::uint8_t kind,std::uint32_t count);
     // Game world 004ffb50 active object list (+c4) as the object actions push
     // and the tokens 0x68/0x6a pop it.
     const ActorWorldStack& world_objects() const;
@@ -1694,6 +1729,10 @@ void fire_ignite();
     // The AI dispatcher's path-link running jump (00151d30 link types 5 / 0xd
     // / 0xc): the CAS action 0x15 / 0x16 of kind 4 (vtable 004e0140) with the
     // point +30, queued (transport 0); the pump hands it to 001914c0.
+    void receive_network_interact(std::int32_t action,std::uint32_t mask,
+        std::optional<std::uint64_t> support,const RootParentTransform& placement);
+    void receive_network_basic_action(std::int32_t action);
+    void receive_network_running_jump(std::int32_t action,const RootVector& payload);
     void queue_running_jump(std::int32_t action,const RootVector& payload);
     // 001b0e88..0ebc (from 001b0a50): physical +330 = +320 = +310 = 0 and
     // +300 = +2f0.

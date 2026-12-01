@@ -33,6 +33,7 @@
 #include "game_sound.hpp"
 #include "gui_decor.hpp"
 #include "gui_runtime.hpp"
+#include "hud_net_lobby.hpp"
 #include "movie_player.hpp"
 #include "movie_pss.hpp"
 #include "movie_subtitles.hpp"
@@ -317,6 +318,7 @@ public:
     bool gui_active() const { return app_28_ != 0; }
     // 002cbad0 ran this frame (state 2 draws the canvas).
     bool gui_drawn() const { return drawn_; }
+    HudNetLobby* lan_lobby() { return lan_lobby_.get(); }
     const std::string& loading_screen() const { return loading_name_; }
     // The movie playing (G+b0) and its last decoded picture.
     bool movie_playing() const { return g_.player_b0 != nullptr; }
@@ -727,6 +729,9 @@ private:
     void gui_resume(bool nested = false);
     void music(std::int32_t value);   // 002c9af0
     void prologue();                  // 00167c40 before the state blocks
+    void lan_lobby_frame();
+    void lan_lobby_back();
+    void lan_lobby_enter(const gui::GuiHost::LanGame& game, bool host);
     template <class F> void front_end_sound(F&& f);   // 003caa50 under the 004ffc90 "FRONTEND" swap
     template <class F> void in_runtime(F&& f);
     gui::PadInput pad_input() const;
@@ -747,6 +752,9 @@ private:
     gui::GuiRuntime rt_;
     std::deque<UsbKeyReport> usb_keys_;
     GuiDecor decor_;
+    std::unique_ptr<HudNetLobby> lan_lobby_;
+    std::optional<gui::GuiHost::LanGame> lan_joining_;
+    std::int64_t lan_join_deadline_ = 0;
     GameFlow g_;
     FlowGui gui_;
     FlowApp app_{0, 640, 448, 0x1e};

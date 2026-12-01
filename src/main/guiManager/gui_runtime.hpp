@@ -1931,6 +1931,8 @@ extern const std::array<std::array<std::int32_t, 3>, 15> end_award_rows;
 
 // 0048c160: the 18 level names (17 missions, then TRAINING).
 extern const std::array<const char*, 18> cc_level_names;
+// 004acb30: multiplayer mission index -> Command Center level.
+inline constexpr std::array<std::int32_t, 9> online_mission_levels = {0, 1, 2, 4, 5, 8, 12, 13, 16};
 // Checkpoint 132pt1: whether the original offers the level in an online (co-op) game: the command centre's levels 00297020
 // with app +30 (the online level table 004acc70; TRAINING only offline). The CPU partners join only these levels.
 bool command_centre_online_level(const std::string& level);

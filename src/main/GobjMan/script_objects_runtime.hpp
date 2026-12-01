@@ -32,6 +32,11 @@ public:
     // gives null, while handles already held stay alive until remove.
     void hide(Word id);
     void remove(Word id);
+    // Remove lookup membership while preserving existing pointers until the
+    // delayed native destructor. The returned owner identifies that lifetime,
+    // independently of a later registration using the same ID.
+    RuntimeObjectHandle unlink_retained(Word id);
+    void destroy_retained(RuntimeObjectHandle owner);
     RuntimeObjectHandle resolve(Word raw_id) const;
     // 003e04c0: the ID word for a live handle (bit 31 for the registered
     // object itself, clear for its controller); null gives 0xffffffff.
@@ -40,6 +45,10 @@ public:
     // deliberately distinct from lifetime. Null and stale handles are not alive.
     bool alive(RuntimeObjectHandle handle) const;
     RuntimeObjectHandle get_gobj(RuntimeObjectHandle controller) const;
+    // Project this particular owner through its current controller (0015c060),
+    // without resolving its ID through the traversal tree. Hidden/unlinked
+    // owners remain usable; a replacement registered under the ID is unrelated.
+    RuntimeObjectHandle project_owner(RuntimeObjectHandle owner, bool component) const;
 
 private:
     struct Entry {
@@ -52,11 +61,13 @@ private:
     std::map<Word, std::optional<Word>> scopes_;
     std::optional<Word> current_scope_;
     std::map<Word, Entry> objects_;
+    std::map<std::uint64_t,std::pair<Word,Entry>> retained_;
     std::uint64_t next_generation_{1};
     std::array<Word, 256> counters_{};
     std::uint64_t generation();
     RuntimeObjectHandle insert(Word id, Word scope, bool npc);
     Entry& entry(Word id);
+    const Entry* lifetime(RuntimeObjectHandle handle) const;
     bool visible(Word scope) const;
 };
 

@@ -1,11 +1,14 @@
+#include "network_message_queue.hpp"
 #include "lan_net_core.hpp"
 
 #include "dme_library.hpp"
 #include "net_registrations.hpp"
 #include "npc_generator.hpp"
+#include "spawned_npc_msg.hpp"
 #include "player_camera.hpp"
 #include "static_instance.hpp"
 #include "team_setup.hpp"
+#include "weapon_inventory.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -119,6 +122,8 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4a4a68, 4, 0x4a4ab0);
     m.write(0x4a4a70, 4, 0x4a4ad0);
     m.write(0x4a4a78, 4, 0x4a4af0);
+    m.write(0x4a4a80, 4, 0x4a4b60);
+    m.write(0x4a4a88, 4, 0x4a4b90);
     // 004d3600: MSGGAME_NET_OBJECTIVE_MESSAGE's class name is distinct from the action class.
     // Only pointer identity is used here; this port address stands in for its rodata string.
     m.write(0x51f0b0, 4, 0x4de4f0);
@@ -211,6 +216,8 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4da690 + 0x1c, 4, 0x185a30);
     // PORT-ONLY: the characters' stand-ins (the header). The character list 0x004ffd44 is a nonzero block that
     // 0040b6d0 / 0040b790 identify; the game's list is not mirrored.
+    m.write(kHumanVtable + 0xc, 4, 0x1b3b60);
+    m.write(kHumanVtable + 0x14, 4, 0x15c060);
     m.write(kHumanVtable + 0x20, 4, kFnNop);
     // 132ln5h14c: the human's virtual +0x18 (00184cc0: networked), as 0x004da690's: 002c6b70's 003cc990(.., 0)
     // sends the remote human's health message.
@@ -262,6 +269,7 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(kFloorSource, 4, 0);
     m.write(0x4da690 + 0x18, 4, 0x184cc0);
     m.write(0x4da690 + 0xc, 4, 0x1b3b60);
+    m.write(0x4dfde0 + 0xc, 4, 0x3cb210);
     m.write(0x4da690 + 0x14, 4, 0x15c060);
     m.write(0x4d9300 + 0x8, 4, 0x15ac10);
     m.write(0x4d9300 + 0xc, 4, 0x15b470);
@@ -297,6 +305,7 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4e0880 + 0x8, 4, 0x16fd90);
     m.write(0x4e0880 + 0xc, 4, 0x3ff690);
     m.write(0x4e0880 + 0x10, 4, 0x3ff850);
+    m.write(kGeneratorVtable + 0xc, 4, 0x221610);
     m.write(kGeneratorVtable + 0x28, 4, kFnGenEnable);
     m.write(kGeneratorVtable + 0x2c, 4, kFnGenDisable);
     m.write(kGeneratorVtable + 0x20, 4, 0x2212d0);
@@ -345,6 +354,11 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4db600 + 0x8, 4, 0x157d20);
     m.write(0x4db600 + 0xc, 4, 0x222410);
     m.write(0x4db600 + 0x10, 4, 0x21d370);
+    for (const auto& row : {std::array<std::uint32_t,4>{0x4db660,0x157d90,0x222750,0x21d580},
+                           std::array<std::uint32_t,4>{0x4db640,0x21da00,0x222640,0x21d4d0},
+                           std::array<std::uint32_t,4>{0x4db620,0x21d990,0x222530,0x21d420}}) {
+        m.write(row[0]+8,4,row[1]);m.write(row[0]+12,4,row[2]);m.write(row[0]+16,4,row[3]);
+    }
     // 134x3c: nMSGGAME::cGeneratorDataMessage's vtable 0x004db5e0 (Generator_2.c D_004DB5E0: +8 the destructor
     // 0021c940, +0xc the clone 0021c830, +0x10 the serialiser 0021d110; .data).
     m.write(0x4db5e0 + 0x8, 4, 0x21c940);
@@ -924,8 +938,15 @@ std::uint32_t LanNetCore::receive_system_enabled(std::uint32_t data, bool enable
                    : disable_message_receive_003ff5d0(memory_, *this, data);
 }
 
-std::uint32_t LanNetCore::lookup_gobj(std::uint32_t id, bool allow_proxy) {
-    auto& m = memory_;
+std::uint32_t LanNetCore::lookup_gobj(std::uint32_t id, bool allow_transform) {
+    // Receive adapters must use the same original root/scope membership as
+    // direct 0040c540 calls when an actual object manager is installed.
+    if (original_object_scopes_.contains(memory_.read(0x571740))) {
+        Frame frame(sp_, 0x80);
+        const auto key = sp_ + 0x40;
+        memory_.write(key, 4, id);
+        return object_manager_lookup_id_0040c540(memory_, *this, key, sp_);
+    }
     if (id == 0 || id == 0xffffffffU) return 0;
     if (id == local_player_key()) return kLocalPlayer;
     for (const auto& [key, human] : remote_keys_)
@@ -934,27 +955,19 @@ std::uint32_t LanNetCore::lookup_gobj(std::uint32_t id, bool allow_proxy) {
     if (const auto gen = npc_generators_.find(id); gen != npc_generators_.end() && gen->second &&
         spawned_npc_visibility_ && !spawned_npc_visibility_(id, shock_target_token(id))) return 0;
     if (const auto npc = npc_blocks_.find(id); npc != npc_blocks_.end()) return npc->second;
+    if (const auto gen = generator_blocks_.find(id); gen != generator_blocks_.end()) return gen->second;
+    if (const auto particle = particle_blocks_.find(id); particle != particle_blocks_.end()) return particle->second;
     if (id >> 24) return 0;
-    if (!allow_proxy) {
-        if (const auto gen = generator_blocks_.find(id); gen != generator_blocks_.end()) return gen->second;
-        if (const auto particle = particle_blocks_.find(id); particle != particle_blocks_.end()) return particle->second;
-    }
     if (floor_lookup_) {
         if (const auto transform = floor_lookup_(id)) {
-            if (!allow_proxy)
+            if (!allow_transform)
                 unhosted(0x428ef0, "a placed GOB activation without the live VUM/Pathed resource lifecycle adapter");
             return floor_gob(id, *transform);
         }
     }
-    // Legacy transform/owner projections may use this identity proxy. A generic
-    // activation must never manufacture an object for an unknown network key.
-    if (!allow_proxy) return 0;
-    m.write(kNpcProxy, 4, kProxyVtable);
-    m.write(kNpcProxy + 0xc, 4, id);
-    m.write(kNpcProxy + 0x2c, 1, 1);
-    m.write(kNpcProxy + 0x2d, 1, 1);
-    m.write(kNpcProxy + 0x2e, 1, 0);
-    return kNpcProxy;
+    // 0040c540 cannot invent a GOBJ for an absent registry entry. Transform
+    // projections above require an explicitly supplied live floor transform.
+    return 0;
 }
 
 std::vector<LanNetCore::RemoteObjectiveActive> LanNetCore::take_objective_actives() {
@@ -1131,8 +1144,16 @@ void LanNetCore::send_kill_statistics(std::uint32_t victim_key,std::uint32_t kil
 void LanNetCore::send_human_flag(std::uint32_t target_key, std::uint8_t selector, std::uint8_t value) {
     if (pump_.joinable())
         throw std::runtime_error("LAN human flag send during background load pump; defer until stop_load_pump");
+    const auto entry=net_map_field_001bb080(memory_,target_key);
+    send_human_flag_target(entry?memory_.read(entry):0,selector,value);
+}
+
+void LanNetCore::send_human_flag_target(std::uint32_t target_object,std::uint8_t selector,std::uint8_t value) {
+    if(pump_.joinable())throw std::runtime_error("LAN human flag send during background load pump");
     auto& m = memory_;
-    if (!m.read(dme::kNetworkGame, 1) || !m.read(dme::kInLevel, 1)) return;
+    if (!m.read(dme::kNetworkGame, 1) || !m.read(dme::kInLevel, 1) || !target_object) return;
+    if(!call(m,m.read(m.read(target_object)+0x18),{target_object}))return;
+    const auto target_key=m.read(target_object+0x10);
     const auto envelope = m.read(0x5061c8), id = m.read(0x4eeea0);
     if (!envelope || id != 3) unhosted(0x199190, "the cNetSetFlagMsg registration is unavailable");
     const auto caller = sp_;
@@ -1152,8 +1173,16 @@ void LanNetCore::send_human_flag(std::uint32_t target_key, std::uint8_t selector
 
 void LanNetCore::send_shock(std::uint32_t target_key,std::uint8_t lethal,float duration,float value) {
     if (pump_.joinable()) throw std::runtime_error("LAN shock send during background load pump");
+    const auto entry=net_map_field_001bb080(memory_,target_key);
+    send_shock_target(entry?memory_.read(entry):0,lethal,duration,value);
+}
+
+void LanNetCore::send_shock_target(std::uint32_t target_object,std::uint8_t lethal,float duration,float value) {
+    if (pump_.joinable()) throw std::runtime_error("LAN shock send during background load pump");
     auto& m=memory_;
-    if (!m.read(dme::kNetworkGame,1)||!m.read(dme::kInLevel,1)) return;
+    if (!m.read(dme::kNetworkGame,1)||!m.read(dme::kInLevel,1)||!target_object) return;
+    if(!call(m,m.read(m.read(target_object)+0x18),{target_object}))return;
+    const auto target_key=m.read(target_object+0x10);
     const auto envelope=m.read(0x5061c8),id=m.read(0x4ef080);
     if (!envelope||id!=8) unhosted(0x184ce0,"the cNetShockMsg registration is unavailable");
     const auto caller=sp_;
@@ -1170,7 +1199,7 @@ void LanNetCore::send_shock(std::uint32_t target_key,std::uint8_t lethal,float d
         m.write(packet+0x11,4,std::bit_cast<std::uint32_t>(value));
         // cMessage_ctor leaves kind 5: broadcast bit 4, local bit 1.
         // Local stun has already applied in CombatThrows; send only to peers.
-        call(m,0x3fad50,{envelope,21,packet,0xffffffffU,0x40U});
+        call(m,0x3fad50,{envelope,21,packet,0xffffffffU,0U});
     } catch (...) {sp_=caller;throw;}
     sp_=caller;
 }
@@ -1229,8 +1258,17 @@ bool LanNetCore::taser_target_still_current(const RemoteTaser& message,
 void LanNetCore::send_star_throw(std::uint32_t owner_key,std::uint32_t target_id,
                                  const std::array<float,3>& point) {
     if (pump_.joinable()) throw std::runtime_error("LAN star throw send during background load pump");
+    const auto entry=net_map_field_001bb080(memory_,owner_key);
+    send_star_throw_target(entry?memory_.read(entry):0,target_id,point);
+}
+
+void LanNetCore::send_star_throw_target(std::uint32_t owner_object,std::uint32_t target_id,
+                                 const std::array<float,3>& point) {
+    if (pump_.joinable()) throw std::runtime_error("LAN star throw send during background load pump");
     auto& m=memory_;
     if (!m.read(dme::kNetworkGame,1) || !m.read(dme::kInLevel,1)) return;
+    if(!owner_object||!call(m,m.read(m.read(owner_object)+0x18),{owner_object}))return;
+    const auto owner_key=m.read(owner_object+0x10);
     const auto envelope=m.read(0x5061c8), id=m.read(0x4eeed8);
     if (!envelope || id!=4) unhosted(0x1b9900,"the cNetThrowStarMsg registration is unavailable");
     const auto caller=sp_;sp_-=0x80;
@@ -1259,8 +1297,16 @@ std::vector<LanNetCore::RemoteStarThrow> LanNetCore::take_star_throws() {
 
 void LanNetCore::send_melee_attack(std::uint32_t owner_key,std::uint32_t target_key,bool takedown) {
     if (pump_.joinable()) throw std::runtime_error("LAN melee attack send during background load pump");
+    const auto entry=net_map_field_001bb080(memory_,owner_key);
+    send_melee_attack_target(entry?memory_.read(entry):0,target_key,takedown);
+}
+
+void LanNetCore::send_melee_attack_target(std::uint32_t owner_object,std::uint32_t target_key,bool takedown) {
+    if (pump_.joinable()) throw std::runtime_error("LAN melee attack send during background load pump");
     auto& m=memory_;
     if (!m.read(dme::kNetworkGame,1) || !m.read(dme::kInLevel,1)) return;
+    if(!owner_object||!call(m,m.read(m.read(owner_object)+0x18),{owner_object}))return;
+    const auto owner_key=m.read(owner_object+0x10);
     const auto envelope=m.read(0x5061c8), id=m.read(0x4eeef0);
     if (!envelope || id!=5) unhosted(0x1b9bd0,"the cNetMeleeAttackMsg registration is unavailable");
     const auto caller=sp_;sp_-=0x80;
@@ -1288,11 +1334,19 @@ std::vector<LanNetCore::RemoteMeleeAttack> LanNetCore::take_melee_attacks() {
 
 void LanNetCore::send_force_holster(std::uint32_t target_key) {
     if (pump_.joinable()) throw std::runtime_error("LAN ForceHolster send during background load pump");
+    const auto entry=net_map_field_001bb080(memory_,target_key);
+    send_force_holster_target(entry?memory_.read(entry):0);
+}
+
+void LanNetCore::send_force_holster_target(std::uint32_t target_object) {
+    if (pump_.joinable()) throw std::runtime_error("LAN ForceHolster send during background load pump");
     auto& m=memory_;
     // 00185410 sends from the host script only; 003c9420 also requires a
     // networked target in-level and directs kind 8 to its NetMap owner.
     if (!m.read(dme::kNetworkGame,1) || !m.read(dme::kInLevel,1) ||
         !m.read(dme::kHostRole,1)) return;
+    if(!target_object||!call(m,m.read(m.read(target_object)+0x18),{target_object}))return;
+    const auto target_key=m.read(target_object+0x10);
     const auto owner=call(m,0x3fb340,{target_key});
     if (owner==m.read(dme::kLocalSlot,1) || owner>=4) return;
     const auto envelope=m.read(0x5061c8), id=m.read(0x4ef038);
@@ -1320,10 +1374,18 @@ std::vector<LanNetCore::RemoteForceHolster> LanNetCore::take_force_holsters() {
 
 void LanNetCore::send_player_max_active_npc_count(std::uint32_t target_key,std::int32_t count) {
     if(pump_.joinable())throw std::runtime_error("LAN Player SetMaxActiveNpcCount send during background load pump");
+    const auto entry=net_map_field_001bb080(memory_,target_key);
+    send_player_max_active_npc_count_target(entry?memory_.read(entry):0,count);
+}
+
+void LanNetCore::send_player_max_active_npc_count_target(std::uint32_t target_object,std::int32_t count) {
+    if(pump_.joinable())throw std::runtime_error("LAN Player SetMaxActiveNpcCount send during background load pump");
     auto& m=memory_;
     if(!m.read(dme::kNetworkGame,1)||!m.read(dme::kInLevel,1))return;
     // 00175980 does not test host authority. Its target's remote Player
     // controller builds kind 8; 003c9420 directs that to the NetMap owner.
+    if(!target_object||!call(m,m.read(m.read(target_object)+0x18),{target_object}))return;
+    const auto target_key=m.read(target_object+0x10);
     const auto owner=call(m,0x3fb340,{target_key});
     if(owner==m.read(dme::kLocalSlot,1)||owner>=4)return;
     const auto envelope=m.read(0x5061c8),id=m.read(0x4f5400);
@@ -1345,21 +1407,47 @@ void LanNetCore::send_player_max_active_npc_count(std::uint32_t target_key,std::
 std::vector<LanNetCore::RemotePlayerMaxActiveNpcCount> LanNetCore::take_player_max_active_npc_counts(){
     if(pump_.joinable())throw std::runtime_error("LAN Player SetMaxActiveNpcCount access during background load pump");
     std::vector<RemotePlayerMaxActiveNpcCount> out;out.swap(player_max_active_npc_counts_);
+    std::erase_if(remote_human_lifecycle_,[](const auto& e){return e.kind==RemoteHumanLifecycle::Kind::max_npc_count;});
     return out;
 }
 
 std::vector<LanNetCore::RemoteTimerExpired> LanNetCore::take_timer_expired(){
     if(pump_.joinable())throw std::runtime_error("LAN TimerExpiredMsg access during background load pump");
     std::vector<RemoteTimerExpired> out;out.swap(timer_expired_);
+    std::erase_if(remote_human_lifecycle_,[](const auto& e){return e.kind==RemoteHumanLifecycle::Kind::timer_expired;});
     return out;
 }
 
+void LanNetCore::deliver_timer_expired_native(const RemoteTimerExpired& expiry){
+    if(pump_.joinable())throw std::runtime_error("LAN timer delivery during background load pump");
+    if(!queued_actor_native_key(expiry.recipient))return;
+    auto& m=memory_;
+    Frame frame(sp_,0x80);
+    const auto message=sp_+0x20;
+    // Reconstitute the receipt-time constructor fields without reading the clock again.
+    m.write(message,4,0x4dba00);m.write(message+4,4,0x4f7a08);
+    m.write(message+0x18,4,0);m.write(message+0x1c,4,0);
+    m.write(message+0xc,4,expiry.receipt_clock);
+    m.write(message+0x20,1,1);m.write(message+0x24,4,static_cast<std::uint32_t>(expiry.value));
+    // TimerExpiredMsg falls through human -> GOBJ -> system-container children.
+    call(m,0x3caca0,{expiry.recipient.target_object,message});
+    message_destroy_003c9d60(m,*this,message,0);
+}
+
 void LanNetCore::send_super_jump(std::uint32_t target_key,bool enabled){
+    if(pump_.joinable())throw std::runtime_error("LAN super jump send during background load pump");
+    const auto entry=net_map_field_001bb080(memory_,target_key);
+    send_super_jump_target(entry?memory_.read(entry):0,enabled);
+}
+
+void LanNetCore::send_super_jump_target(std::uint32_t target_object,bool enabled){
     // 00326af0/00326b80 leave constructor kind 5, set +1c=0x40,
     // and QueueMessage broadcasts to peers while retaining local delivery.
     if(pump_.joinable())throw std::runtime_error("LAN super jump send during background load pump");
     if(!memory_.read(dme::kNetworkGame,1)||!memory_.read(dme::kInLevel,1))return;
-    if(!shock_target_token(target_key))return;
+    auto& m=memory_;
+    if(!target_object||!call(m,m.read(m.read(target_object)+0x18),{target_object}))return;
+    const auto target_key=m.read(target_object+0x10);
     const auto inner_id=memory_.read(0x52af18);
     if(inner_id!=28)unhosted(0x326c90,"the cEnableSuperJumpMsg registration is unavailable");
     // The descriptor holds the generic inner ID, not a DME message type.
@@ -1372,6 +1460,7 @@ void LanNetCore::send_super_jump(std::uint32_t target_key,bool enabled){
 std::vector<LanNetCore::RemoteSuperJump> LanNetCore::take_super_jumps(){
     if(pump_.joinable())throw std::runtime_error("LAN super jump access during background load pump");
     std::vector<RemoteSuperJump> out;out.swap(super_jumps_);
+    std::erase_if(remote_human_lifecycle_,[](const auto& e){return e.kind==RemoteHumanLifecycle::Kind::super_jump;});
     return out;
 }
 
@@ -1403,8 +1492,17 @@ std::vector<LanNetCore::RemoteTankMessage> LanNetCore::take_tank_messages(){
 void LanNetCore::send_taser(std::uint32_t owner_key, std::uint8_t mode, std::uint32_t target_key,
                             const std::array<float,3>& point, std::int8_t a, bool aim_view, std::int8_t c) {
     if (pump_.joinable()) throw std::runtime_error("LAN taser send during background load pump");
+    const auto entry=net_map_field_001bb080(memory_,owner_key);
+    send_taser_target(entry?memory_.read(entry):0,mode,target_key,point,a,aim_view,c);
+}
+
+void LanNetCore::send_taser_target(std::uint32_t owner_object, std::uint8_t mode, std::uint32_t target_key,
+                            const std::array<float,3>& point, std::int8_t a, bool aim_view, std::int8_t c) {
+    if (pump_.joinable()) throw std::runtime_error("LAN taser send during background load pump");
     auto& m = memory_;
     if (!m.read(dme::kNetworkGame, 1) || !m.read(dme::kInLevel, 1)) return;
+    if(!owner_object||!call(m,m.read(m.read(owner_object)+0x18),{owner_object}))return;
+    const auto owner_key=m.read(owner_object+0x10);
     const auto envelope = m.read(0x5061c8), id = m.read(0x504058);
     if (!envelope || id != 20) unhosted(0x27bde0, "the cNetTaserMsg registration is unavailable");
     const auto caller = sp_;
@@ -1440,8 +1538,17 @@ std::vector<LanNetCore::RemoteTaser> LanNetCore::take_taser() {
 void LanNetCore::send_grenade(std::uint32_t owner_key, std::uint32_t target_key,
                                const std::array<float,3>& point, float arc) {
     if (pump_.joinable()) throw std::runtime_error("LAN grenade send during background load pump");
+    const auto entry=net_map_field_001bb080(memory_,owner_key);
+    send_grenade_target(entry?memory_.read(entry):0,target_key,point,arc);
+}
+
+void LanNetCore::send_grenade_target(std::uint32_t owner_object, std::uint32_t target_key,
+                               const std::array<float,3>& point, float arc) {
+    if (pump_.joinable()) throw std::runtime_error("LAN grenade send during background load pump");
     auto& m = memory_;
     if (!m.read(dme::kNetworkGame, 1) || !m.read(dme::kInLevel, 1)) return;
+    if(!owner_object||!call(m,m.read(m.read(owner_object)+0x18),{owner_object}))return;
+    const auto owner_key=m.read(owner_object+0x10);
     const auto envelope = m.read(0x5061c8), id = m.read(0x504070);
     if (!envelope || id != 21) unhosted(0x27c1a0, "the cNetGrenadeMsg registration is unavailable");
     const auto caller = sp_;
@@ -1473,8 +1580,17 @@ void LanNetCore::send_item_inventory(std::uint32_t target_key, std::int16_t item
                                       std::uint8_t count, bool added) {
     if (pump_.joinable())
         throw std::runtime_error("LAN item inventory send during background load pump; defer until stop_load_pump");
+    const auto entry=net_map_field_001bb080(memory_,target_key);
+    send_item_inventory_target(entry?memory_.read(entry):0,item,count,added);
+}
+
+void LanNetCore::send_item_inventory_target(std::uint32_t target_object, std::int16_t item,
+                                           std::uint8_t count, bool added) {
+    if(pump_.joinable())throw std::runtime_error("LAN item inventory send during background load pump");
     auto& m = memory_;
-    if (!m.read(dme::kNetworkGame, 1) || !m.read(dme::kInLevel, 1)) return;
+    if (!m.read(dme::kNetworkGame, 1) || !m.read(dme::kInLevel, 1) || !target_object) return;
+    if(!call(m,m.read(m.read(target_object)+0x18),{target_object}))return;
+    const auto target_key=m.read(target_object+0x10);
     const auto envelope = m.read(0x5061c8), id = m.read(0x587fc8);
     if (!envelope || id != 32) unhosted(0x470c40, "the cNetInventoryMsg registration is unavailable");
     const auto caller = sp_;
@@ -1493,19 +1609,36 @@ void LanNetCore::send_item_inventory(std::uint32_t target_key, std::int16_t item
     sp_ = caller;
 }
 
+void LanNetCore::set_item_inventory_receiver(std::function<void(const RemoteItemInventory&)> receiver) {
+    if(pump_.joinable())throw std::runtime_error("LAN item receiver binding during background load pump");
+    if(!item_inventory_.empty())throw std::runtime_error("LAN item receiver binding with pending legacy deliveries");
+    item_inventory_receiver_=std::move(receiver);
+}
+
 std::vector<LanNetCore::RemoteItemInventory> LanNetCore::take_item_inventory() {
     if (pump_.joinable())
         throw std::runtime_error("LAN item inventory access during background load pump; defer until stop_load_pump");
     std::vector<RemoteItemInventory> out;
     out.swap(item_inventory_);
+    std::erase_if(remote_human_lifecycle_,[](const RemoteHumanLifecycle& event){
+        return event.kind==RemoteHumanLifecycle::Kind::item_inventory;
+    });
     return out;
 }
 
 void LanNetCore::send_body_toss(std::uint32_t target_key, bool active) {
     if (pump_.joinable())
         throw std::runtime_error("LAN body toss send during background load pump; defer until stop_load_pump");
+    const auto entry=net_map_field_001bb080(memory_,target_key);
+    send_body_toss_target(entry?memory_.read(entry):0,active);
+}
+
+void LanNetCore::send_body_toss_target(std::uint32_t target_object, bool active) {
+    if(pump_.joinable())throw std::runtime_error("LAN body toss send during background load pump");
     auto& m = memory_;
-    if (!m.read(dme::kNetworkGame, 1) || !m.read(dme::kInLevel, 1)) return;
+    if (!m.read(dme::kNetworkGame, 1) || !m.read(dme::kInLevel, 1) || !target_object) return;
+    if(!call(m,m.read(m.read(target_object)+0x18),{target_object}))return;
+    const auto target_key=m.read(target_object+0x10);
     const auto envelope = m.read(0x5061c8), id = m.read(0x588040);
     if (!envelope || id != 33) unhosted(0x476970, "the cActivateBodyTossMsg registration is unavailable");
     const auto caller = sp_;
@@ -1527,6 +1660,9 @@ std::vector<LanNetCore::RemoteBodyToss> LanNetCore::take_body_tosses() {
         throw std::runtime_error("LAN body toss access during background load pump; defer until stop_load_pump");
     std::vector<RemoteBodyToss> out;
     out.swap(body_tosses_);
+    std::erase_if(remote_human_lifecycle_,[](const RemoteHumanLifecycle& event){
+        return event.kind==RemoteHumanLifecycle::Kind::body_toss;
+    });
     return out;
 }
 
@@ -1535,15 +1671,27 @@ std::vector<LanNetCore::RemoteHumanFlag> LanNetCore::take_human_flags() {
         throw std::runtime_error("LAN human flag access during background load pump; defer until stop_load_pump");
     std::vector<RemoteHumanFlag> out;
     out.swap(human_flags_);
+    std::erase_if(remote_human_lifecycle_,[](const RemoteHumanLifecycle& event){
+        return event.kind==RemoteHumanLifecycle::Kind::human_flag;
+    });
     return out;
 }
 
 void LanNetCore::send_goggles(std::uint32_t target_key, std::uint8_t value) {
     if (pump_.joinable())
         throw std::runtime_error("LAN goggles send during background load pump; defer until stop_load_pump");
+    const auto entry=net_map_field_001bb080(memory_,target_key);
+    send_goggles_target(entry?memory_.read(entry):0,value);
+}
+
+void LanNetCore::send_goggles_target(std::uint32_t target_object, std::uint8_t value) {
+    if (pump_.joinable())
+        throw std::runtime_error("LAN goggles send during background load pump; defer until stop_load_pump");
     auto& m = memory_;
     // 003c9420: the network branch needs 005721c8 and 005721d0 (in the level).
     if (!m.read(dme::kNetworkGame, 1) || !m.read(dme::kInLevel, 1)) return;
+    if(!target_object||!call(m,m.read(m.read(target_object)+0x18),{target_object}))return;
+    const auto target_key=m.read(target_object+0x10);
     const auto envelope = m.read(0x5061c8);
     const auto id = m.read(0x4eee88);
     if (!envelope || id != 2) unhosted(0x1992b0, "the cEquipGogglesMsg registration is unavailable");
@@ -1796,6 +1944,7 @@ std::vector<LanNetCore::RemoteGoggles> LanNetCore::take_goggles() {
         throw std::runtime_error("LAN goggles access during background load pump; defer until stop_load_pump");
     std::vector<RemoteGoggles> out;
     out.swap(goggles_);
+    std::erase_if(remote_human_lifecycle_,[](const auto& e){return e.kind==RemoteHumanLifecycle::Kind::goggles;});
     return out;
 }
 
@@ -1985,6 +2134,15 @@ std::vector<LanNetCore::RemoteNiShuttle> LanNetCore::take_ni_shuttles() {
     return out;
 }
 
+void LanNetCore::send_ni_shuttle(std::uint32_t object, std::int32_t mode) {
+    // 0023e720/790/820 default flags5: local queue plus broadcast, priority0.
+    // NiEventWorld owns the local half; receipt and internal flags1 never call here.
+    with_load_pump_paused([&]{
+        send_world_packet(0x4f7c40,0x23fb30,12,{{8,4,static_cast<std::uint32_t>(mode)}},
+                          object,0xffffffffU,0);
+    });
+}
+
 void LanNetCore::send_ni_camera(std::uint32_t object, bool remove) {
     // cNICameraMsg_Pack 0023f920: 12 bytes; +8 is the low byte of +24.
     // 00237780 / 00237650 / 0023f680 all send only from the session host.
@@ -2136,49 +2294,46 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 h.timestamp=m.read(data)>>2;
                 h.target_key=m.read(data+4);
                 h.target_token=shock_target_token(h.target_key);
-                if(h.target_token){
+                const auto entry=net_map_field_001bb080(m,h.target_key);
+                h.target_object=entry?m.read(entry):0;
+                if(h.target_token&&h.target_object){
                     h.remote_human=remote_human_token(h.target_key)!=0;
                     h.actor_incarnation=!h.remote_human&&shock_actor_binding_
                         ?shock_actor_binding_(h.target_key):0;
                     force_holsters_.push_back(h);
-                    if(h.remote_human){
-                        RemoteHumanLifecycle event;
-                        event.kind=RemoteHumanLifecycle::Kind::force_holster;
-                        event.force_holster=h;
-                        remote_human_lifecycle_.push_back(std::move(event));
-                    }
+                    RemoteHumanLifecycle event;
+                    event.kind=RemoteHumanLifecycle::Kind::force_holster;
+                    event.force_holster=h;
+                    append_human_lifecycle(std::move(event));
                 }
             } else if (id == static_cast<std::int32_t>(m.read(0x4f5400))) {
                 if(len!=4)unhosted(0x2101d0,"an invalid cMaxActiveNpcCountMsg payload size");
                 const auto key=m.read(data+4);
-                // 002101d0 queues to the callback-resolved controller. A
-                // cNetPlayer replica's HandleMessage is a no-op (002d83b0);
-                // only this console's live cPlayer stores +1b8.
-                if(key==local_player_key()){
-                    const auto token=shock_target_token(key);
-                    if(token)player_max_active_npc_counts_.push_back({
+                const auto entry=net_map_field_001bb080(m,key);
+                const auto target=entry?m.read(entry):0;
+                if(target){
+                    RemotePlayerMaxActiveNpcCount value{
                         static_cast<std::uint16_t>(origin),m.read(data)>>2,key,
-                        static_cast<std::int32_t>(m.read(data+0xc)),token,
-                        shock_actor_binding_?shock_actor_binding_(key):0});
+                        static_cast<std::int32_t>(m.read(data+0xc)),shock_target_token(key),
+                        shock_actor_binding_?shock_actor_binding_(key):0,capture_queued_actor(key,target)};
+                    player_max_active_npc_counts_.push_back(value);
+                    RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::max_npc_count;
+                    event.max_npc_count=value;append_human_lifecycle(std::move(event));
                 }
             } else if (id == static_cast<std::int32_t>(m.read(0x4f7a10))) {
                 if(len!=1)unhosted(0x22f210,"an invalid cTimerExpiredMsg payload size");
                 const auto key=m.read(data+4);
-                const auto human=remote_human_token(key);
-                // A native create can precede this receipt in the same net_frame,
-                // while the script registry is materialized only by play replay.
-                // Keep the native incarnation and replay after its create event.
-                const auto target=human?std::nullopt:timer_expired_binding(key);
-                if(human||target){
+                const auto entry=net_map_field_001bb080(m,key);
+                const auto raw=entry?m.read(entry):0;
+                if(raw){
                     RemoteTimerExpired expiry{static_cast<std::uint16_t>(origin),m.read(data)>>2,
-                        key,static_cast<std::uint8_t>(m.read(data+0xc,1)),
-                        target.value_or(TimerExpiredBinding{}),human};
-                    if(human){
-                        RemoteHumanLifecycle event;
-                        event.kind=RemoteHumanLifecycle::Kind::timer_expired;
-                        event.timer_expired=expiry;
-                        remote_human_lifecycle_.push_back(std::move(event));
-                    }else timer_expired_.push_back(expiry);
+                        key,static_cast<std::int32_t>(std::bit_cast<std::int8_t>(static_cast<std::uint8_t>(m.read(data+0xc,1)))),
+                        timer_expired_binding(key).value_or(TimerExpiredBinding{}),remote_human_token(key),
+                        capture_queued_actor(key,raw)};
+                    expiry.receipt_clock=call(m,0x42b1a0,{0});
+                    timer_expired_.push_back(expiry);
+                    RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::timer_expired;
+                    event.timer_expired=expiry;append_human_lifecycle(std::move(event));
                 }
             } else if (id == static_cast<std::int32_t>(m.read(0x506250)) ||
                        id == static_cast<std::int32_t>(m.read(0x506268))) {
@@ -2216,34 +2371,32 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 if(len!=1)unhosted(0x326c00,"an invalid cEnableSuperJumpMsg payload size");
                 const auto key=m.read(data+4);
                 const auto token=shock_target_token(key);
-                if(token){
+                const auto entry=net_map_field_001bb080(m,key),target=entry?m.read(entry):0;
+                if(token&&target){
                     const auto human=remote_human_token(key);
                     const auto actor=human?0:(shock_actor_binding_?shock_actor_binding_(key):0);
-                    if(human||actor){
-                        RemoteSuperJump value{static_cast<std::uint16_t>(origin),m.read(data)>>2,key,
-                            m.read(data+0xc,1)!=0,token,actor,human};
-                        if(human){
-                            RemoteHumanLifecycle event;
-                            event.kind=RemoteHumanLifecycle::Kind::super_jump;
-                            event.super_jump=value;
-                            remote_human_lifecycle_.push_back(std::move(event));
-                        }else super_jumps_.push_back(value);
-                    }
+                    RemoteSuperJump value{static_cast<std::uint16_t>(origin),m.read(data)>>2,key,
+                        m.read(data+0xc,1)!=0,token,actor,human,target};
+                    super_jumps_.push_back(value);
+                    RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::super_jump;
+                    event.super_jump=value;append_human_lifecycle(std::move(event));
                 }
             } else if (id == static_cast<std::int32_t>(m.read(0x4ef080))) {
                 if (len != 9) unhosted(0x184f90, "an invalid cNetShockMsg payload size");
                 const auto key=m.read(data+4);
                 const auto token=shock_target_token(key);
-                if(token){
+                const auto entry=net_map_field_001bb080(m,key);
+                const auto target=entry?m.read(entry):0;
+                if(token&&target){
                     const auto actor=shock_actor_binding_?shock_actor_binding_(key):0;
                     shocks_.push_back({static_cast<std::uint16_t>(origin),m.read(data)>>2,key,
-                        static_cast<std::uint8_t>(m.read(data+0xc,1)),
+                        static_cast<std::uint8_t>(m.read(data+0xc,1)!=0),
                         std::bit_cast<float>(m.read(data+0xd)),std::bit_cast<float>(m.read(data+0x11)),token,actor,
-                        remote_human_token(key)!=0});
+                        remote_human_token(key)!=0,target});
                     RemoteHumanLifecycle event;
                     event.kind=RemoteHumanLifecycle::Kind::shock;
                     event.shock=shocks_.back();
-                    remote_human_lifecycle_.push_back(std::move(event));
+                    append_human_lifecycle(std::move(event));
                 }
             } else if (id == static_cast<std::int32_t>(m.read(0x4ef010))) {
                 if (len != 6) unhosted(0x187230, "an invalid cNetUpdateStatsMsg payload size");
@@ -2261,7 +2414,8 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 kill_statistics_.push_back(statistics);
                 ++kill_statistics_received_;
             } else if (id == static_cast<std::int32_t>(m.read(0x4f7dc8))) {
-                if (origin != 0) unhosted(0x245750, "a cNetTimerMsg from a non-authoritative client");
+                // 002822f0 dispatches without an origin filter; 00245750 applies
+                // the timer regardless of sender slot (a migrated host need not be 0).
                 if (len < 7 || len > 22) unhosted(0x245750, "an invalid cNetTimerMsg payload size");
                 const auto text_bytes = m.read(data + 0x10, 2);
                 if (!text_bytes || text_bytes > 16 || len != 6 + text_bytes ||
@@ -2296,8 +2450,15 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 if (len != 2) unhosted(0x199190, "an invalid cNetSetFlagMsg payload size");
                 const auto selector = static_cast<std::uint8_t>(m.read(data + 0xc, 1));
                 // Unknown selectors are ignored by 00199190, including negative signed bytes.
-                if (selector <= 2) human_flags_.push_back({m.read(data + 4), selector,
-                    static_cast<std::uint8_t>(m.read(data + 0xd, 1) != 0)});
+                const auto entry=net_map_field_001bb080(m,m.read(data+4));
+                const auto target=entry?m.read(entry):0;
+                if(selector<=2&&target){
+                    RemoteHumanFlag flag{m.read(data+4),selector,
+                        static_cast<std::uint8_t>(m.read(data+0xd,1)!=0),target};
+                    human_flags_.push_back(flag);
+                    RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::human_flag;
+                    event.human_flag=flag;append_human_lifecycle(std::move(event));
+                }
             } else if (id == static_cast<std::int32_t>(m.read(0x4eeed8))) {
                 if (len != 16) unhosted(0x197440,"an invalid cNetThrowStarMsg payload size");
                 RemoteStarThrow star;
@@ -2307,18 +2468,17 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 star.target_id=m.read(data+0xc);
                 for(std::size_t i=0;i<3;++i)star.point[i]=std::bit_cast<float>(
                     m.read(data+0x10+static_cast<std::uint32_t>(4*i)));
+                const auto entry=net_map_field_001bb080(m,star.owner_key);
+                star.owner_object=entry?m.read(entry):0;
                 star.owner_token=shock_target_token(star.owner_key);
-                if(star.owner_token){
+                if(star.owner_token&&star.owner_object){
                     star.remote_human=remote_human_token(star.owner_key)!=0;
                     star.owner_actor_incarnation=!star.remote_human&&shock_actor_binding_
                         ?shock_actor_binding_(star.owner_key):0;
                     star_throws_.push_back(star);
-                    if(star.remote_human){
-                        RemoteHumanLifecycle event;
-                        event.kind=RemoteHumanLifecycle::Kind::star;
-                        event.star=star;
-                        remote_human_lifecycle_.push_back(std::move(event));
-                    }
+                    RemoteHumanLifecycle event;
+                    event.kind=RemoteHumanLifecycle::Kind::star;
+                    event.star=star;append_human_lifecycle(std::move(event));
                 }
             } else if (id == static_cast<std::int32_t>(m.read(0x4eeef0))) {
                 if (len != 5) unhosted(0x197380,"an invalid cNetMeleeAttackMsg payload size");
@@ -2328,14 +2488,17 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 melee.owner_key=m.read(data+4);
                 melee.target_key=m.read(data+0xc);
                 melee.takedown=m.read(data+0x10,1)!=0;
+                const auto entry=net_map_field_001bb080(m,melee.owner_key);
+                melee.owner_object=entry?m.read(entry):0;
                 melee.owner_token=shock_target_token(melee.owner_key);
-                if(melee.owner_token){
+                if(melee.owner_token&&melee.owner_object){
                     melee.remote_human=remote_human_token(melee.owner_key)!=0;
                     melee.owner_actor_incarnation=!melee.remote_human&&shock_actor_binding_
                         ?shock_actor_binding_(melee.owner_key):0;
                     if(melee.target_key!=0xffffffffU){
                         melee.target_human_token=shock_target_token(melee.target_key);
                         melee.target_remote_human=remote_human_token(melee.target_key)!=0;
+                        if(melee.target_remote_human)melee.target_object=lookup_gobj(melee.target_key,false);
                         if(melee.target_human_token){
                             if(!melee.target_remote_human)
                                 melee.target_actor_incarnation=shock_actor_binding_?shock_actor_binding_(melee.target_key):0;
@@ -2344,23 +2507,20 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                             melee.target_gobj_generation=melee_gobj_generation_(melee.target_key);
                     }
                     melee_attacks_.push_back(melee);
-                    if(melee.remote_human){
-                        RemoteHumanLifecycle event;
-                        event.kind=RemoteHumanLifecycle::Kind::melee;
-                        event.melee=melee;
-                        remote_human_lifecycle_.push_back(std::move(event));
-                    }
+                    RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::melee;
+                    event.melee=melee;append_human_lifecycle(std::move(event));
                 }
             } else if (id == static_cast<std::int32_t>(m.read(0x4eee88))) {
-                // 00199500: one byte; 0040c540 of the header's key, then 001992b0(object, byte != 0, 1) when it
-                // exists (the play resolves the key: an unknown key does nothing, as a null object).
                 if (len != 1) unhosted(0x199500, "an invalid cEquipGogglesMsg payload size");
-                RemoteGoggles goggles;
-                goggles.origin = static_cast<std::uint16_t>(origin);
-                goggles.timestamp = m.read(data) >> 2;
-                goggles.target_key = m.read(data + 4);
-                goggles.value = static_cast<std::uint8_t>(m.read(data + 0xc, 1));
-                goggles_.push_back(goggles);
+                const auto key=m.read(data+4),entry=net_map_field_001bb080(m,key);
+                const auto target=entry?m.read(entry):0;
+                if(target){
+                    RemoteGoggles goggles{static_cast<std::uint16_t>(origin),m.read(data)>>2,key,
+                        static_cast<std::uint8_t>(m.read(data+0xc,1)!=0),target};
+                    goggles_.push_back(goggles);
+                    RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::goggles;
+                    event.goggles=goggles;append_human_lifecycle(std::move(event));
+                }
                 ++goggles_received_;
             } else if (id == static_cast<std::int32_t>(m.read(0x4f5418))) {
                 // 0020ffd0 reads the word, narrows to signed char and calls
@@ -2432,7 +2592,7 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                     RemoteHumanLifecycle event;
                     event.kind=RemoteHumanLifecycle::Kind::spec_fx;
                     event.spec_fx=fx;
-                    remote_human_lifecycle_.push_back(std::move(event));
+                    append_human_lifecycle(std::move(event));
                 }
             } else if (id == static_cast<std::int32_t>(m.read(0x4f7eb0)) ||
                        id == static_cast<std::int32_t>(m.read(0x4f7ef0))) {
@@ -2445,14 +2605,19 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 notice.a=std::bit_cast<std::int32_t>(m.read(data+0x10));
                 notice.b=std::bit_cast<std::int32_t>(m.read(data+0x14));
                 notice.inner_id=static_cast<std::uint8_t>(id);
+                notice.queue_order=next_actor_message_order_++;
                 // 002822f0 resolves the envelope target before invoking
                 // 00258b50/00258770. A preceding type-0 create in this same
                 // callback batch materializes before the notice natively.
                 notice.target_present=backpack_bindings_.contains(notice.target_key)||
                                       pending_backpack_creates_.contains(notice.target_key);
+                if(const auto found=backpack_bindings_.find(notice.target_key);found!=backpack_bindings_.end())
+                    notice.target_object=found->second.second;
                 if(notice.target_present)notice.target_token=backpack_target_tokens_.at(notice.target_key);
                 if(notice.who_key!=0xffffffffU){
                     notice.who_token=shock_target_token(notice.who_key);
+                    for(const auto& [key,human]:remote_keys_)
+                        if(key==notice.who_key){notice.who_remote_object=human;break;}
                     if(!notice.who_token&&melee_gobj_generation_)
                         notice.who_gobj_generation=melee_gobj_generation_(notice.who_key);
                     if(!notice.who_token&&!notice.who_gobj_generation)
@@ -2503,14 +2668,17 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                     taser.aim_view = m.read(data + 0x1e, 1) != 0;
                     taser.c = static_cast<std::int8_t>(m.read(data + 0x1f, 1));
                 }
+                const auto entry=net_map_field_001bb080(m,taser.owner_key);
+                taser.owner_object=entry?m.read(entry):0;
                 taser.owner_token=shock_target_token(taser.owner_key);
-                if(taser.owner_token){
+                if(taser.owner_token&&taser.owner_object){
                     taser.remote_human=remote_human_token(taser.owner_key)!=0;
                     taser.owner_actor_incarnation=!taser.remote_human&&shock_actor_binding_
                         ?shock_actor_binding_(taser.owner_key):0;
                     if(taser.mode!=2&&taser.target_key!=0xffffffffU){
                         taser.target_human_token=shock_target_token(taser.target_key);
                         taser.target_remote_human=remote_human_token(taser.target_key)!=0;
+                        if(taser.target_remote_human)taser.target_object=lookup_gobj(taser.target_key,false);
                         if(taser.target_human_token){
                             if(!taser.target_remote_human&&shock_actor_binding_)
                                 taser.target_actor_incarnation=shock_actor_binding_(taser.target_key);
@@ -2518,12 +2686,8 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                             taser.target_gobj_generation=melee_gobj_generation_(taser.target_key);
                     }
                     tasers_.push_back(taser);
-                    if(taser.remote_human||taser.target_remote_human){
-                        RemoteHumanLifecycle event;
-                        event.kind=RemoteHumanLifecycle::Kind::taser;
-                        event.taser=taser;
-                        remote_human_lifecycle_.push_back(std::move(event));
-                    }
+                    RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::taser;
+                    event.taser=taser;append_human_lifecycle(std::move(event));
                 }
             } else if (id == static_cast<std::int32_t>(m.read(0x504070))) {
                 if (len != 20) unhosted(0x27c070, "an invalid cNetGrenadeMsg payload size");
@@ -2535,18 +2699,17 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 for (std::size_t i=0;i<3;++i) grenade.point[i] = std::bit_cast<float>(
                     m.read(data + 0x10 + static_cast<std::uint32_t>(4*i)));
                 grenade.arc = std::bit_cast<float>(m.read(data + 0x1c));
+                const auto entry=net_map_field_001bb080(m,grenade.owner_key);
+                grenade.owner_object=entry?m.read(entry):0;
                 grenade.owner_token=shock_target_token(grenade.owner_key);
-                if(grenade.owner_token){
+                if(grenade.owner_token&&grenade.owner_object){
                     grenade.remote_human=remote_human_token(grenade.owner_key)!=0;
                     grenade.owner_actor_incarnation=!grenade.remote_human&&shock_actor_binding_
                         ?shock_actor_binding_(grenade.owner_key):0;
                     grenades_.push_back(grenade);
-                    if(grenade.remote_human){
-                        RemoteHumanLifecycle event;
-                        event.kind=RemoteHumanLifecycle::Kind::grenade;
-                        event.grenade=grenade;
-                        remote_human_lifecycle_.push_back(std::move(event));
-                    }
+                    RemoteHumanLifecycle event;
+                    event.kind=RemoteHumanLifecycle::Kind::grenade;
+                    event.grenade=grenade;append_human_lifecycle(std::move(event));
                 }
             } else if (id == static_cast<std::int32_t>(m.read(0x5329c8))) {
                 // 134lt12: 00333d60: one word (cNetMsg_GetInt), then 00333b90(001314f0(G, -1), the key, 0).
@@ -2578,13 +2741,33 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                     true, -1, 0});
             } else if (id == static_cast<std::int32_t>(m.read(0x587fc8))) {
                 if (len != 4) unhosted(0x470b20, "an invalid cNetInventoryMsg payload size");
-                item_inventory_.push_back({static_cast<std::uint16_t>(origin), m.read(data) >> 2,
-                    m.read(data + 4), static_cast<std::int16_t>(m.read(data + 0xc, 2)),
-                    static_cast<std::int8_t>(m.read(data + 0xe, 1)), m.read(data + 0xf, 1) != 0});
+                // 002822f0 resolves cNetObj_GetNetSystem before 00470b20 applies
+                // the list mutation. A missing target consumes the payload;
+                // it must not reach a later actor created under the same ID.
+                const auto entry=net_map_field_001bb080(m,m.read(data+4));
+                const auto target=entry?m.read(entry):0;
+                if(target){
+                    const RemoteItemInventory item{static_cast<std::uint16_t>(origin), m.read(data) >> 2,
+                        m.read(data + 4), static_cast<std::int16_t>(m.read(data + 0xc, 2)),
+                        static_cast<std::int8_t>(m.read(data + 0xe, 1)), m.read(data + 0xf, 1) != 0,target};
+                    if(item_inventory_receiver_)item_inventory_receiver_(item);
+                    else {
+                        item_inventory_.push_back(item);
+                        RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::item_inventory;
+                        event.item_inventory=item;append_human_lifecycle(std::move(event));
+                    }
+                }
             } else if (id == static_cast<std::int32_t>(m.read(0x588040))) {
                 if (len != 1) unhosted(0x4768e0, "an invalid cActivateBodyTossMsg payload size");
-                body_tosses_.push_back({static_cast<std::uint16_t>(origin), m.read(data) >> 2,
-                    m.read(data + 4), m.read(data + 0xc, 1) != 0});
+                const auto entry=net_map_field_001bb080(m,m.read(data+4));
+                const auto target=entry?m.read(entry):0;
+                if(target){
+                    RemoteBodyToss toss{static_cast<std::uint16_t>(origin),m.read(data)>>2,
+                        m.read(data+4),m.read(data+0xc,1)!=0,target};
+                    body_tosses_.push_back(toss);
+                    RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::body_toss;
+                    event.body_toss=toss;append_human_lifecycle(std::move(event));
+                }
             } else {
                 unhosted(0x2822f0, "an unsupported generic cNetMsg inner ID");
             }
@@ -2867,6 +3050,9 @@ std::vector<LanNetCore::RemotePlayerMessage> LanNetCore::take_remote_player_mess
         throw std::runtime_error("LAN checkpoint message access during background load pump; defer until stop_load_pump");
     std::vector<RemotePlayerMessage> out;
     out.swap(remote_player_messages_);
+    std::erase_if(remote_human_lifecycle_, [](const RemoteHumanLifecycle& e) {
+        return e.kind == RemoteHumanLifecycle::Kind::respawn;
+    });
     return out;
 }
 
@@ -2909,8 +3095,26 @@ std::uint32_t LanNetCore::receive_world_message(std::uint32_t callback, std::uin
                 ++checkpoints_received_;
             } else if (callback == 0x22e4f0 || callback == 0x22e320) {
                 const bool respawn = callback == 0x22e320;
-                remote_player_messages_.push_back({o, respawn, key, respawn ? m.read(data + 8) : 0U});
-                ++player_messages_received_;
+                // Both retail callbacks construct a NEW message (003c9e30),
+                // not a received message: +c is the receiver clock, not packet +0.
+                Frame frame(sp_);
+                const auto msg = sp_ + 0x20;
+                call(m, 0x3c9e30, {msg, respawn ? 0x4f7940U : 0x4f7950U});
+                const auto entry = net_map_field_001bb080(m, key);
+                if (entry) {
+                    RemotePlayerMessage message{o, respawn, key, respawn ? m.read(data + 8) : 0U, m.read(msg + 0xc)};
+                    if (respawn) {
+                        message.recipient=capture_queued_actor(key,m.read(entry));
+                        message.target_key=message.recipient.key;message.target_token=message.recipient.target_token;
+                        if(message.recipient.target_object){
+                            RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::respawn;
+                            event.respawn=message;append_human_lifecycle(std::move(event));
+                        }
+                    }
+                    remote_player_messages_.push_back(message);
+                    ++player_messages_received_;
+                }
+                call(m, 0x3c9d60, {msg, 0});
             } else if (callback == 0x25e220 || callback == 0x25def0) {
                 // Retail callback looks up packet +4 in the NetSystem tree;
                 // an absent target is consumed without queueing its event.
@@ -3368,7 +3572,11 @@ std::uint32_t LanNetCore::npc_net_activate_tail_index(std::uint32_t key) {
     return idx;
 }
 
-void LanNetCore::npc_net_activate_tail_001b50d0(std::uint32_t c) { (void)npc_net_activate_tail_index(c); }
+void LanNetCore::npc_net_activate_tail_001b50d0(std::uint32_t c) {
+    // The gameplay activation already performed 00392900; publish its +2d before the tail.
+    memory_.write(npc_block(c)+0x2d,1,1);
+    (void)npc_net_activate_tail_index(c);
+}
 
 // 134lt7 (the header): cHuman_NetDeactivate 001b4970's block part, from cDeactivateMsg's receive.
 void LanNetCore::npc_net_deactivate_001b4970(std::uint32_t block) {
@@ -3413,10 +3621,10 @@ std::uint32_t LanNetCore::receive_terrain_activation_00431d60(std::uint32_t buf)
             }
         }
     } catch (...) {
-        if (!busy) m.write(dme::kBusy, 1, 0);
+        m.write(dme::kBusy, 1, 0);
         throw;
     }
-    if (!busy) m.write(dme::kBusy, 1, 0);
+    m.write(dme::kBusy, 1, 0);
     return 0xc;
 }
 void LanNetCore::set_local_logic_gate_3269(std::uint8_t gate) { memory_.write(kLocalPlayer + 0x3269, 1, gate); }
@@ -3606,7 +3814,43 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
     pump_actor_messages(deliver_path, true, true, script_filter);
 }
 
+void LanNetCore::pump_world_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
+    const std::function<bool(std::uint32_t)>& script_filter,
+    const std::function<void(const GeneratorNotice&)>& deliver_generator) {
+    if(!deliver_generator)throw std::runtime_error("World message pump without generator receiver");
+    pump_actor_messages(deliver_path,true,true,script_filter,deliver_generator);
+}
+
+void LanNetCore::queue_world_message(const void* owner,std::function<void()> deliver,
+    std::optional<std::uint64_t> reserved_order) {
+    if(!deliver)throw std::invalid_argument("Empty queued world message");
+    if(reserved_order&&*reserved_order>=next_actor_message_order_)
+        throw std::invalid_argument("Unreserved world message order");
+    const auto order=reserved_order?*reserved_order:next_actor_message_order_++;
+    pending_world_messages_.push_back({owner,order,std::move(deliver)});
+}
+
+void LanNetCore::clear_world_messages(const void* owner) {
+    std::erase_if(pending_world_messages_,[&](const auto& message){return message.owner==owner;});
+}
+
 void LanNetCore::clear_actor_messages() {
+    // Some queued player records have not reached the scene adapter yet.
+    // Cancel those too, while retaining immediate create/leave/controller effects.
+    std::erase_if(remote_human_lifecycle_,[](const auto& e){return queued_lifecycle_message(e);});
+    remote_moves_.clear();player_max_active_npc_counts_.clear();timer_expired_.clear();
+    std::erase_if(remote_backpack_events_,[](const auto& e){return e.notice.has_value();});
+    std::erase_if(remote_player_messages_,[](const auto& e){return e.respawn&&e.recipient.target_object;});
+    std::erase_if(typed_actions_,[](const auto& e){return e.target_token||e.recipient.target_object;});
+    std::erase_if(basic_actions_,[](const auto& e){return e.target_token||e.recipient.target_object;});
+    std::erase_if(remote_deaths_,[](const auto& e){return e.recipient.target_object!=0;});
+    std::erase_if(weapon_messages_,[](const auto& e){return e.target_object!=0;});
+    std::erase_if(remote_actions_,[](const auto& e){return e.target_token&&e.transport!=1;});
+    // 003c8c70 empties the pending list regardless of message family. These
+    // value adapters have already released their raw clones; discard only
+    // pending notices, leaving take_generator_notices() snapshots untouched.
+    generator_notices_.clear();
+    pending_world_messages_.clear();
     while (!remote_net_paths_.empty() || !pending_npc_notices_.empty()) {
         std::uint32_t clone;
         if (!remote_net_paths_.empty() && (pending_npc_notices_.empty() ||
@@ -3623,7 +3867,8 @@ void LanNetCore::clear_actor_messages() {
 
 void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
                                       bool paths, bool notices,
-                                      const std::function<bool(std::uint32_t)>& script_filter) {
+                                      const std::function<bool(std::uint32_t)>& script_filter,
+                                      const std::function<void(const GeneratorNotice&)>& deliver_generator) {
     if (pump_.joinable())
         throw std::runtime_error("LAN message access during background load pump; defer until stop_load_pump");
     if (actor_message_pump_running_) throw std::runtime_error("Recursive LAN actor message pump");
@@ -3634,6 +3879,8 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
         std::optional<RemoteNetPath> path;
         std::uint32_t key;
         std::uint64_t target_token;
+        std::optional<GeneratorNotice> generator;
+        std::function<void()> scene;
     };
     std::deque<Active> active;
     actor_message_pump_running_ = true;
@@ -3644,7 +3891,26 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
     try {
         auto path_count = paths ? remote_net_paths_.size() : 0;
         auto notice_count = notices ? pending_npc_notices_.size() : 0;
-        while (path_count || notice_count) {
+        const auto generators=deliver_generator?take_generator_notices():std::vector<GeneratorNotice>{};
+        std::vector<QueuedWorldMessage> scenes;
+        if(deliver_generator)scenes.swap(pending_world_messages_);
+        std::stable_sort(scenes.begin(),scenes.end(),[](const auto& a,const auto& b){return a.order<b.order;});
+        std::size_t scene_index=0;
+        std::size_t generator_index=0;
+        while (path_count || notice_count || generator_index<generators.size() || scene_index<scenes.size()) {
+            if(scene_index<scenes.size() &&
+                (!path_count || scenes[scene_index].order<remote_net_paths_.front().order) &&
+                (!notice_count || scenes[scene_index].order<pending_npc_notices_.front().order) &&
+                (generator_index==generators.size() || scenes[scene_index].order<generators[generator_index].order)) {
+                active.push_back({0,0,{},0,0,{},std::move(scenes[scene_index++].deliver)});
+                continue;
+            }
+            if(generator_index<generators.size() &&
+                (!path_count || generators[generator_index].order<remote_net_paths_.front().order) &&
+                (!notice_count || generators[generator_index].order<pending_npc_notices_.front().order)) {
+                active.push_back({0,0,{},0,0,generators[generator_index++]});
+                continue;
+            }
             const bool path = path_count && (!notice_count ||
                 remote_net_paths_.front().order < pending_npc_notices_.front().order);
             const auto old = path ? remote_net_paths_.front().clone : pending_npc_notices_.front().clone;
@@ -3668,24 +3934,37 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
         while (!active.empty()) {
             // Keep the entry owned until the receiver returns, including exceptions.
             const auto& message = active.front();
-            const auto key = message.path ? message.path->object_key : message.key;
-            const auto target_token = message.path ? message.path->target_token : message.target_token;
-            const auto current = [&] {
-                const auto object = npc_blocks_.find(key);
-                const auto token = shock_target_tokens_.find(key);
-                return object != npc_blocks_.end() && object->second == message.target &&
-                    token != shock_target_tokens_.end() && token->second == target_token &&
-                    memory_.read(message.target + 4) == 0xbebaafdeU;
-            };
+            if(message.scene){
+                message.scene();
+                active.pop_front();
+                continue;
+            }
+            if(message.generator){
+                deliver_generator(*message.generator);
+                active.pop_front();
+                continue;
+            }
+            const auto key = memory_.read(message.target+0xc);
+            // 003c8de0 retains a raw target for every message family. A live
+            // object at that address is not rejected using a receipt epoch.
+            const bool current = message.target && memory_.read(message.target+4)==0xbebaafdeU;
             const bool network = memory_.read(dme::kNetworkGame, 1) != 0;
             const bool valid_message = !network || memory_.read(message.clone + 8) == 0xbebaafdeU;
-            if (current() && valid_message) {
+            if (current && valid_message) {
                 const bool filtered = script_filter && (!network || memory_.read(dme::kHostRole, 1)) && script_filter(key);
-                if (!filtered && current()) {
-                    if (message.path)
-                        deliver_path(*message.path);
-                    else
-                        call(memory_, memory_.read(memory_.read(message.target) + 0xc), {message.target, message.clone});
+                // 003c8de0 validates before Filter only. An unhandled filter
+                // proceeds to Handle even when it changes the target's marker
+                // or registration; the virtual handler is read after Filter.
+                if (!filtered) {
+                    const auto handler=memory_.read(memory_.read(message.target)+0xc);
+                    if (message.path && handler==0x1b3b60) {
+                        auto path=*message.path;
+                        // cHuman reads its current controller after the filter. The
+                        // play projection therefore uses the target's current ID.
+                        path.object_key=memory_.read(message.target+0xc);
+                        deliver_path(path);
+                    } else
+                        call(memory_, handler, {message.target, message.clone});
                 }
             }
             const auto clone = message.clone;
@@ -3696,7 +3975,7 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
         while (!active.empty()) {
             const auto clone = active.front().clone;
             active.pop_front();
-            release_queued_message(clone, 0x1ae);
+            if(clone)release_queued_message(clone, 0x1ae);
         }
         throw;
     }
@@ -3865,12 +4144,22 @@ std::uint32_t LanNetCore::receive_npc_message_002d7190(std::uint32_t buf) {
         const auto entry = call(m, 0x3fbb10, {key});
         log_.push_back("002d7190: cNetNPCMsgs type 0x" + hex8(m.read(buf + 8, 1)) + " for +c 0x" + hex8(key) + (entry && m.read(entry) ? "" : " (no object here)"));
         if (entry && m.read(entry)) {
-            remote_npc_messages_.push_back({key, static_cast<std::uint8_t>(m.read(buf + 8, 1)), m.read(buf + 0xc),
-                                            m.read(buf + 0x10), m.read(buf + 0x14)});
+            const RemoteNpcMessage message{key, static_cast<std::uint8_t>(m.read(buf + 8, 1)), m.read(buf + 0xc),
+                                           m.read(buf + 0x10), m.read(buf + 0x14), m.read(entry)};
+            // Gameplay binding runs before another packet can replace controller/target state.
+            // Copy the function so a nested callback may safely unbind it.
+            const bool pending=std::any_of(remote_npc_messages_.begin(),remote_npc_messages_.end(),
+                [&](const RemoteNpcMessage& old){return old.key==key;});
+            bool delivered=false;
+            if(const auto receiver=npc_method_receiver_;receiver&&!pending){
+                try{delivered=receiver(message);}catch(...){m.write(dme::kBusy,1,0);throw;}
+            }
+            if(!delivered)remote_npc_messages_.push_back(message); // load/new-actor projection still pending
+
             ++npc_messages_received_;
         }
     }
-    if (!busy) m.write(dme::kBusy, 1, 0);
+    m.write(dme::kBusy, 1, 0); // original NetRecvGuard destructor clears even an outer busy flag
     return 0x18;
 }
 
@@ -4017,7 +4306,18 @@ std::uint32_t LanNetCore::receive_ai_notice(std::uint32_t callback, std::uint32_
             if (n.node2 < 0) n.node2 = -1;
             break;
         }
-        ai_notices_.push_back(n);
+        // AIMsgs callbacks resolve Who first, then the receiving GOBJ, before
+        // QueueMessage. Missing pointers cannot be filled by a later spawn.
+        if(c->layout==AiNoticeLayout::gobj||c->layout==AiNoticeLayout::gobj_flag){
+            n.who_object=lookup_gobj(n.who,false);
+            if(n.who_object)n.who_token=shock_target_token(n.who);
+        }
+        n.receiver_object=lookup_gobj(n.receiver,false);
+        if(n.receiver_object){
+            n.receiver_token=shock_target_token(n.receiver);
+            n.queue_order=next_actor_message_order_++;
+            ai_notices_.push_back(n);
+        }
         ++ai_notices_received_;
         log_.push_back("0x" + hex8(callback) + ": AI notice 0x" + hex8(n.key) + " for 0x" + hex8(n.receiver) + " from client " +
                        std::to_string(origin));
@@ -4050,11 +4350,15 @@ std::uint32_t LanNetCore::receive_weapon_message_00316d10(std::uint32_t origin, 
         if (entry) {
             RemoteWeaponMessage w;
             w.origin = static_cast<std::uint16_t>(origin);
-            w.key = m.read(buf + 4);
+            static_cast<QueuedActorTarget&>(w)=capture_queued_actor(m.read(buf+4),m.read(entry));
             w.op = static_cast<std::int8_t>(m.read(buf + 8, 1));
             w.word_30 = m.read(buf + 0xc);
             w.slot = static_cast<std::uint8_t>(m.read(buf + 0x10, 1));
             w.value = static_cast<std::int32_t>(m.read(buf + 0x14));
+            if(w.target_object){
+                RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::inventory_message;
+                event.inventory_message=w;append_human_lifecycle(std::move(event));
+            }
             weapon_messages_.push_back(w);
         }
         ++weapon_messages_received_;
@@ -4063,10 +4367,104 @@ std::uint32_t LanNetCore::receive_weapon_message_00316d10(std::uint32_t origin, 
     return 0x18;
 }
 
+LanNetCore::QueuedActorTarget LanNetCore::capture_queued_actor(std::uint32_t packet_key,std::uint32_t object){
+    QueuedActorTarget target;target.packet_key=packet_key;target.target_object=object;
+    target.key=object?lan_id(memory_,object):packet_key;
+    target.target_token=remote_human_token(target.key);target.target_generation=shock_target_token(target.key);
+    target.actor_incarnation=!target.target_token&&queued_actor_binding_?queued_actor_binding_(target.key):0;
+    return target;
+}
+
+bool LanNetCore::queued_actor_target_current(const QueuedActorTarget& w,std::uint64_t actor_incarnation){
+    if(!w.target_object)return false;
+    // The queue retains the resolved object, not the possibly rebound wire key.
+    if(const auto npc=npc_blocks_.find(w.key);npc!=npc_blocks_.end()&&npc->second!=w.target_object)return false;
+    if(w.target_generation&&shock_target_token(w.key)!=w.target_generation)return false;
+    if(w.actor_incarnation&&w.actor_incarnation!=actor_incarnation)return false;
+    if(w.target_token)return remote_human_script_component(w.key,w.target_token).has_value();
+    // Local-player proxy lifetime is tracked by its token; NPCs have the
+    // original object's live marker in addition to their registration token.
+    return w.target_object==kLocalPlayer?local_set_:memory_.read(w.target_object+4)==0xbebaafdeU;
+}
+
+bool LanNetCore::queued_actor_admitted(const QueuedActorTarget& w) const{
+    if(!w.target_object)return false;
+    return w.target_object==kLocalPlayer?local_set_:memory_.read(w.target_object+4)==0xbebaafdeU;
+}
+std::optional<bool> LanNetCore::queued_actor_script_component(const QueuedActorTarget& w){
+    if(!queued_actor_admitted(w))return std::nullopt;
+    return queued_actor_script_projection(w).second;
+}
+std::pair<std::uint32_t,bool> LanNetCore::queued_actor_script_projection(const QueuedActorTarget& target){
+    // Called after queue admission, at each script receiver resolution. Retail
+    // uses the retained pointer's current projection virtual and current +0xc.
+    const auto object=target.target_object;
+    const bool component=call(memory_,memory_.read(memory_.read(object)+0x14),{object})!=object;
+    return {memory_.read(object+0xc),component};
+}
+std::optional<std::uint32_t> LanNetCore::queued_actor_native_key(const QueuedActorTarget& target) const{
+    // Admission already checked the marker before script filtering. Like
+    // 003c8de0, reload the current virtual without a second lifetime check.
+    if(!target.target_object)return std::nullopt;
+    const auto handler=memory_.read(memory_.read(target.target_object)+0xc);
+    if(handler==0x3cb210)return std::nullopt;
+    if(handler!=0x1b3b60)unhosted(handler,"queued actor native virtual outside its hosted receiver");
+    return memory_.read(target.target_object+0xc);
+}
+bool LanNetCore::set_queued_respawn_state(const QueuedActorTarget& target,std::uint32_t stamp,float health,bool killed,std::uint8_t gate){
+    if(!queued_actor_native_key(target))return false;
+    const auto human=target.target_object;
+    memory_.write(human+0x3594,4,stamp);memory_.write(human+0x40,4,std::bit_cast<std::uint32_t>(health));
+    memory_.write(human+0x33a5,1,killed?1:0);memory_.write(human+0x3269,1,gate);return true;
+}
+bool LanNetCore::set_inventory_delivery_snapshot(const RemoteWeaponMessage& w,const WeaponInventory& inventory){
+    if(!queued_actor_native_key(w))return false;
+    write_inventory_snapshot(w.target_object,inventory);return true;
+}
+
+// Compatibility drain applies its raw replica at consumption. Ordered gameplay
+// publishes the actual inventory after its shared message pump instead.
+void LanNetCore::apply_inventory_replica(const RemoteWeaponMessage& w){
+    if(!queued_actor_target_current(w,queued_actor_binding_?queued_actor_binding_(w.key):0))return;
+    auto& m=memory_;
+    const auto human=w.target_object;
+    bool hosted=human==kLocalPlayer;
+    for(const auto& [key,address]:remote_keys_)if(address==human)hosted=true;
+    for(const auto& [key,address]:npc_blocks_)if(address==human)hosted=true;
+    if(hosted)if(const auto inventory=m.read(human+0x3524)){
+        if(w.op==5)call(m,0x143df0,{inventory,w.slot,static_cast<std::uint32_t>(w.value&1),0,static_cast<std::uint32_t>((w.value>>1)&1)});
+        else if(w.op==0&&w.slot<8&&!(m.read(human+0x3210)&(1U<<27))){
+            m.write(inventory+w.slot*16+8,4,0xffffffffU);
+            m.write(inventory+w.slot*16+12,4,0);
+            m.write(inventory+w.slot*16+16,4,0);
+            if(m.read(inventory+0x84,1)==w.slot)m.write(inventory+0x84,1,6);
+        }else if((w.op==1||w.op==3||w.op==4)&&w.slot<8){
+            const auto spare=inventory+w.slot*16+16;
+            if(w.op==3)m.write(inventory+w.slot*16+12,4,static_cast<std::uint32_t>(w.value)); // 00142760
+            else if(w.op==1){ // 00142620: remote RemoveAmmo, signed min and signed /2
+                const bool dual=w.slot==0&&m.read(inventory+24)!=0xffffffffU;
+                const auto most=std::bit_cast<std::int32_t>(m.read(spare)*(dual?2U:1U));
+                const auto amount=std::min(w.value,most);
+                m.write(spare,4,m.read(spare)-static_cast<std::uint32_t>(dual?amount/2:amount));
+            }else{ // 001429d0 with no_limit, followed by 00143d60 dual sharing
+                m.write(spare,4,m.read(spare)+static_cast<std::uint32_t>(w.value));
+                if(m.read(inventory+8)!=0xffffffffU&&m.read(inventory+24)!=0xffffffffU)
+                    for(const auto offset:{12U,16U}){
+                        const auto half=std::bit_cast<std::int32_t>(m.read(inventory+offset)+m.read(inventory+offset+16)+1U)/2;
+                        m.write(inventory+offset,4,static_cast<std::uint32_t>(half));
+                        m.write(inventory+offset+16,4,static_cast<std::uint32_t>(half));
+                    }
+            }
+        }
+    }
+}
+
 std::vector<LanNetCore::RemoteWeaponMessage> LanNetCore::take_weapon_messages() {
     if (pump_.joinable()) throw std::runtime_error("LAN cNetWeaponMsg access during the background load pump");
     std::vector<RemoteWeaponMessage> out;
     out.swap(weapon_messages_);
+    for(const auto& message:out)apply_inventory_replica(message);
+    std::erase_if(remote_human_lifecycle_,[](const RemoteHumanLifecycle& e){return e.kind==RemoteHumanLifecycle::Kind::inventory_message;});
     return out;
 }
 
@@ -4091,6 +4489,11 @@ std::uint32_t LanNetCore::receive_score_00316480(std::uint32_t origin, std::uint
     }
     m.write(dme::kBusy, 1, 0);
     return 0x14;
+}
+
+void LanNetCore::set_npc_method_receiver(std::function<bool(const RemoteNpcMessage&)> receiver) {
+    if(pump_.joinable())throw std::logic_error("NPC gameplay receiver cannot bind during background loading");
+    npc_method_receiver_=std::move(receiver);
 }
 
 std::vector<LanNetCore::RemoteNpcMessage> LanNetCore::take_remote_npc_messages() {
@@ -4340,12 +4743,29 @@ void LanNetCore::mirror_named_npc(const NamedNpcSnapshot& npc) {
     if (!early_authored_npcs_.contains(npc.key) && !m.read(block + 0x14, 1) && !remote_copy) npc_activate_001b53d0(npc.key);
     const bool was_active = named_npc_active_[npc.key];
     named_npc_active_[npc.key] = npc.active;
-    if (npc.active && !was_active) {
+    // 003fa940 selects only locally authoritative (+14) objects before
+    // calling SendCreated. A remote copy becoming visible is not a new
+    // authoritative creation: sending it back replaces its owner's AI.
+    if (npc.active && !was_active && m.read(block + 0x14, 1)) {
         const auto local = dme_->local_index();
         for (std::uint32_t client = 0; client < 4; ++client)
             if (client != local && m.read(0x55c780 + client, 1) == 2)
                 call(m, 0x185a30, {block, client});
     }
+}
+
+// 002c68a8..002c69b4: these three self messages precede the immediate stop.
+void LanNetCore::queue_named_npc_death_setup(std::uint32_t key,std::uint8_t code){
+    const auto target=capture_queued_actor(key,npc_block(key));
+    for(const auto action:{0x3aU,0x3fU}){
+        RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::basic_action;
+        event.basic_action.key=target.key;event.basic_action.action=static_cast<std::uint8_t>(action);
+        event.basic_action.target_token=target.target_token;event.basic_action.recipient=target;
+        basic_actions_.push_back(event.basic_action);append_human_lifecycle(std::move(event));
+    }
+    RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::death;
+    event.death.key=target.key;event.death.code=code;event.death.target_token=target.target_token;event.death.recipient=target;
+    remote_deaths_.push_back(event.death);append_human_lifecycle(std::move(event));
 }
 
 void LanNetCore::bind_remote_named_npc(std::uint32_t key, std::uint16_t client, bool found) {
@@ -4505,6 +4925,17 @@ void LanNetCore::npc_net_write_position(std::uint32_t c, const std::array<float,
 
 std::uint32_t LanNetCore::npc_controller_150(std::uint32_t c) const {
     return memory_.read(npc_block(c) + kNpcController + 0x150);
+}
+
+void LanNetCore::recreate_named_npc_controller_002d6030(std::uint32_t c) {
+    const auto b=npc_block(c),controller=memory_.read(b+0x58);
+    // 00158794 initializes +150 to zero. 002d6178 copies the old field only
+    // in the old-controller IsNPC (+88 == 1) branch.
+    const bool copy_ai=controller&&
+        (call(memory_,memory_.read(memory_.read(controller)+0x88),{controller})&0xffU)==1;
+    const auto generator=copy_ai?memory_.read(controller+0x150):0U;
+    install_remote_npc_controller(b);
+    memory_.write(b+kNpcController+0x150,4,generator);
 }
 
 bool LanNetCore::npc_object_live(std::uint32_t word) {
@@ -4822,6 +5253,7 @@ void LanNetCore::send_death_action(std::uint32_t key, std::int32_t code) {
 std::vector<LanNetCore::RemoteDeath> LanNetCore::take_remote_deaths() {
     std::vector<RemoteDeath> out;
     out.swap(remote_deaths_);
+    std::erase_if(remote_human_lifecycle_,[](const RemoteHumanLifecycle& e){return e.kind==RemoteHumanLifecycle::Kind::death;});
     return out;
 }
 
@@ -4860,6 +5292,50 @@ void LanNetCore::send_generator_release(std::uint32_t c, std::uint32_t word_150)
     call(m, 0x3c9d60, {msg, 0});
     sp_ = caller;
     ++generator_releases_sent_;
+}
+
+void LanNetCore::send_generator_spawn_notice(std::uint32_t generator, std::uint32_t subject) {
+    send_generator_script_notice(generator,subject,true);
+}
+void LanNetCore::send_generator_despawn_notice(std::uint32_t generator, std::uint32_t subject) {
+    send_generator_script_notice(generator,subject,false);
+}
+void LanNetCore::send_generator_script_notice(std::uint32_t generator, std::uint32_t subject, bool spawned) {
+    if (pump_.joinable()) throw std::runtime_error("Generator script notice during background load pump");
+    const auto target=generator_block(generator), actor=npc_block(subject);
+    auto& m=memory_;Frame frame(sp_,0x100);const auto msg=sp_+0x40;
+    call(m,0x3c9e30,{msg,spawned?0x4a4a80U:0x4a4a88U});
+    m.write(msg,4,spawned?0x4db640:0x4db620);m.write(msg+0x24,4,actor);m.write(msg+0x20,1,spawned?1:2);
+    call(m,0x3c9420,{msg,target,0});
+    m.write(msg,4,0x4db660);call(m,0x3c9d60,{msg,0});
+}
+
+std::vector<LanNetCore::GeneratorNotice> LanNetCore::take_generator_notices() {
+    std::vector<GeneratorNotice> out;out.swap(generator_notices_);return out;
+}
+
+std::optional<std::uint32_t> LanNetCore::generator_notice_subject(const GeneratorNotice& notice) {
+    Frame frame(sp_,0x100);const auto args=sp_+0x20,msg=sp_+0x40;
+    memory_.write(args,4,msg);memory_.write(msg+0x24,4,notice.subject_pointer);
+    const auto component=generator_message_get_npc(memory_,args,[&](auto& m,auto fn,auto object)->std::uint64_t{
+        return call(m,fn,{object});
+    });
+    if(!component)return std::nullopt;
+    const auto actor=memory_.read(component+0x30);
+    if(!actor)unhosted(0x14a670,"NPC script component without its hosted actor projection");
+    return memory_.read(actor+0xc);
+}
+
+std::optional<std::uint32_t> LanNetCore::generator_notice_target(const GeneratorNotice& notice) const {
+    if(!notice.target || memory_.read(notice.target+4)!=0xbebaafdeU)return std::nullopt;
+    return memory_.read(notice.target+0xc);
+}
+
+std::optional<std::uint32_t> LanNetCore::generator_native_target(const GeneratorNotice& notice) const {
+    const auto handler=memory_.read(memory_.read(notice.target)+0xc);
+    if(handler==0x3cb210)return std::nullopt; // cSystem::HandleMessage after base destruction
+    if(handler!=0x221610)unhosted(handler,"generator notice native virtual outside its hosted receiver");
+    return memory_.read(notice.target+0xc);
 }
 
 // 134x3c (the header): the natives' cGeneratorDataMessage (0021c9a0 / 0021ca30 / 0021caf0 / 0021cb90 with 005721c8).
@@ -4950,16 +5426,21 @@ void LanNetCore::send_generator_created(std::uint32_t id, std::int32_t peer) {
     }
 }
 
+bool LanNetCore::apply_generator_data(GeneratorState& state, std::uint8_t kind, std::int32_t value,
+                                     std::uint32_t frame) {
+    auto stamp=memory_.read(0x4f56c0);
+    const bool result=generator_receive_data(state,kind,value,stamp,frame);
+    if(stamp!=memory_.read(0x4f56c0))memory_.write(0x4f56c0,4,stamp);
+    return result;
+}
+
 std::vector<LanNetCore::GeneratorData> LanNetCore::take_generator_data() {
     if (pump_.joinable()) throw std::runtime_error("LAN GeneratorData access during the background load pump");
     std::vector<GeneratorData> out;
-    out.swap(generator_data_);
-    return out;
-}
-
-std::vector<LanNetCore::GeneratorRelease> LanNetCore::take_generator_releases() {
-    std::vector<GeneratorRelease> out;
-    out.swap(generator_releases_);
+    std::erase_if(generator_notices_,[&](const GeneratorNotice& n){
+        if(!n.data)return false;
+        out.push_back({n.generator,n.kind,n.value});return true;
+    });
     return out;
 }
 
@@ -5014,6 +5495,7 @@ void LanNetCore::set_local_player(const std::array<float, 3>& position, const st
     const auto p = kLocalPlayer;
     const auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
     m.write(p, 4, 0x4da690);
+    if(!local_set_)pointer_list_construct_00139070(m,p+0x20);
     // 134lt16: +c is the full id (the client + 1 in the top byte), as the original player's (the joiner's 0x2000001):
     // 0015a440 / 00157800 / 003c9420 derive the client from it.
     m.write(p + 0xc, 4, local_player_key());
@@ -5101,6 +5583,143 @@ void LanNetCore::set_local_inventory(const std::array<std::int32_t, 6>& items, s
     // initial value in the original is not decoded).
     if (!local_inventory_) net_record_weapon_002493c0(m, kLocalInput, kLocalPlayer);
     local_inventory_ = true;
+}
+
+void LanNetCore::capture_weapon_comparison(LevelLoadMemory& m,std::uint32_t inventory,std::uint32_t wanted){
+    RemoteWeapon request;
+    for(const auto& [key,human]:remote_keys_)if(m.read(human+0x3524)==inventory){request.key=key;request.human=human;break;}
+    request.item=std::bit_cast<std::int32_t>(wanted);request.target_token=remote_human_token(request.key);
+    request.compare_at_delivery=true;
+    if(request.target_token){
+        RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::weapon_selection;
+        event.weapon_selection=request;append_human_lifecycle(std::move(event));remote_weapons_.push_back(request);
+    }
+    const auto slot=m.read(inventory+0x84,1);
+    const auto held=slot==6?0xffffffffU:m.read(inventory+slot*16+8);
+    if(held!=wanted)select_inventory_item(m,inventory,wanted,request.target_token!=0);
+}
+std::uint32_t LanNetCore::select_inventory_item(LevelLoadMemory& m,std::uint32_t inventory,std::uint32_t item,bool projection_only){
+    constexpr std::uint32_t address=0x1439b0;
+    // Preserve the invocation, including a replica-side rejection: earlier queued
+    // gameplay actions may change its gates before delivery. Return/raw projection
+    // below still follow the native selection result seen by this controller pass.
+    RemoteWeapon w;
+    for (const auto& [key, human] : remote_keys_)
+        if (m.read(human + 0x3524) == inventory) {
+            w.key = key;
+            w.human = human;
+        }
+    w.item = static_cast<std::int32_t>(item);
+    w.target_token=remote_human_token(w.key);
+    if(!projection_only&&w.target_token){
+        RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::weapon_selection;
+        event.weapon_selection=w;append_human_lifecycle(std::move(event));
+    }
+    if(!projection_only&&w.target_token)remote_weapons_.push_back(w);
+    // 001439b0 only selects existing inventory, never grants a missing item.
+    if(m.read(inventory+0xef,1)||m.read(inventory+0xa0,1)||
+       m.read(inventory+0xbc)||m.read(inventory+0xc0))return 0;
+    if(const auto object=m.read(inventory);object&&m.read(object+8))return 0;
+    std::uint32_t slot = 6;
+    if(item!=0xffffffffU){
+        if(weapon_slot_resolver_){
+            slot=weapon_slot_resolver_(static_cast<std::int32_t>(item));
+            if(slot>=8)unhosted(address,"weapon class maps outside inventory slots");
+            if(m.read(inventory+slot*16+8)!=item)return 0;
+        }else{
+            for(std::uint32_t k=0;k<8&&slot==6;++k)if(m.read(inventory+k*16+8)==item)slot=k;
+            if(slot==6)return 0;
+        }
+    }
+    const auto current=m.read(inventory+0x84,1);
+    if(current>=8)unhosted(address,"held slot outside inventory");
+    if(item==0xffffffffU){
+        // 00143b60 -> 00142bb0; an already empty inventory only resets +85.
+        m.write(inventory+0x85,1,current);
+        if(current!=6)m.write(inventory+0xa4,4,0xffffffffU);
+        m.write(inventory+0x84,1,6);
+    }else if(current!=slot){
+        // 00142c50: holster current, then optionally draw dual slot1 first.
+        // That nested draw holsters an empty inventory and leaves previous6.
+        const bool dual=slot==0&&m.read(inventory+24)!=0xffffffffU;
+        m.write(inventory+0x85,1,dual?6:current);
+        m.write(inventory+0x84,1,slot);m.write(inventory+0xa4,4,0xffffffffU);
+    }
+    // 132ln5h14b: an NPC's (its section's 001b2d20): the item for the play's NPC.
+    if (section_npc_ && m.read(section_human_ + 0x3524) == inventory) {
+        pending_npc_weapon_ = static_cast<std::int32_t>(item);
+        return 1;
+    }
+    if(!projection_only&&!w.target_token)remote_weapons_.push_back(w);
+    return 1;
+}
+
+bool LanNetCore::inventory_snapshot_pending() const{
+    return !remote_human_lifecycle_.empty()||!weapon_messages_.empty();
+}
+void LanNetCore::write_inventory_snapshot(std::uint32_t human,const WeaponInventory& inventory){
+    if(inventory.current_84>=8||inventory.previous_85>=8)
+        throw std::runtime_error("Inventory snapshot has invalid held/previous slot");
+    auto& m=memory_;const auto address=m.read(human+0x3524);
+    if(!address)throw std::runtime_error("Inventory snapshot has no replica");
+    for(std::uint32_t k=0;k<8;++k){
+        const auto& slot=inventory.slots[k];const auto base=address+4+k*16;
+        m.write(base,1,slot.byte_0);m.write(base+4,4,static_cast<std::uint32_t>(slot.item));
+        m.write(base+8,4,static_cast<std::uint32_t>(slot.clip));m.write(base+12,4,static_cast<std::uint32_t>(slot.spare));
+    }
+    m.write(address+0x84,1,inventory.current_84);m.write(address+0x85,1,inventory.previous_85);
+    m.write(address+0x98,1,inventory.aim_view_98);m.write(address+0x99,1,inventory.infinite_reserve_99);
+    m.write(address+0xa4,4,static_cast<std::uint32_t>(inventory.selection_a4));
+    m.write(address+0xa8,1,inventory.byte_a8);m.write(address+0xa9,1,inventory.hand_a9);
+    for(std::uint32_t k=0;k<2;++k){
+        m.write(address+0xac+k*4,4,std::bit_cast<std::uint32_t>(inventory.cooldown_ac[k]));
+        m.write(address+0xb4+k*4,4,std::bit_cast<std::uint32_t>(inventory.value_b4[k]));
+        m.write(address+0xcc+k*4,4,std::bit_cast<std::uint32_t>(inventory.spinup_cc[k]));
+    }
+    write_inventory_switch_state(human,{inventory.busy_ef,inventory.reloading_a0,
+        inventory.object_0&&inventory.object_0->state_8!=0,inventory.burst_bc});
+    if(inventory.object_0)if(const auto object=m.read(address))m.write(object+8,4,inventory.object_0->state_8);
+}
+bool LanNetCore::set_local_inventory_snapshot(const WeaponInventory& inventory){
+    if(pump_.joinable())throw std::runtime_error("Inventory snapshot during background load pump");
+    if(inventory_snapshot_pending())return false;
+    memory_.write(kLocalPlayer+0x3524,4,kLocalInventory);
+    write_inventory_snapshot(kLocalPlayer,inventory);
+    if(!local_inventory_)net_record_weapon_002493c0(memory_,kLocalInput,kLocalPlayer);
+    local_inventory_=true;return true;
+}
+bool LanNetCore::set_remote_inventory_snapshot(std::uint32_t key,std::uint64_t token,const WeaponInventory& inventory){
+    if(pump_.joinable())throw std::runtime_error("Inventory snapshot during background load pump");
+    if(inventory_snapshot_pending()||!token||token!=remote_human_token(key))return false;
+    const auto i=std::find_if(remote_keys_.begin(),remote_keys_.end(),[&](const auto& pair){return pair.first==key;});
+    if(i==remote_keys_.end())return false;
+    write_inventory_snapshot(i->second,inventory);return true;
+}
+
+void LanNetCore::write_inventory_switch_state(std::uint32_t human,const InventorySwitchState& state){
+    if(pump_.joinable())throw std::runtime_error("Inventory state refresh during background load pump");
+    auto& m=memory_;
+    const auto inventory=m.read(human+0x3524);
+    if(!inventory)return;
+    m.write(inventory+0xef,1,state.busy);
+    m.write(inventory+0xa0,1,state.reloading?1:0);
+    m.write(inventory+0xbc,4,static_cast<std::uint32_t>(state.burst[0]));
+    m.write(inventory+0xc0,4,static_cast<std::uint32_t>(state.burst[1]));
+    auto object=m.read(inventory);
+    if(!object&&state.taser_active){
+        // Gate-only proxy for the native taser object. Never a gameplay model or an outbound ID.
+        object=call(m,0x36b180,{0,0x10,0,0});m.write(inventory,4,object);
+    }
+    if(object)m.write(object+8,4,state.taser_active?1:0);
+}
+void LanNetCore::set_local_inventory_switch_state(const InventorySwitchState& state){
+    write_inventory_switch_state(kLocalPlayer,state);
+}
+bool LanNetCore::set_remote_inventory_switch_state(std::uint32_t key,std::uint64_t token,const InventorySwitchState& state){
+    if(!token||token!=remote_human_token(key))return false;
+    const auto i=std::find_if(remote_keys_.begin(),remote_keys_.end(),[&](const auto& pair){return pair.first==key;});
+    if(i==remote_keys_.end())return false;
+    write_inventory_switch_state(i->second,state);return true;
 }
 
 void LanNetCore::record_lock(std::uint32_t target, std::int32_t subtarget) {
@@ -5252,6 +5871,29 @@ void LanNetCore::record_weapon(std::int32_t item) {
     net_record_weapon_002493c0(m, kLocalInput, kLocalPlayer);
 }
 
+void LanNetCore::set_remote_delete_host(std::function<void(std::uint32_t,std::uint64_t)> host){
+    if(pump_.joinable())throw std::runtime_error("Remote delete binding during load pump");
+    if(!scheduled_remote_deletes_.empty())throw std::runtime_error("Remote delete binding with outstanding callbacks");
+    remote_delete_host_=std::move(host);
+}
+
+void LanNetCore::detach_remote_delete_host(){
+    if(pump_.joinable())throw std::runtime_error("Remote delete detach during load pump");
+    if(memory_.read(0x55a2f0))throw std::runtime_error("Remote delete detach during callback dispatch");
+    while(!scheduled_remote_deletes_.empty())
+        call(memory_,0x3ea0e0,{scheduled_remote_deletes_.begin()->first});
+    remote_delete_host_={};
+}
+
+std::optional<bool> LanNetCore::remote_human_script_component(std::uint32_t key,std::uint64_t token) const {
+    if(!token||remote_human_token(key)!=token)return std::nullopt;
+    for(const auto& [id,human]:remote_keys_)if(id==key){
+        if(memory_.read(human+4)!=0xbebaafdeU)return std::nullopt;
+        return human_script_projection_0015c060(memory_,human)!=human;
+    }
+    return std::nullopt;
+}
+
 std::uint32_t LanNetCore::human_key(std::uint32_t human) const {
     for (const auto& [key, h] : remote_keys_)
         if (h == human) return key;
@@ -5280,9 +5922,21 @@ std::uint32_t LanNetCore::receive_basic_action(std::uint32_t origin, std::uint32
         m.write(msg + 0x24, 4, m.read(data + 8, 1));
         m.write(msg + 0x28, 1, m.read(data + 9, 1));
         const auto key = m.read(data + 4);
-        if (const auto entry = call(m, 0x3fbb10, {key}); entry && m.read(entry))
-            basic_actions_.push_back({key, static_cast<std::uint16_t>(origin),
-                static_cast<std::uint8_t>(m.read(msg + 0x24)), static_cast<std::uint8_t>(m.read(msg + 0x28, 1))});
+        if (const auto entry = call(m, 0x3fbb10, {key}); entry && m.read(entry)) {
+            RemoteBasicAction action{key, static_cast<std::uint16_t>(origin),
+                static_cast<std::uint8_t>(m.read(msg + 0x24)), static_cast<std::uint8_t>(m.read(msg + 0x28, 1))};
+            if(action.kind==0) {
+                action.recipient=capture_queued_actor(key,m.read(entry));
+                action.target_token=action.recipient.target_token;
+                {
+                    RemoteHumanLifecycle event;
+                    event.kind=RemoteHumanLifecycle::Kind::basic_action;
+                    event.basic_action=action;
+                    append_human_lifecycle(std::move(event));
+                }
+            }
+            basic_actions_.push_back(action);
+        }
         call(m, 0x3c9d60, {msg, 0});
     }
     m.write(dme::kBusy, 1, 0);
@@ -5294,12 +5948,16 @@ std::vector<LanNetCore::RemoteBasicAction> LanNetCore::take_basic_actions() {
         throw std::runtime_error("LAN character-action access during background load pump; defer until stop_load_pump");
     std::vector<RemoteBasicAction> out;
     out.swap(basic_actions_);
+    std::erase_if(remote_human_lifecycle_,[](const RemoteHumanLifecycle& e){
+        return e.kind==RemoteHumanLifecycle::Kind::basic_action;
+    });
     return out;
 }
 
 std::vector<LanNetCore::RemoteAction> LanNetCore::take_remote_actions() {
     std::vector<RemoteAction> out;
     out.swap(remote_actions_);
+    std::erase_if(remote_human_lifecycle_,[](const RemoteHumanLifecycle& e){return e.kind==RemoteHumanLifecycle::Kind::combat_action;});
     return out;
 }
 
@@ -5362,12 +6020,31 @@ std::uint32_t LanNetCore::receive_typed_action(std::uint32_t callback, std::uint
         if (const auto entry = call(m, 0x3fbb10, {key}); entry && m.read(entry)) {
             RemoteTypedAction action;
             action.key = key;
+            action.stamp = m.read(msg + 0xc);
             action.origin = static_cast<std::uint16_t>(origin);
             action.vtable = it->vtable;
             action.action = static_cast<std::uint8_t>(m.read(msg + 0x24));
             action.kind = static_cast<std::uint8_t>(m.read(msg + 0x28, 1));
             for (unsigned k = 0; k < action.words.size(); ++k)
                 action.words[k] = m.read(msg + 0x2c + k * 4);
+            if((action.vtable==0x4e0120&&action.kind==12&&action.action==0)||
+               (action.vtable==0x4e00e0&&action.kind==14&&(action.action==0x14||action.action==0x2a||(action.action>=0x1e&&action.action<=0x23)))||
+               (action.vtable==0x4e01c0&&action.kind==3&&(action.action==0x45||action.action==0x46))||
+               (action.vtable==0x4e01c0&&action.kind==1&&(action.action==3||action.action==4||action.action==0x43||action.action==0x39||action.action==0x3d))||
+               (action.vtable==0x4e0180&&action.action==0x44&&action.kind==6)||
+               (action.vtable==0x4e01e0&&action.action==0x28&&action.kind==2)||
+               (action.vtable==0x4e0160&&action.kind==7)||
+               (action.vtable==0x4e0140&&action.kind==4&&(action.action==0x15||action.action==0x16||action.action==0x39||action.action==0x3d))||
+               (action.vtable==0x4e01a0&&action.kind==5&&(action.action==0x2b||action.action==0x39||action.action==0x3d||action.action==0x3e))) {
+                action.recipient=capture_queued_actor(key,m.read(entry));
+                action.target_token=action.recipient.target_token;
+                {
+                    RemoteHumanLifecycle event;
+                    event.kind=RemoteHumanLifecycle::Kind::typed_action;
+                    event.typed_action=action;
+                    append_human_lifecycle(std::move(event));
+                }
+            }
             typed_actions_.push_back(action);
         }
         m.write(msg, 4, 0x4e0840);
@@ -5382,7 +6059,17 @@ std::vector<LanNetCore::RemoteTypedAction> LanNetCore::take_typed_actions() {
         throw std::runtime_error("LAN typed character-action access during background load pump; defer until stop_load_pump");
     std::vector<RemoteTypedAction> out;
     out.swap(typed_actions_);
+    std::erase_if(remote_human_lifecycle_,[](const RemoteHumanLifecycle& e){
+        return e.kind==RemoteHumanLifecycle::Kind::typed_action;
+    });
     return out;
+}
+
+void LanNetCore::send_ignition(std::uint32_t target_key, std::uint32_t source_key, std::uint32_t burning) {
+    // 00186360 -> 003e60f0: category 2 ID46, action 0x44, ObjectId_Int kind6.
+    send_world_packet(0x55a1f8, 0x3e60f0, 20,
+                      {{8, 1, 0x44}, {9, 1, 6}, {0xc, 4, source_key}, {0x10, 4, burning}},
+                      target_key, 0xffffffffU, 0x40);
 }
 
 void LanNetCore::send_object_action(std::uint32_t target_key, std::uint32_t action, std::uint32_t object_id,
@@ -5418,12 +6105,14 @@ bool LanNetCore::send_cancel_action(std::uint32_t target_key, std::int32_t count
 std::vector<LanNetCore::RemoteAim> LanNetCore::take_remote_aims() {
     std::vector<RemoteAim> out;
     out.swap(remote_aims_);
+    std::erase_if(remote_human_lifecycle_,[](const RemoteHumanLifecycle& e){return e.kind==RemoteHumanLifecycle::Kind::controller_aim;});
     return out;
 }
 
 std::vector<LanNetCore::RemoteWeapon> LanNetCore::take_remote_weapons() {
     std::vector<RemoteWeapon> out;
     out.swap(remote_weapons_);
+    std::erase_if(remote_human_lifecycle_,[](const RemoteHumanLifecycle& e){return e.kind==RemoteHumanLifecycle::Kind::weapon_selection;});
     return out;
 }
 
@@ -5435,17 +6124,32 @@ std::vector<LanNetCore::RemoteHuman> LanNetCore::take_remote_humans() {
     return out;
 }
 
+void LanNetCore::append_human_lifecycle(RemoteHumanLifecycle event) {
+    event.queue_order=next_actor_message_order_++;
+    remote_human_lifecycle_.push_back(std::move(event));
+}
+
 std::vector<LanNetCore::RemoteHumanLifecycle> LanNetCore::take_remote_human_lifecycle() {
     if(pump_.joinable())throw std::runtime_error("LAN remote human lifecycle access during background load pump");
     std::vector<RemoteHumanLifecycle> out;
     out.swap(remote_human_lifecycle_);
-    remote_events_.clear();remote_left_.clear();shocks_.clear();
+    goggles_.clear();super_jumps_.clear();
+    player_max_active_npc_counts_.clear();timer_expired_.clear();
+    remote_events_.clear();remote_left_.clear();shocks_.clear();item_inventory_.clear();body_tosses_.clear();human_flags_.clear();
+    std::erase_if(remote_player_messages_, [](const RemotePlayerMessage& m) { return m.respawn && m.recipient.target_object != 0; });
+    std::erase_if(typed_actions_,[](const RemoteTypedAction& a){return a.target_token||a.recipient.target_object;});
+    std::erase_if(basic_actions_,[](const RemoteBasicAction& a){return a.target_token!=0||a.recipient.target_object!=0;});
+    std::erase_if(remote_deaths_,[](const RemoteDeath& d){return d.recipient.target_object!=0;});
+    std::erase_if(weapon_messages_,[](const RemoteWeaponMessage& w){return w.target_object!=0;});
+    std::erase_if(remote_weapons_,[](const RemoteWeapon& w){return w.target_token!=0;});
+    std::erase_if(remote_aims_,[](const RemoteAim& a){return a.target_token!=0;});
+    std::erase_if(remote_actions_,[](const RemoteAction& a){return a.target_token!=0;});
     std::erase_if(remote_moves_,[](const RemoteMove& m){return m.target_token!=0;});
-    std::erase_if(star_throws_,[](const RemoteStarThrow& m){return m.remote_human;});
-    std::erase_if(melee_attacks_,[](const RemoteMeleeAttack& m){return m.remote_human;});
-    std::erase_if(tasers_,[](const RemoteTaser& m){return m.remote_human||m.target_remote_human;});
-    std::erase_if(grenades_,[](const RemoteGrenade& m){return m.remote_human;});
-    std::erase_if(force_holsters_,[](const RemoteForceHolster& m){return m.remote_human;});
+    star_throws_.clear();
+    melee_attacks_.clear();
+    tasers_.clear();
+    grenades_.clear();
+    force_holsters_.clear();
     std::erase_if(spec_fx_,[](const RemoteSpecFx& m){return m.remote_human;});
     return out;
 }
@@ -5458,6 +6162,8 @@ std::uint32_t LanNetCore::human_constructor_001b8130(LevelLoadMemory& m, const s
     const auto key = m.read(m.read(sp));
     const auto controller = call(m, 0x36b180, {0, 0x200, 0, 0});
     m.write(human, 4, kHumanVtable);
+    pointer_list_construct_00139070(m,human+0x20);
+    m.write(human + 4, 4, 0xbebaafdeU); // original base construction: live target for 003c8de0
     m.write(human + 0xc, 4, key);  // the base constructors' +0xc: the key (001b2e90 takes the client from it)
     m.write(human + 0x10, 4, key);  // 132ln5h14c: +0x10 too (003c9420's 003fb020 / 003fb340 key, as the NPC blocks')
     m.write(human + 0x50, 4, kRemoteComponent);
@@ -5466,8 +6172,26 @@ std::uint32_t LanNetCore::human_constructor_001b8130(LevelLoadMemory& m, const s
     // 132ln5h: the inventory (0x84 = 6: nothing held; the six slots empty). The network block +0x3584 is the remote
     // human's cNetHuman data, linked by 00185970 below (002c6b70) or by 002d1f00 when the object arrives later.
     const auto inventory = call(m, 0x36b180, {0, 0x100, 0, 0});
-    for (std::uint32_t k = 0; k < 6; ++k) m.write(inventory + k * 16 + 8, 4, 0xffffffffU);
-    m.write(inventory + 0x84, 1, 6);
+    // 00144dc0: all eight slots and both selection bytes are initialized.
+    // This raw projection can receive messages before the first native snapshot.
+    for(std::uint32_t k=0;k<8;++k){
+        m.write(inventory+4+k*16,1,weapon_holster_point(static_cast<std::uint8_t>(k))<8?1:0);
+        m.write(inventory+8+k*16,4,0xffffffffU);
+        m.write(inventory+12+k*16,4,0);m.write(inventory+16+k*16,4,0);
+    }
+    m.write(inventory+0x84,1,6);m.write(inventory+0x85,1,6);
+    m.write(inventory+0x88,4,human);m.write(inventory+0x8c,4,0);
+    m.write(inventory+0x90,4,0);m.write(inventory+0x94,4,0xffffffffU);
+    for(const auto offset:{0x98U,0x99U,0xa0U,0xa8U,0xa9U,0xecU,0xedU,0xeeU,0xefU,0xf0U})m.write(inventory+offset,1,0);
+    for(const auto offset:{0xa4U,0xacU,0xb0U,0xbcU,0xc0U,0xc4U,0xc8U,0xccU,0xd0U,0xd4U,0xd8U})m.write(inventory+offset,4,0);
+    m.write(inventory+0xb4,4,std::bit_cast<std::uint32_t>(10000.0F));
+    m.write(inventory+0xb8,4,std::bit_cast<std::uint32_t>(10000.0F));
+    m.write(inventory+0xe8,4,std::bit_cast<std::uint32_t>(180.0F));
+    // Role3 has a held-object switch gate and default item 0x67 in slot7.
+    // Only the gate/owner prefix is projected here; native play owns the taser.
+    const auto held=call(m,0x36b180,{0,0x10,0,0});
+    m.write(held,4,0);m.write(held+4,4,human);m.write(held+8,4,0);
+    m.write(inventory,4,held);m.write(inventory+7*16+8,4,weapon_default_item);
     m.write(human + 0x3524, 4, inventory);
     m.write(human + 0x3584, 4, 0);
     m.write(human + 0x2c, 1, 1);  // the root bytes 002d83c0 checks of a target: active, eligible, not dead
@@ -5494,7 +6218,7 @@ std::uint32_t LanNetCore::human_constructor_001b8130(LevelLoadMemory& m, const s
     RemoteHumanLifecycle lifecycle;
     lifecycle.kind=RemoteHumanLifecycle::Kind::created;
     lifecycle.created=event;
-    remote_human_lifecycle_.push_back(std::move(lifecycle));
+    append_human_lifecycle(std::move(lifecycle));
     ++remote_created_;
     char text[160];
     std::snprintf(text, sizeof text, "002c6b70: remote human key %08x from client %u at (%.2f %.2f %.2f) health %d", key,
@@ -5775,6 +6499,11 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         ++game_frees_;
         game_free(arg(0));
         return 0;
+    case 0x3caca0:
+        return dispatch_system_children(m,arg(0),arg(1),[&](auto handler,auto child,auto message){
+            return call(m,handler,{child,message});
+        });
+    case 0x3cb210: return 0; // cSystem::HandleMessage, including a destroyed human
     case 0x3cb4b0: return object_base_construct_003cb4b0(m, arg(0), arg(1));
     case 0x3cb330: return object_base_destroy_003cb330(m, *this, arg(0), arg(1));
     case 0x3cb4f0: { Frame f(sp_, 0x10); object_delete_callback_003cb4f0(m, *this, arg(0)); return 0; }
@@ -5784,6 +6513,19 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x3ea2e0: { Frame f(sp_, 0x30); return callback_list_destroy_003ea2e0(m, *this, arg(0), arg(1), f.caller); }
     case 0x4d6880: { Frame f(sp_, 0x10); callback_static_init_004d6880(m, *this, f.caller); return 0; }
     case 0x3cb230: {
+        if(remote_delete_host_){
+            const auto remote=remote_human_tokens_by_address_.find(arg(0));
+            if(remote!=remote_human_tokens_by_address_.end()){
+                const auto count=m.read(0x55a2e0);
+                Frame f(sp_,0x50);
+                object_schedule_delete_003cb230(m,*this,arg(0),std::bit_cast<float>(arg(1)),f.caller);
+                if(m.read(0x55a2e0)>count){
+                    const auto event=m.read(m.read(0x55a2e4)+8);
+                    scheduled_remote_deletes_[event]={arg(0),remote->second};
+                }
+                return 0;
+            }
+        }
         // Synthetic figures are retired by play. Constructed original worlds
         // admit raw timers, requiring explicit two-clock pumping and flush.
         if (original_object_scopes_.contains(m.read(0x571740))) {
@@ -5792,7 +6534,10 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         }
         return 0;
     }
-    case 0x3cb530: { Frame f(sp_, 0x20); return object_delete_timer_destroy_003cb530(m, *this, arg(0), arg(1)); }
+    case 0x3cb530: {
+        scheduled_remote_deletes_.erase(arg(0));
+        Frame f(sp_, 0x20); return object_delete_timer_destroy_003cb530(m, *this, arg(0), arg(1));
+    }
     case 0x3cb590: return object_delete_timer_references_003cb590(m, arg(0), arg(1));
     case 0x13b180: callback_list_begin_0013b180(m, arg(0), arg(1)); return 0;
     case 0x3e9e10: callback_list_begin_003e9e10(m, arg(0), arg(1)); return 0;
@@ -5808,6 +6553,13 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x3e9e30: { Frame f(sp_, 0x80); callback_process_003e9e30(m, *this, arg(0), arg(1), f.caller); return 0; }
     case 0x3e9c20: { Frame f(sp_, 0x60); callback_flush_003e9c20(m, *this, f.caller); return 0; }
     case 0x40bf50: {
+        if(const auto pending=scheduled_remote_deletes_.find(m.read(0x55a2f0));
+           pending!=scheduled_remote_deletes_.end()&&pending->second.first==arg(0)){
+            const auto token=pending->second.second;
+            if(!remote_delete_host_)unhosted(address,"synthetic remote delete without native lifetime host");
+            remote_delete_host_(arg(0),token);
+            return 0;
+        }
         if (!original_object_scopes_.contains(m.read(0x571740)))
             unhosted(address, "DeleteNow requires a constructed raw root, not the synthetic character registry");
         Frame f(sp_, 0x50); object_delete_now_0040bf50(m, *this, arg(0), f.caller); return 0;
@@ -5999,7 +6751,15 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         Frame f(sp_, 0x1000);
         const auto prior = remote_client_;
         remote_client_ = static_cast<std::uint16_t>(arg(1));
+        std::array<std::int16_t,6> items;
+        for(std::uint32_t k=0;k<6;++k)items[k]=std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(m.read(arg(0)+0x24+2*k,2)));
+        const auto created_before=remote_events_.size();
         create_remote_human_002c6b70(m, *this, arg(0), arg(1), f.caller);
+        if(remote_events_.size()!=created_before+1)unhosted(0x2c6b70,"creation did not produce exactly one human");
+        auto& created=remote_events_.back();created.items=items;
+        for(auto& event:remote_human_lifecycle_)if(event.kind==RemoteHumanLifecycle::Kind::created&&event.created.token==created.token)
+            event.created.items=items;
+
         remote_client_ = prior;
         return 0;
     }
@@ -6084,7 +6844,37 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     // 132ln5h: the remote human's controller (the header).
     case 0x2d85d0: { Frame f(sp_); return remote_controller_construct_002d85d0(m, *this, arg(0), arg(1), arg(2)); }
     case 0x230240: { Frame f(sp_); return aim_component_construct_00230240(m, *this, arg(0)); }
-    case 0x2d83c0: { Frame f(sp_); remote_controller_update_002d83c0(m, *this, arg(0), f.caller); return 0; }
+    case 0x2d83c0: {
+        Frame f(sp_);const auto controller=arg(0);const auto saved_projection=controller_projection_;
+        try {
+            remote_controller_update_002d83c0(m,*this,controller,f.caller,
+                [&](auto inventory,auto wanted){capture_weapon_comparison(m,inventory,wanted);},[&]{
+                    RemoteControllerUpdate update;
+                    update.key=human_key(m.read(controller+0x4c));
+                    update.target_token=remote_human_token(update.key);
+                    if(!update.target_token)return;
+                    const auto block=m.read(controller+0x44),counters=m.read(controller+0x48);
+                    update.has_block=block!=0;update.has_counters=counters!=0;
+                    update.lower_invalid=static_cast<std::uint8_t>(m.read(0x48c430,1));
+                    update.lower_unlocked=static_cast<std::uint8_t>(m.read(0x48c428,1));
+                    if(block){
+                        update.point_mode=m.read(block,1)!=0;update.target=m.read(block+8);
+                        update.subtarget=static_cast<std::int8_t>(m.read(block+0xc,1));
+                        for(unsigned i=0;i<3;++i)update.point[i]=std::bit_cast<float>(m.read(block+0x10+4*i));
+                        update.point[3]=1.0F;
+                    }
+                    if(counters){
+                        update.lock=m.read(counters+5,1)!=0;
+                        const auto taken=m.read(0x48c0c0,1)?0:m.read(counters+2,2);
+                        update.fire=block&&taken<m.read(counters,2);
+                    }
+                    RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::controller_update;
+                    event.controller_update=update;append_human_lifecycle(std::move(event));
+                    controller_projection_=true;
+                });
+        } catch(...) {controller_projection_=saved_projection;throw;}
+        controller_projection_=saved_projection;return 0;
+    }
     case 0x2d7c70: return 1;
     case 0x2d7c60: return 4;
     case 0x1ae450:  // PORT-ONLY: the human's controller hand-over (mode 3 from 002c6b70): +0x58 = the controller
@@ -6098,6 +6888,11 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         aim.target = lan_id(m, arg(1));
         aim.item = static_cast<std::int32_t>(arg(2));
         aim.subtarget = static_cast<std::int32_t>(arg(3));
+        aim.target_token=remote_human_token(aim.key);
+        if(aim.target_token&&!controller_projection_){
+            RemoteHumanLifecycle event;event.kind=RemoteHumanLifecycle::Kind::controller_aim;
+            event.controller_aim=aim;append_human_lifecycle(std::move(event));
+        }
         remote_aims_.push_back(aim);
         return 0;
     }
@@ -6216,8 +7011,19 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         const auto available = dme_->incoming_message_remaining();
         if (available != 0xffffffffU && available < 12)
             unhosted(address, "a truncated NI shuttle message");
-        if (m.read(dme::kInLevel, 1))
-            ni_shuttles_.push_back({m.read(arg(3) + 4), static_cast<std::int32_t>(m.read(arg(3) + 8))});
+        if (!m.read(dme::kBusy, 1)) m.write(dme::kBusy, 1, 1);
+        try {
+            if (m.read(dme::kInLevel, 1)) {
+                const auto key=m.read(arg(3)+4);
+                const auto mode=static_cast<std::int32_t>(m.read(arg(3)+8));
+                if(ni_shuttle_receiver_)ni_shuttle_receiver_(key,mode);
+                else ni_shuttles_.push_back({key,mode}); // headless diagnostic only
+            }
+        } catch (...) {
+            m.write(dme::kBusy, 1, 0);
+            throw;
+        }
+        m.write(dme::kBusy, 1, 0);
         return 12;
     }
     case 0x23f680: {  // cNICameraMsg_NICameraCallback: synchronous camera action.
@@ -6463,6 +7269,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
             m.read(arg(0)) == 0x4de260 || m.read(arg(0)) == 0x4e0ee0 || m.read(arg(0)) == 0x4e08a0 ||
             m.read(arg(0)) == 0x4e01e0 || m.read(arg(0)) == 0x4de4d0 ||
             m.read(arg(0)) == 0x4db5e0 || m.read(arg(0)) == 0x4d9300 ||
+            m.read(arg(0)) == 0x4db620 || m.read(arg(0)) == 0x4db640 || m.read(arg(0)) == 0x4db660 ||
             m.read(arg(0)) == 0x4e0ea0) {
             if (m.read(arg(0)) == 0x4d9300 || m.read(arg(0)) == 0x4e0ea0) {
                 const auto key = m.read(arg(1) + 0xc);
@@ -6501,11 +7308,38 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         const auto point = act.kind == 4 ? msg + 0x30 : msg + 0x40;
         for (std::uint32_t c = 0; c < 4; ++c) act.point[c] = std::bit_cast<float>(m.read(point + c * 4));
         act.power_50 = std::bit_cast<float>(m.read(msg + 0x50));
+        act.target_token=remote_human_token(act.key);
+        if(act.target_token&&!controller_projection_) {
+            RemoteHumanLifecycle event;
+            event.kind=RemoteHumanLifecycle::Kind::combat_action;
+            event.combat_action=act;
+            append_human_lifecycle(std::move(event));
+        }
         remote_actions_.push_back(act);
         return 0;
     }
     case 0x143df0: {  // PORT-ONLY: an item into the inventory (002c6b70's weapon list): the first empty slot
         const auto inventory = arg(0), item = arg(1);
+        if(weapon_slot_resolver_){
+            auto slot=weapon_slot_resolver_(static_cast<std::int32_t>(item));
+            if(slot>=8)unhosted(address,"weapon class maps outside inventory slots");
+            if(slot==0&&m.read(inventory+8)==item&&m.read(inventory+24)==0xffffffffU)slot=1;
+            m.write(inventory+slot*16+8,4,item);
+            if(!arg(2)){
+                m.write(inventory+slot*16+12,4,0);m.write(inventory+slot*16+16,4,0);
+            }else if(weapon_ammo_resolver_){
+                std::optional<std::uint8_t> client;
+                if(m.read(kLocalPlayer+0x3524)==inventory)client=static_cast<std::uint8_t>(m.read(dme::kLocalSlot,1));
+                for(const auto& [key,human]:remote_keys_)if(m.read(human+0x3524)==inventory){
+                    const auto encoded=(key>>24)&0x7f;
+                    if(encoded>=1&&encoded<=4)client=static_cast<std::uint8_t>(encoded-1);
+                }
+                const auto ammo=weapon_ammo_resolver_(static_cast<std::int32_t>(item),client);
+                m.write(inventory+slot*16+12,4,static_cast<std::uint32_t>(ammo.clip));
+                m.write(inventory+slot*16+16,4,static_cast<std::uint32_t>(ammo.spare));
+            }
+            return 0;
+        }
         for (std::uint32_t k = 0; k < 6; ++k)
             if (m.read(inventory + k * 16 + 8) == item) return 0;
         for (std::uint32_t k = 0; k < 6; ++k)
@@ -6515,33 +7349,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
             }
         return 0;
     }
-    case 0x1439b0: {  // PORT-ONLY: hold an item (the slot with it; -1: nothing): a RemoteWeapon
-        const auto inventory = arg(0), item = arg(1);
-        std::uint32_t slot = 6;
-        if (item != 0xffffffffU) {
-            for (std::uint32_t k = 0; k < 6 && slot == 6; ++k)
-                if (m.read(inventory + k * 16 + 8) == item) slot = k;
-            for (std::uint32_t k = 0; k < 6 && slot == 6; ++k)
-                if (m.read(inventory + k * 16 + 8) == 0xffffffffU) slot = k;
-            if (slot == 6) slot = 0;
-            m.write(inventory + slot * 16 + 8, 4, item);
-        }
-        m.write(inventory + 0x84, 1, slot);
-        // 132ln5h14b: an NPC's (its section's 001b2d20): the item for the play's NPC.
-        if (section_npc_ && m.read(section_human_ + 0x3524) == inventory) {
-            pending_npc_weapon_ = static_cast<std::int32_t>(item);
-            return 0;
-        }
-        RemoteWeapon w;
-        for (const auto& [key, human] : remote_keys_)
-            if (m.read(human + 0x3524) == inventory) {
-                w.key = key;
-                w.human = human;
-            }
-        w.item = static_cast<std::int32_t>(item);
-        remote_weapons_.push_back(w);
-        return 0;
-    }
+    case 0x1439b0: return select_inventory_item(m,arg(0),arg(1),false);
     case 0x1b8740: return 0;       // PORT-ONLY: the world's team (team 0)
     // 132ln5g: the leave (see the header).
     case 0x429920: { Frame f(sp_); dme_client_left_00429920(m, *this, arg(0), f.caller); return 0; }
@@ -6738,14 +7546,29 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x157d20: { Frame f(sp_); return generator_release_message_destroy_00157d20(m, *this, arg(0), arg(1)); }
     case 0x222410: { Frame f(sp_); return generator_release_message_clone_00222410(m, *this, arg(0)); }
     case 0x21d370: { Frame f(sp_); return generator_release_message_serialise_0021d370(m, *this, arg(0), arg(1), arg(2), arg(5), arg(6)); }
+    case 0x157d90: return generator_base_message_destroy_00157d90(m,*this,arg(0),arg(1));
+    case 0x21d990: return despawned_npc_message_destroy_0021d990(m,*this,arg(0),arg(1));
+    case 0x21da00: return spawned_npc_message_destroy_0021da00(m,*this,arg(0),arg(1));
+    case 0x222530: return despawned_npc_message_clone_00222530(m,*this,arg(0));
+    case 0x222640: return spawned_npc_message_clone_00222640(m,*this,arg(0));
+    case 0x222750: return generator_base_message_clone_00222750(m,*this,arg(0));
+    case 0x21d420: return despawned_npc_message_serialise_0021d420(m,*this,arg(0),arg(1),arg(2),arg(5),arg(6));
+    case 0x21d4d0: return spawned_npc_message_serialise_0021d4d0(m,*this,arg(0),arg(1),arg(2),arg(5),arg(6));
+    case 0x21d580: return generator_base_message_serialise_0021d580(m,*this,arg(0),arg(1),arg(2),arg(5),arg(6));
     case 0x21d6c0: {
-        // Kinds 0..2 (vtables 0x004db660 / 0x004db640 / 0x004db620: the SpawnedNPCMsg / DespawnedNPCMsg classes'
-        // serialisers 0021d4d0..) are not sent by the port; their clones are not hosted.
-        if (const auto kind = m.read(arg(3) + 8, 1); kind != 3)
-            unhosted(address, "the GeneratorBase message of kind " + std::to_string(kind) + " (its vtable's clone)");
         Frame f(sp_, 0x200);
         ++generator_releases_received_;
-        return generator_base_message_receive_0021d6c0(m, *this, arg(3), f.caller);
+        struct ReceiveHost final : LevelLoadHost {
+            LanNetCore& core;
+            explicit ReceiveHost(LanNetCore& c):core(c){}
+            std::uint32_t call(LevelLoadMemory& mem,std::uint32_t fn,
+                               std::initializer_list<std::uint32_t> args) override {
+                if(fn==0x40c540 && !core.original_object_scopes_.contains(mem.read(0x571740)))
+                    return core.lookup_gobj(mem.read(*args.begin()),false);
+                return core.call(mem,fn,args);
+            }
+        } receiver(*this);
+        return generator_base_message_receive_0021d6c0(m, receiver, arg(3), f.caller);
     }
     // 134x3c: nMSGGAME::cGeneratorDataMessage (vtable 0x004db5e0) and its receive (0021d190 registers 0021d240 for
     // 0x004f56d0, category 2 ID 8).
@@ -6772,7 +7595,8 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         return npc_readiness_host_(key) ? 1U : 0U;
     }
     case 0x1b2e90: { Frame f(sp_, 0x400); return human_left_check_001b2e90(m, *this, arg(0), f.caller); }
-    case 0x1b2d20: { Frame f(sp_); human_weapon_sync_001b2d20(m, *this, arg(0)); return 0; }
+    case 0x1b2d20: { Frame f(sp_); human_weapon_sync_001b2d20(m, *this, arg(0),
+        [&](auto inventory,auto wanted){capture_weapon_comparison(m,inventory,wanted);}); return 0; }
     case 0x140e10: case 0x1535d0: return 0;  // the controllers' virtual +0x58 / +0x5c (jr ra; move v0, zero)
     case 0x3cc990: {  // 003cc990(human, hp, a2)
         // In 001b1710's section (a2 1: the owner's health on a non-owner) the play applies it (pending_health_).
@@ -6871,7 +7695,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         RemoteHumanLifecycle lifecycle;
         lifecycle.kind=RemoteHumanLifecycle::Kind::left;
         lifecycle.left=left;
-        remote_human_lifecycle_.push_back(std::move(lifecycle));
+        append_human_lifecycle(std::move(lifecycle));
         std::erase_if(remote_moves_, [&](const RemoteMove& u) { return u.human == left.human; });  // its stale data
         log_.push_back("001b2e90: remote human key " + hex8(left.key) + " of client " + std::to_string(left.client) +
                        " removed (its client left)");
@@ -6976,7 +7800,15 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         } else {
             const auto found = remote_positions_.find(arg(1));
             if (found == remote_positions_.end()) unhosted(0x3ce850, "the position of a human that is not a player");
+            // The queued movement's destination is not GetPos. Ask the
+            // incarnation-checked live actor provider; before materialization
+            // only the constructor's position is available.
             p = found->second;
+            if (remote_target_position_) {
+                const auto key = human_key(arg(1));
+                if (key) if (const auto pose = remote_target_position_(key, remote_human_token(key)))
+                    p = {(*pose)[0], (*pose)[1], (*pose)[2]};
+            }
         }
         for (std::uint32_t c = 0; c < 3; ++c) m.write(arg(0) + c * 4, 4, std::bit_cast<std::uint32_t>(p[c]));
         m.write(arg(0) + 12, 4, std::bit_cast<std::uint32_t>(1.0F));
@@ -7427,8 +8259,7 @@ void LanNetCore::finish_level_teardown(bool retain_session) {
     free_npc_blocks_.clear();
     remote_spawns_.clear();
     npc_controls_.clear();
-    generator_releases_.clear();
-    generator_data_.clear();
+    generator_notices_.clear();
     ai_notices_.clear();
     weapon_messages_.clear();
     ni_shuttles_.clear();
@@ -7639,6 +8470,11 @@ void LanNetCore::resume_retained_level(bool host_role) {
 }
 
 void LanNetCore::net_frame() {
+    poll_network_frame();
+    update_network_characters();
+}
+
+void LanNetCore::poll_network_frame() {
     if (dme_->refused_messages() != refused_logged_) {
         log_.push_back("00305a48: " + std::to_string(dme_->refused_messages() - refused_logged_) +
                        " game message(s) refused and dropped (error 7), the last by " +
@@ -7648,6 +8484,9 @@ void LanNetCore::net_frame() {
     }
     call(memory_, 0x169390, {});
     if (memory_.read(dme::kNetworkGame, 1)) call(memory_, 0x3fbec0, {});
+}
+
+void LanNetCore::update_network_characters() {
     if (!level_loaded_) return;
     // 132ln5h4 (PORT-ONLY caller: the game's per-frame character traversal is the play's): each remote human's
     // update 001b1710, whose network section (human_network_section_001b1710) applies its cNetHuman block (the
@@ -7724,18 +8563,24 @@ LanNetCore::NpcSectionOut LanNetCore::npc_section_001b1710(std::uint32_t c, cons
     const auto p = npc_block(c);
     m.write(p + 0x40, 4, std::bit_cast<std::uint32_t>(in.health_40));
     m.write(p + 0x33a5, 1, in.killed_33a5 ? 1U : 0U);
-    const auto inventory = m.read(p + 0x3524);
-    std::uint32_t slot = 6;
-    if (in.held_item != -1) {
-        const auto item = static_cast<std::uint32_t>(in.held_item);
-        for (std::uint32_t k = 0; k < 6 && slot == 6; ++k)
-            if (m.read(inventory + k * 16 + 8) == item) slot = k;
-        for (std::uint32_t k = 0; k < 6 && slot == 6; ++k)
-            if (m.read(inventory + k * 16 + 8) == 0xffffffffU) slot = k;
-        if (slot == 6) slot = 0;
-        m.write(inventory + slot * 16 + 8, 4, item);
+    if(in.inventory){
+        // Remote-human lifecycle events belong to other actors, not this NPC.
+        const bool pending=std::any_of(weapon_messages_.begin(),weapon_messages_.end(),[&](const auto& message){return message.key==c;});
+        if(!pending)write_inventory_snapshot(p,*in.inventory);
+    }else{ // Assetless diagnostic fallback: production supplies the actual inventory.
+        const auto inventory = m.read(p + 0x3524);
+        std::uint32_t slot = 6;
+        if (in.held_item != -1) {
+            const auto item = static_cast<std::uint32_t>(in.held_item);
+            for (std::uint32_t k = 0; k < 6 && slot == 6; ++k)
+                if (m.read(inventory + k * 16 + 8) == item) slot = k;
+            for (std::uint32_t k = 0; k < 6 && slot == 6; ++k)
+                if (m.read(inventory + k * 16 + 8) == 0xffffffffU) slot = k;
+            if (slot == 6) slot = 0;
+            m.write(inventory + slot * 16 + 8, 4, item);
+        }
+        m.write(inventory + 0x84, 1, slot);
     }
-    m.write(inventory + 0x84, 1, slot);
     const auto data_before = m.read(p + 0x3584);
     if (m.read(p + 0x14, 1) && data_before)
         mirror_animation_block(m, data_before, in.flags_3248, in.current_3204, in.turn_correction_31b3,
@@ -7775,6 +8620,17 @@ std::vector<LanNetCore::RemoteAnimation> LanNetCore::take_remote_animations() {
     std::vector<RemoteAnimation> out;
     out.swap(remote_animations_);
     return out;
+}
+
+bool LanNetCore::set_remote_actor_state(std::uint32_t key, std::uint64_t token, float health, bool killed, std::uint8_t gate) {
+    if (!remote_human_script_component(key, token).has_value()) return false;
+    for (const auto& [id, human] : remote_keys_) if (id == key) {
+        memory_.write(human + 0x40, 4, std::bit_cast<std::uint32_t>(health));
+        memory_.write(human + 0x33a5, 1, killed ? 1U : 0U);
+        memory_.write(human + 0x3269, 1, gate);
+        return true;
+    }
+    return false;
 }
 
 void LanNetCore::set_remote_state(std::uint32_t key, float health_40, bool killed_33a5) {
@@ -7901,11 +8757,7 @@ std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32
             unhosted(0x1b3b60, "a local cNetNPCMsgs copy with a different message class");
         // Unlike 002d7190, the local owner queue reaches 001b3b60,
         // then 003cea10 -> 003caca0, not DoNPCMethod (002d63e0).
-        if (m.read(target + 0x20) || m.read(target + 0x24) != target + 0x24 ||
-            m.read(target + 0x28) != target + 0x24)
-            unhosted(0x3caca0, "a local cNetNPCMsgs copy with a nonempty or invalid child list");
-        log_.push_back("001b3b60 -> 003cea10 -> 003caca0: local cNetNPCMsgs copy for +c 0x" +
-                       hex8(key) + " has an empty child list; no DoNPCMethod");
+        call(m,0x3caca0,{target,clone});
         m.write(clone + 8, 4, 0);
         call(m, m.read(m.read(clone) + 8), {clone, 0xffffffffU});
         call(m, 0x36b130, {0, clone, 0x4bd118, 0x132});
@@ -7960,7 +8812,7 @@ std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32
     if (m.read(clone) == 0x4e01e0) {  // 003e4f70's cCharActionMsg_Int, transport 0
         const auto message_action = m.read(clone + 0x24);
         const auto kind = m.read(clone + 0x28, 1);
-        if (message_action != 0x42 && message_action != 0x28)
+        if (message_action != 0x42 && message_action != 0x28 && message_action != 7)
             unhosted(0x3e4f70, "an unsupported cCharActionMsg_Int action");
         if (kind != 2) unhosted(0x3e4f70, "a cCharActionMsg_Int of kind other than 2");
         RemoteDeath death;
@@ -7975,14 +8827,31 @@ std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32
             if (block == target) death.key = k;
         if (!death.key) unhosted(0x3e4f70, "an Int action to an object of no LAN key");
         if (message_action == 0x42) {
+            death.recipient=capture_queued_actor(death.key,target);
+            death.target_token=death.recipient.target_token;
+            {
+                RemoteHumanLifecycle event;
+                event.kind=RemoteHumanLifecycle::Kind::death;
+                event.death=death;
+                append_human_lifecycle(std::move(event));
+            }
             remote_deaths_.push_back(death);
         } else {
             RemoteTypedAction cancel;
             cancel.key = death.key;
             cancel.vtable = 0x4e01e0;
-            cancel.action = 0x28;
+            cancel.action = static_cast<std::uint8_t>(message_action);
             cancel.kind = 2;
             cancel.words[0] = static_cast<std::uint32_t>(death.code);
+            cancel.stamp = m.read(clone + 0xc);
+            cancel.recipient=capture_queued_actor(cancel.key,target);
+            cancel.target_token = cancel.recipient.target_token;
+            {
+                RemoteHumanLifecycle event;
+                event.kind=RemoteHumanLifecycle::Kind::typed_action;
+                event.typed_action=cancel;
+                append_human_lifecycle(std::move(event));
+            }
             typed_actions_.push_back(cancel);
         }
         m.write(clone + 8, 4, 0);
@@ -8008,33 +8877,41 @@ std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32
         if (m.read(m.read(clone + 4)) != m.read(0x4a4a78))  // 003c9c20, lw (v0): 002219f8 / 00221a00
             unhosted(0x221610, "a message of vtable 0x004db5e0 whose type is not 0x004a4a78");
         // 00221a0c: lbu +0x28 (the kind), +0x24 the value; the play's generator takes them (generator_receive_data).
-        generator_data_.push_back({found->first, static_cast<std::uint8_t>(m.read(clone + 0x28, 1)),
-                                   static_cast<std::int32_t>(m.read(clone + 0x24))});
+        generator_notices_.push_back({found->first,0,static_cast<std::uint8_t>(m.read(clone+0x28,1)),
+            false,true,static_cast<std::int32_t>(m.read(clone+0x24)),0,target});
+        generator_notices_.back().order=next_actor_message_order_++;
         m.write(clone + 8, 4, 0);
         call(m, m.read(m.read(clone) + 8), {clone, 0xffffffffU});
         call(m, 0x36b130, {0, clone, 0x4bd118, 0x132});
         return 0;
     }
-    if (m.read(clone) == 0x4db600) {  // 132ln5h13: a Generator / GeneratorBase message to a generator (00221610)
-        const auto found = std::find_if(generator_blocks_.begin(), generator_blocks_.end(),
-                                        [target](const auto& g) { return g.second == target; });
-        if (found == generator_blocks_.end()) unhosted(0x3ca0e0, "a Generator Message to an object other than a generator");
-        const auto type = m.read(m.read(clone + 4));  // 003c9c20, lw (v0)
-        if (type == m.read(0x4a4a68)) {
-            // 00221668..00221694: +0x28 == 1, 0043b190 (the play's, at its next generator pass); return 1.
-            if (m.read(clone + 0x28, 1) == 1) {
-                GeneratorRelease release;
-                release.generator = found->first;
-                release.c = m.read(m.read(clone + 0x24) + 0xc);
-                generator_releases_.push_back(release);
-            }
-        } else if (type != m.read(0x4a4a70)) {
-            unhosted(0x221610, "a message of vtable 0x004db600 whose type is neither 0x004a4a68 nor 0x004a4a70");
-        }  // the received GeneratorBase message: none of 00221610's keys (002219f0..00221b98), return 1
-        m.write(clone + 8, 4, 0);
-        call(m, m.read(m.read(clone) + 8), {clone, 0xffffffffU});
-        call(m, 0x36b130, {0, clone, 0x4bd118, 0x132});
-        return 0;
+    if (m.read(clone)==0x4db660 || m.read(clone)==0x4db640 || m.read(clone)==0x4db620 ||
+        (m.read(clone)==0x4db600 && m.read(m.read(clone+4))==m.read(0x4a4a70))) {
+        const auto found=std::find_if(generator_blocks_.begin(),generator_blocks_.end(),
+            [target](const auto& g){return g.second==target;});
+        if(found==generator_blocks_.end())unhosted(0x3ca0e0,"GeneratorBase notice to a non-generator");
+        // Keep receipt order; script authority is tested at the play's delivery pass,
+        // not when this clone enters the queue (host role can change meanwhile).
+        const auto vt=m.read(clone),subject=m.read(clone+0x24);
+        const std::uint8_t kind=vt==0x4db640?1:vt==0x4db620?2:vt==0x4db600?3:0;
+        generator_notices_.push_back({found->first,subject?m.read(subject+0xc):0,kind,false,false,0,subject,target});
+        generator_notices_.back().order=next_actor_message_order_++;
+        m.write(clone+8,4,0);call(m,m.read(m.read(clone)+8),{clone,0xffffffffU});
+        call(m,0x36b130,{0,clone,0x4bd118,0x132});return 0;
+    }
+    if (m.read(clone) == 0x4db600) {
+        const auto found=std::find_if(generator_blocks_.begin(),generator_blocks_.end(),
+            [target](const auto& g){return g.second==target;});
+        if(found==generator_blocks_.end())unhosted(0x3ca0e0,"Generator Message to a non-generator");
+        if(m.read(m.read(clone+4))!=m.read(0x4a4a68))
+            unhosted(0x221610,"Generator Message with an unsupported name");
+        const auto subject=m.read(clone+0x24);
+        // Local ownership release has the same script class as received kind3,
+        // but its distinct message name permits GenInfo only after an unhandled filter.
+        generator_notices_.push_back({found->first,subject?m.read(subject+0xc):0,3,m.read(clone+0x28,1)==1,false,0,subject,target});
+        generator_notices_.back().order=next_actor_message_order_++;
+        m.write(clone+8,4,0);call(m,m.read(m.read(clone)+8),{clone,0xffffffffU});
+        call(m,0x36b130,{0,clone,0x4bd118,0x132});return 0;
     }
     if (m.read(clone) != 0x4e0100)
         unhosted(0x3ca0e0, "a queued actor message of vtable 0x" + hex8(m.read(clone)) +
@@ -8045,9 +8922,9 @@ std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32
             if (human == target) key = k;
         if (!key) unhosted(0x3ca0e0, "a locomotion message to an object other than the player or a remote human");
         const auto stamp = m.read(clone + 0xc);
-        if (stamp < m.read(target + 0x3594)) {  // 001a92a0: a message older than the last one (0049e4a0)
-            call(m, 0x127358, {0x49e4a0, stamp, m.read(target + 0x3594)});
-        } else {
+        // Freshness belongs to actor delivery, after earlier respawns in the
+        // same lifecycle snapshot. The raw human is not the live actor state.
+        {
             RemoteMove move;
             move.key = key;
             move.human = target;
@@ -8064,12 +8941,11 @@ std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32
             move.heading = f(0x50);
             move.speed = f(0x54);
             if (const auto ground = m.read(clone + 0x58)) move.ground = m.read(ground + 0xc);  // 134lt5: 003e4520's
-            remote_positions_[target] = {move.position[0], move.position[1], move.position[2]};  // 132ln5h11, PORT-ONLY
             remote_moves_.push_back(move);
             RemoteHumanLifecycle event;
             event.kind=RemoteHumanLifecycle::Kind::move;
             event.move=move;
-            remote_human_lifecycle_.push_back(std::move(event));
+            append_human_lifecycle(std::move(event));
         }
     }
     m.write(clone + 8, 4, 0);
@@ -8117,6 +8993,7 @@ void LanNetCore::start_load_pump() {
 }
 
 void LanNetCore::resume_load_pump() {
+    if(npc_method_receiver_)throw std::logic_error("Background load pump cannot run a bound NPC gameplay receiver");
     pump_stop_ = false;
     pump_ = std::thread([this] {
         using clock = std::chrono::steady_clock;

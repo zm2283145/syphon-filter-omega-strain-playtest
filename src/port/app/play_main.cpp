@@ -1,3 +1,4 @@
+#include "controller_script_target.hpp"
 // omega_play: Windows diagnostic sandbox. One locally controlled character on
 // mission terrain (optionally with game objects at their stored poses), driven
 // by the native pad movement (0024b5d0 cases 0/4), actor logic (00199f30
@@ -10,6 +11,10 @@
 // (--mission-scripts, --combat); no drawn HUD; the "found ledge" mask is printed.
 // Not the game.
 #include "terrain_collision_policy.hpp"
+#include "network_ignition_play.hpp"
+#include "network_human_creation_play.hpp"
+#include "figure_initial_placement.hpp"
+#include "network_movement_play.hpp"
 #include "actor_edge_detection.hpp"
 #include "actor_object_action.hpp"
 #include "agent_perks.hpp"
@@ -24,9 +29,11 @@
 #include "combat_play.hpp"
 #include "gob_target_lifecycle.hpp"
 #include "backpack_script_notice.hpp"
+#include "network_ai_notices.hpp"
 #include "bullet_render.hpp"
 #include "weapon_hud.hpp"
 #include "player_camera.hpp"
+#include "generator_spawn_play.hpp"
 #include "animation_graph_manifest.hpp"
 #include "binary.hpp"
 #include "bone_scales.hpp"
@@ -85,6 +92,7 @@
 #include "ni_event_object.hpp"
 #include "sound_gobj.hpp"
 #include "sound_gobj_message.hpp"
+#include "queued_script_filter.hpp"
 #include "mission_script_npcs.hpp"
 #include "generated_body_target.hpp"
 #include "coop_partner.hpp"
@@ -6346,6 +6354,7 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         // Loader pose of the first NPC (the local player, CARTHAGE_PLAYER.md).
         const auto pose=npc_spawn_pose(population);
         SoloActorConfig config;config.start={pose.position.x,pose.position.y,pose.position.z,1};
+        config.initial_matrix=npc_spawn_matrix(pose);
         config.yaw_degrees=std::atan2(-pose.basis[3],pose.basis[4])*180.0F/3.14159265F;
         // Health/armor words of the player record (001b5fe0; armor then StartingArmor, 001ae450).
         config.population_parameters=population.npcs.at(0).parameters;
@@ -6365,6 +6374,7 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         }
         const bool trace_timing=fixed_dt.has_value()||!dt_trace.empty();
         if(start_override){
+            config.initial_matrix.reset(); // diagnostic position/yaw explicitly overrides the loader matrix
             const auto& v=*start_override;config.start={v[0],v[1],v[2],1};config.yaw_degrees=v[3];
             std::cout<<"Diagnostic start override: ("<<v[0]<<", "<<v[1]<<", "<<v[2]<<") yaw "<<v[3]<<"\n";
         }
@@ -6482,6 +6492,7 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         // 134lt18: g_IsMultiplayer for 00151d30's path ids 5 / 6, and their cNetNPCMsgs 45 (len 4: every peer) with the
         // node's index for the NPC of key +c (the actor ID, as lan_actor_key).
         npc_system.network_game=lan_net!=nullptr;
+        npc_system.network_host=[&lan_net]{return lan_net&&lan_net->host_console();};
         if(lan_net)npc_system.network_node_reached=[&lan_net,&lan_npc_node_messages](std::uint32_t key,std::int32_t node){
             if(!lan_net)throw std::runtime_error("00151d30: cNetNPCMsgs 45 after the network core went away");
             lan_net->send_npc_message(key,0x2d,4,static_cast<std::uint32_t>(node),0,0);
@@ -6609,8 +6620,9 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
                      <<(player_story_character?"record 0's own model (app +250)":agent_look?"the agent's":lan_local_packing?"record 0's":"absent")<<"\n";
             if(lan_local_packing){lan_part_cache=std::move(c);lan_net->set_part_cache(lan_part_cache.get());}
         }
-        struct LanPartCacheReset{lan::LanNetCore* net;~LanPartCacheReset(){if(net)net->set_part_cache(nullptr);}}
-            lan_part_cache_reset{lan_part_cache?lan_net:nullptr};
+        if(lan_net&&weapon_db)play::install_network_weapon_resolvers(*lan_net,*weapon_db,[&]{return frontend_app.get();});
+        struct LanPartCacheReset{lan::LanNetCore* net;~LanPartCacheReset(){if(net){net->set_part_cache(nullptr);net->set_weapon_slot_resolver({});net->set_weapon_ammo_resolver({});}}}
+            lan_part_cache_reset{lan_net};
         // The caches' run-time contents, for ActorModel_Setup 0038c920 after a body switch (it looks parts up and
         // loads nothing): the MANSKM meshes 00404750 loaded, registered under their request key after the
         // preregistered ones (004046f0 matches the masked key), and the texman keys of the part images 00403a20
@@ -6772,7 +6784,8 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         // Checkpoint 132ln5h8: the figure of a resolved look (`appearance` names it in the errors); make_npc_figure resolves
         // a record's manifest and serial, lan_dress_remote a remote agent's packing (002c6b70 -> 001b8130).
         const auto make_look_figure=[&](const CharacterAppearance& look,const std::string& appearance,const std::string& label,
-                                        const RootVector& position,float yaw)->std::optional<NpcFigure>{
+                                        const RootVector& position,float yaw,
+                                        std::optional<std::array<float,16>> initial_matrix=std::nullopt)->std::optional<NpcFigure>{
             if(look.parts.empty())return std::nullopt;
             // 001ae7d0: +3260 2 takes MALE.SKAS (0x49d068), 1 FEMALE.SKAS (0x49d058); any other value finds no
             // model and leaves the actor without its CoreMotions (+326c), which is not hosted.
@@ -6878,14 +6891,14 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
             figure.morph.expressions_enabled=false;
             figure.character->play(motion,MotionInstallMode::reset);
             figure.character->apply_commands(actor_default_channel_commands());   // 001b3460 tail (001b3924): 0018caf0
-            const float h=yaw*0.5F;
             figure.character->set_anchor_world_placement(SoloActorSimulation::flor_key,
-                RootParentTransform{{0.F,0.F,std::sin(h),std::cos(h)},{position[0],position[1],position[2],1.F}},true);
+                play::figure_initial_placement(position,yaw,initial_matrix),true);
             figure.character->step(figure.model->graph,clips,{},figure.morph,config.dt);++figure.morph.speech_elapsed_tick;
             OMEGA_ZONE_LAP(npc_lap,"load.npc_first_step");
             figure.config.start={position[0],position[1],position[2],1};
             figure.config.yaw_degrees=yaw*180.0F/3.14159265F;
             figure.config.dt=config.dt;
+            figure.config.initial_matrix=initial_matrix;
             // 001b3460 (vt+0x44, run by 001b5fe0 for every record, generator spawns included): +3260 from the
             // skeleton (1b34a8 = 2 for MALE.SKEL, 1b34cc = 1 for FEMALE.SKEL); it selects the _F voices (00186c6c, 00187dd4).
             figure.config.gender_3260=look.gender_3260;
@@ -6893,14 +6906,16 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
             return figure;
         };
         const auto make_npc_figure=[&](const std::string& appearance,std::int32_t serial,const std::string& label,
-                                       const RootVector& position,float yaw)->std::optional<NpcFigure>{
-            return make_look_figure(resolve_character_appearance(appearance,serial,registry),appearance,label,position,yaw);
+                                       const RootVector& position,float yaw,
+                                        std::optional<std::array<float,16>> initial_matrix=std::nullopt)->std::optional<NpcFigure>{
+            return make_look_figure(resolve_character_appearance(appearance,serial,registry),appearance,label,position,yaw,initial_matrix);
         };
         // Port-only --coop-partner: the partner's figure wears the player's own parts (--part / --tex: the agent's
         // MANSKM meshes, MANTEX images and LOD 1s, the player's skeleton and hard mesh), posed like an NPC figure. The
         // role-2 record's manifest (PC_MALE) resolves no parts in the AI appearance registry; in the original's co-op
         // the second agent is a player whose parts come from its own agent record.
-        const auto make_partner_figure=[&](const std::string& label,const RootVector& position,float yaw){
+        const auto make_partner_figure=[&](const std::string& label,const RootVector& position,float yaw,
+                std::optional<std::array<float,16>> initial_matrix=std::nullopt){
             NpcFigure figure;figure.label=label;
             figure.model=&player_manifest;figure.registry=&player_registry;   // the player's motion set (001ae7d0 by its +3260)
             std::vector<AnimatedCharacterPart> partner_parts;
@@ -6929,13 +6944,13 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
             figure.morph.expressions_enabled=false;
             figure.character->play(motion,MotionInstallMode::reset);
             figure.character->apply_commands(actor_default_channel_commands());
-            const float h=yaw*0.5F;
             figure.character->set_anchor_world_placement(SoloActorSimulation::flor_key,
-                RootParentTransform{{0.F,0.F,std::sin(h),std::cos(h)},{position[0],position[1],position[2],1.F}},true);
+                play::figure_initial_placement(position,yaw,initial_matrix),true);
             figure.character->step(player_manifest.graph,clips,{},figure.morph,config.dt);++figure.morph.speech_elapsed_tick;
             figure.config.start={position[0],position[1],position[2],1};
             figure.config.yaw_degrees=yaw*180.0F/3.14159265F;
             figure.config.dt=config.dt;
+            figure.config.initial_matrix=initial_matrix;
             figure.config.gender_3260=config.gender_3260;   // 001b3460 on the agent's skeleton, like the player
             figure.wears_player_parts=true;   // its thermal classes are the player's
             return figure;
@@ -7059,7 +7074,8 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
                 }
                 auto figure=partner?std::optional<NpcFigure>(make_partner_figure((lan_remote?"LAN remote human record ":"Coop partner record ")+std::to_string(entry.record),
                     spawn_position,spawn_yaw))
-                    :make_npc_figure(entry.appearance,entry.serial,"NPC record "+std::to_string(entry.record),spawn_position,spawn_yaw);
+                    :make_npc_figure(entry.appearance,entry.serial,"NPC record "+std::to_string(entry.record),spawn_position,spawn_yaw,
+                        npc_spawn_matrix(npc_pose));
                 if(!figure){std::cout<<"  NPC record "<<entry.record<<" ("<<entry.appearance<<"): no parts, not drawn\n";continue;}
                 figure->record=entry.record;figure->config.population_parameters=population.npcs.at(partner_derived?0:entry.record).parameters;
                 figure->config.fall_start_30a4=-std::numeric_limits<float>::max();   // 001b6ab0 at 001b6b48 (every actor loaded with the level, emulator)
@@ -7469,10 +7485,8 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
             }
             std::cout<<"Coop partner (port-only): team 0, partner_stealth "<<(stealth?"on (the enemy perception ignores it)":"off")<<"\n";
         }
-        // Checkpoint 132ln5f (port-only): the LAN remote human's figure (above): agent slot 1 as the original's remote
-        // agent, team 0, ignored by the enemy perception. 132ln5h: remote-controlled (its AI think is skipped; the
-        // remote controller 002d83c0's aim, fire and weapon actions and the per-frame block move it; lan_place_remotes).
-        // One per other console (agent slots 1..3 in peer order), each with its human's key once 002c6b70 made it.
+        // LAN remote figures skip AI think; 002d83c0 drives their actions. One per other console,
+        // in peer order, with the human key created by 002c6b70 (132ln5f/h).
         struct LanRemote{NpcFigure* figure=nullptr;std::uint32_t peer=0,key=0;bool gone=false;
             std::optional<std::array<float,3>> last;unsigned shots=0;std::uint32_t los_3580=0;
             std::optional<std::uint32_t> anim_bits;   // 132ln5h4: the last applied animation fields (for the log)
@@ -7481,6 +7495,7 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
             // table, bone-scale preset ("": none) and hard mesh; the derived figure's are the player's.
             std::string fixed_skeleton,fixed_preset,fixed_hard;std::uint8_t fixed_table=0;};
         std::vector<LanRemote> lan_remotes;
+        std::map<std::uint32_t,std::size_t> lan_raw_remote_actors;
         for(const auto& slot:lan_remote_slots){
             LanRemote r;r.peer=slot.peer;
             r.fixed_skeleton=player_skeleton_name;r.fixed_hard=player_hard_mesh_name;r.fixed_table=player_morph_table;
@@ -7694,11 +7709,24 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         WaterTextureFrames water_texture_frames;              // the texture entries' +4c frame word (002b3130)
         std::vector<WaterEffectRequest> water_request_log;   // the sink's start / stop messages, printed per frame
         std::unique_ptr<NiEventWorld> ni_events;   // --mission-scripts
-        if(lan_net)lan_net->set_ni_camera_receiver([&ni_events](std::uint32_t id,bool remove){
+        struct NiBindingLifetime{
+            lan::LanNetCore* net; const void* owner;
+            ~NiBindingLifetime(){if(!net)return;
+                try{if(net->load_pump_running())net->stop_load_pump();}catch(const std::exception& e){std::cerr<<"NI teardown: "<<e.what()<<'\n';}
+                net->set_ni_camera_receiver({});
+                net->set_ni_shuttle_receiver({});
+                net->clear_world_messages(owner);
+            }
+        } ni_binding_lifetime{lan_net,&ni_events};
+        if(lan_net)lan_net->with_load_pump_paused([&]{lan_net->set_ni_shuttle_receiver([&ni_events](std::uint32_t id,std::int32_t mode){
+            // 0023f9a0 resolves now; the queued NI entry retains its node, not a later ID lookup.
+            if(ni_events)(void)ni_events->receive_net_shuttle(id,mode);
+        });
+        lan_net->set_ni_camera_receiver([&ni_events](std::uint32_t id,bool remove){
             // 0023f680 resolves the live NI object in the DME callback. An
             // absent registry entry has no effect; NiEventWorld checks kind 5.
             if(ni_events)(void)ni_events->camera_action(id,remove,true);
-        });
+        });});
         // Checkpoint 132cp6: the NIE model COLs follow their NIE's +50 component as its update last wrote it
         // (00183220, read live by the gathers 001815e0 / 003c4f00); 0023fed0 + 001830d0 decide whether they collide.
         std::vector<std::optional<std::size_t>> ni_collision_slot(population.event_objects.size());
@@ -7780,7 +7808,9 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         // copies 003c9420(msg, gen, 0) queues (003c9950 -> 003ca0e0, list 005435c0) for the next frame's pump.
         struct SpawnedNpc{std::size_t figure{};std::uint32_t generator{};std::uint32_t id{};std::uint32_t c{};
             std::uint32_t serial_31f0{};std::uint64_t network_token{};bool flushed{};bool id_reused{};};
-        std::map<std::uint32_t,SpawnedNpc> spawned_npcs;std::vector<std::pair<std::uint32_t,std::uint32_t>> spawned_npc_msgs;
+        std::map<std::uint32_t,SpawnedNpc> spawned_npcs;
+        struct LocalGeneratorNotice{std::uint32_t generator{},actor{};std::uint8_t kind{};};
+        std::vector<LocalGeneratorNotice> local_generator_notices;
         // 132ln5h15: authored/scripted NPCs keep their level object ID as the
         // stable LAN key. The value is their figure index; unlike generator
         // spawns, both peers already constructed the same actor.
@@ -7811,15 +7841,17 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 return std::move(*result);
             }
         };
-        const auto lan_actor_of_key=[&](std::uint32_t key,bool local_player)->std::optional<std::size_t>{
+        const auto lan_actor_of_key=[&](std::uint32_t key,bool local_player,bool include_inactive=false,std::uint32_t raw_target=0)->std::optional<std::size_t>{
+            if(raw_target)if(const auto i=lan_raw_remote_actors.find(raw_target);i!=lan_raw_remote_actors.end())
+                return actors.destroyed(i->second)?std::nullopt:std::optional<std::size_t>{i->second};
             if(local_player||key==lan_net->local_player_key())return std::size_t{0};
-            for(const auto& [k,sp]:spawned_npcs)if(sp.c==key&&!actors.destroyed(k)&&actors.traversed(k))return std::size_t{k};
+            for(const auto& [k,sp]:spawned_npcs)if(sp.c==key&&!actors.destroyed(k)&&(include_inactive||actors.traversed(k)))return std::size_t{k};
             for(const auto& [actor,figure]:lan_named_npcs)
-                if(npcs.at(figure).actor_id==key&&!actors.destroyed(actor)&&actors.traversed(actor))return actor;
+                if(npcs.at(figure).actor_id==key&&!actors.destroyed(actor)&&(include_inactive||actors.traversed(actor)))return actor;
             // 134lt16: the joiner's authored NPC blocks (134lt9, keyed by the figure's stable ID): 0042ccc0's activate
             // notice reaches them (001b3b60's Activate(0)).
             if(lan_joiner_authored.contains(key))for(const auto& n:npcs)
-                if(static_cast<std::uint32_t>(n.actor_id)==key&&!actors.destroyed(n.actor)&&actors.traversed(n.actor))return n.actor;
+                if(static_cast<std::uint32_t>(n.actor_id)==key&&!actors.destroyed(n.actor)&&(include_inactive||actors.traversed(n.actor)))return n.actor;
             for(const auto& r:lan_remotes)if(!r.gone&&r.figure&&r.key==key)return r.figure->actor;
             return std::nullopt;
         };
@@ -7863,7 +7895,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             auto& actor=actors.actor(npc.actor);
             const auto root_bytes=actor.root_bytes();
             lan::LanNetCore::NamedNpcSnapshot snapshot;
-            snapshot.key=npc.actor_id;snapshot.active=root_bytes[1]!=0;snapshot.state=0;
+            snapshot.key=npc.actor_id;snapshot.active=root_bytes[1]!=0;snapshot.state=actor.network_death_code();
             snapshot.enabled=root_bytes[0]!=0;snapshot.removed=root_bytes[2]!=0;
             const auto matrix=root_placement_matrix(actor.floor_root_placement());
             for(std::size_t r=0;r<4;++r)for(std::size_t c=0;c<4;++c)snapshot.matrix[r][c]=matrix[r*4+c];
@@ -8090,7 +8122,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         });
         });
         // Checkpoint 132fx1: the DespawnedNPCMsgs 00220bb0 sends its generator (transport 0), delivered with the SpawnedNPCMsgs.
-        std::vector<std::pair<std::uint32_t,std::uint32_t>> despawned_npc_msgs;
         // The type-1/6/7 boxes' EnableMsg / DisableMsg (transport 0) to generators, queued (005435c0) for the next pump.
         // 133lt4 (batch2): with the box event's remote occupant (nullopt: this console's player).
         std::vector<std::tuple<std::uint32_t,bool,std::optional<std::uint32_t>>> generator_link_msgs;
@@ -8404,7 +8435,9 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 prelogic.deactivate_60=[&](std::uint32_t actor){spawned_at(actor,"prelogic +60");actors.deactivate(actor);};
                 prelogic.life_108=[&](std::uint32_t actor){spawned_at(actor,"prelogic +108");return actors.actor(actor).life_state();};
                 prelogic.send_spawned_npc_msg=[&](std::uint32_t actor){
-                    spawned_npc_msgs.emplace_back(spawned_at(actor,"SpawnedNPCMsg").generator,actor);};
+                    const auto& npc=spawned_at(actor,"SpawnedNPCMsg");
+                    if(lan_net)lan_net->send_generator_spawn_notice(npc.generator,npc.c);
+                    else local_generator_notices.push_back({npc.generator,actor,1});};
                 // 00220234..00220268: the despawn of an inactive spawned actor. 0040b720 removes it from the traversal
                 // array at the next flush (ActorWorld::remove), 003d9f40 drops its actor and AI component from the
                 // script Groups, and, its +4 still the object magic (a live actor: only its destructor clears it),
@@ -8493,7 +8526,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     for(const auto& g:population.generators)if(g.id==s.id)return g.health;
                     throw std::runtime_error("Generator "+std::to_string(s.id)+": no GEN: record");};
                 const auto create_spawned=[&](const GeneratorState& s,const std::string& at,std::uint32_t id,std::uint32_t c,std::int32_t node,
-                        std::uint32_t serial,const char* serial_note,std::uint32_t health,const RootVector& position,float yaw)->std::uint32_t{
+                        std::uint32_t serial,const char* serial_note,std::uint32_t health,const RootVector& position,float yaw,
+                        std::optional<std::array<float,16>> initial_matrix=std::nullopt)->std::uint32_t{
                     const auto refuse=[&at](const std::string& why){return std::runtime_error(at+": "+why);};
                     if(!script_npcs_host||!mission_host||!navigation_tuning)
                         throw refuse("a spawned NPC needs the mission script NPCs (--mission-scripts with --navigation-tuning)");
@@ -8502,7 +8536,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     if(record==population.generators.end())throw refuse("no GEN: record");
                     std::ostringstream label;label<<"Spawned NPC 0x"<<std::hex<<id<<std::dec<<" (generator "<<s.id<<")";
                     auto figure=make_npc_figure(record->manifest,static_cast<std::int32_t>(serial),label.str(),
-                        {position[0],position[1],position[2],1.F},yaw);
+                        {position[0],position[1],position[2],1.F},yaw,initial_matrix);
                     if(!figure)throw refuse("the +64 manifest \""+record->manifest+"\" resolves no parts (an undrawn actor is not hosted)");
                     figure->record=std::numeric_limits<std::size_t>::max();   // no population record
                     // 001b80e8: 001b5fe0 with the health GEN +68 (a3) and the armor 0 (t0 = 0, 001b80ec).
@@ -8612,7 +8646,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     spawned_npcs.emplace(key,SpawnedNpc{npcs.size()-1,s.id,id,c,serial,lan_net?lan_net->shock_target_token(c):0});
                     npc_figures_added=true;
                     std::cout<<"Generator "<<s.id<<" spawns NPC 0x"<<std::hex<<id<<" (+c 0x"<<c<<std::dec<<") at node "
-                        <<population.nodes.at(static_cast<std::size_t>(node)).id<<" (\""<<record->manifest<<"\", serial "
+                        <<(node>=0?std::to_string(population.nodes.at(static_cast<std::size_t>(node)).id):"none")<<" (\""<<record->manifest<<"\", serial "
                         <<serial<<serial_note<<", health "<<health<<") as actor "<<npc.actor<<" at frame "<<frame<<"\n";
                     return key;
                 };
@@ -8692,22 +8726,22 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             }
                             std::ostringstream at;
                             at<<"Generator "<<s.id<<": the actor of 0021e0c0 (+c 0x"<<std::hex<<c<<std::dec<<", node "<<m.node_60<<")";
-                            if(m.node_60<0||static_cast<std::size_t>(m.node_60)>=population.nodes.size())
-                                throw std::runtime_error(at.str()+": 001b8130 without a spawn node (the generator's own matrix) is not hosted");
-                            // 00140e80 / 00140e70 / 00140e20: the matrix of the angles; the play's figure takes a yaw only.
-                            if(std::fabs(m.angles[0])>1e-4F||std::fabs(m.angles[1])>1e-4F)
-                                throw std::runtime_error(at.str()+": a tilted spawn matrix (x / y angles) is not hosted");
+                            if(m.node_60>=0&&static_cast<std::size_t>(m.node_60)>=population.nodes.size())
+                                throw std::runtime_error(at.str()+": spawn node outside the population");
+                            const auto spawn_matrix=actor_matrix_words(play::received_generator_matrix(m));
                             if(spawn_known_ids.count(id))throw std::runtime_error(at.str()+": its ID is already an object of this console");
                             const auto serial=spawned_actor_serial(m.random_5c,serial_counter);
                             lan_net->register_npc(c,s.id);
                             return create_spawned(s,at.str(),id,c,m.node_60,serial,m.random_5c==0xffffffffU?" from 004ee968":"",
-                                m.health_58,{m.position[0],m.position[1],m.position[2],1.F},m.angles[2]);
+                                m.health_58,{m.position[0],m.position[1],m.position[2],1.F},m.angles[2],spawn_matrix);
                         };
                         rh.register_actor=[&](std::uint32_t actor){spawned_at(actor,"spawn 0040b790");};
                         // PORT-ONLY stand-in for 001b4f40 (the actor's virtual +20), as in the prelogic.
                         rh.activate_20=[&](std::uint32_t actor){actor_20(actor,"actor +20");};
-                        // PORT-ONLY: the place message 0055d4e0 (vtable 004d9360) is not ported; the figure was made at its matrix.
-                        rh.place_msg=[&](std::uint32_t actor){spawned_at(actor,"place message 0055d4e0");};
+                        rh.place_msg=[&](std::uint32_t actor){
+                            spawned_at(actor,"place message 0055d4e0");
+                            play::place_received_generator(actors.actor(actor),msg);
+                        };
                         rh.actor_id=[&](std::uint32_t actor){return spawned_at(actor,"+c").c;};
                         generator_spawn_receive(s,msg,rh,*generator_net);
                         std::cout<<"LAN: spawn message 0x0051f058 of generator "<<s.id<<" received (+c 0x"<<std::hex<<msg.key_50
@@ -8729,27 +8763,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         const bool listed=generator_despawn_receive(*g,actor,prelogic,*generator_net_mp);
                         std::cout<<"LAN: despawn message 0x0051f068 of generator "<<rd.generator<<" received (+c 0x"<<std::hex<<rd.c
                             <<std::dec<<", actor "<<actor<<(listed?"":", not in its +90")<<"): 002216c8 despawned it at frame "<<frame<<"\n";
-                    }
-                    // 132ln5h13: the Generator Messages 0x004a4a68 this console's NPCs sent their generators (the AI's
-                    // Deactivate 00157c3c, the remote controller's 002d4554), delivered by the queue a frame later: the
-                    // generator's receiver 00221610 with +0x28 == 1 runs the GenInfo 0043b190.
-                    for(const auto& gr:lan_net->take_generator_releases()){
-                        if(!generator_world->find(gr.generator))
-                            throw std::runtime_error("Generator Message 0x004a4a68 to generator "+std::to_string(gr.generator)+": not a generator of the level");
-                        generator_net->geninfo_43b190();
-                        std::cout<<"LAN: generator "<<gr.generator<<" received the Generator Message 0x004a4a68 of +c 0x"<<std::hex<<gr.c
-                            <<std::dec<<" (00221610: +28 1, GenInfo 0043b190) at frame "<<frame<<"\n";
-                    }
-                    // 134x3c: the other console's GeneratorData messages 0x004a4a78 (its natives Pause / Unpause /
-                    // SetMinSpawnDistance / ResetPulse, or its SendCreated 0021da70 for this console's load), delivered
-                    // by the queue a frame later: the generator's receiver 00221610 (00221a00..00221a88).
-                    for(const auto& gd:lan_net->take_generator_data()){
-                        auto* g=generator_world->find(gd.generator);
-                        if(!g)throw std::runtime_error("GeneratorData Message 0x004a4a78 to generator "+std::to_string(gd.generator)+": not a generator of the level");
-                        generator_receive_data(*g,gd.kind,gd.value);
-                        std::cout<<"LAN: generator "<<gd.generator<<" received the GeneratorData Message 0x004a4a78 kind "
-                            <<static_cast<int>(gd.kind)<<" value "<<gd.value<<" (00221610: +d1 "<<static_cast<int>(g->paused_d1)
-                            <<", +b8 "<<g->min_distance_sq_b8<<", +c0 "<<g->spawned_c0<<") at frame "<<frame<<"\n";
                     }
                     // 132ln5h14c: the health messages (vtable 0x004e0ee0) the other consoles sent (003cc990(.., 0)):
                     // their receive 00431a70 ran 003cc990(0040c540(key), hp, 1); the play's actor takes +0x40. The local
@@ -8828,12 +8841,13 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             // NPCs' record basis gives their yaw.
                             const auto rows=actor_object_node_rows(population_node_yaw(population.nodes.at(static_cast<std::size_t>(r.node))));
                             const auto position=npc_graph.position(r.node);
+                            const auto spawn_matrix=actor_matrix_words({rows[0],rows[1],rows[2],position});
                             // 001b801c..001b8078: the pair is set, so +c |= (the client + 1) << 24: 005721c8 clear the client 0, set the local
                             // slot (132ln5h12: the network game's key, which the NPC info, the NetMap and the spawn message carry).
                             const std::uint32_t c=id|((generator_net?static_cast<std::uint32_t>(generator_net->local_slot())+1U:1U)<<24);
                             if(generator_net)lan_net->register_npc(c,s.id);   // 132ln5h12: its PORT-ONLY block in LanNetCore's memory
                             const auto key=create_spawned(s,at.str(),id,c,r.node,serial,r.random==0xffffffffU?" from 004ee968":"",
-                                generator_health(s),position,std::atan2(-rows[1][0],rows[1][1]));
+                                generator_health(s),position,0.F,spawn_matrix);
                             if(generator_net){   // 0021e968..: the spawn message's fields (send_spawn_msg)
                                 lan::LanNetCore::NpcSpawn m;m.generator=s.id;m.c=c;m.health=generator_health(s);m.random=r.random;m.node=r.node;
                                 for(std::size_t k=0;k<3;++k){m.rows[k]={rows[k][0],rows[k][1],rows[k][2],rows[k][3]};m.position[k]=position[k];}
@@ -8885,7 +8899,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 <<" spawn node IDs not population nodes; prelogic 0021f0a0 and spawn check 0021edf0 ticked after the actors\n";
             std::cout<<"Pathed objects: "<<pathed_order.size()<<" (GOB kind 2) for SetSpeed/SetPos/GetPos; their update 00216c60 runs every frame\n";
             // Checkpoint 132sx9: game::ResetNpc (001485e0 -> 00148600, spawned_actor_ctor.hpp run_reset_npc, EE goldens) on a
-            // level-loaded NPC, after the component's Deactivate (ActorWorldScriptNpcs::reset_npc): the destructor 001b57c0
+            // level-loaded NPC: save reconstruction inputs, invoke the adapter's Deactivate, then destructor 001b57c0
             // (as the deferred delete's, spawned_npc_teardown.hpp), then the rebuild 001b8130: role 2 (inactive, as the
             // loader leaves it), the health word = the old max health +3398 and the armor 0 (t0 = 0), the same ID +c,
             // serial +31f0, manifest +3318, items +3588 / +358c and node +3548, at the checkpoint object +33f0's matrix
@@ -8896,7 +8910,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             // index, handles and traversal place (ActorWorld::rebuild_ai), and every reference to it names the new one.
             if(script_npcs_host&&lan_net)script_npcs_host->set_reset_transaction(
                 [&](const std::function<void()>& reset){lan_load_transaction(reset);});
-            if(script_npcs_host)script_npcs_host->set_reset_host([&](Word id,std::size_t old)->ActorWorldScriptNpcs::ResetActor{
+            if(script_npcs_host)script_npcs_host->set_reset_host([&](Word id,std::size_t old,const std::function<void()>& deactivate)->ActorWorldScriptNpcs::ResetActor{
                 const auto at=std::find_if(npcs.begin(),npcs.end(),[old](const NpcFigure& f){return f.ai&&f.actor==old;});
                 if(at==npcs.end())throw std::runtime_error("ResetNpc 00148600: no NPC figure for actor "+std::to_string(old));
                 if(spawned_npcs.count(static_cast<std::uint32_t>(old)))
@@ -8905,7 +8919,9 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 const NpcRosterEntry* entry=nullptr;for(const auto& e:roster)if(e.record==at->record)entry=&e;
                 if(!entry||entry->actor_id!=id)throw std::runtime_error("ResetNpc 00148600: NPC "+std::to_string(id)+" has no roster record");
                 auto& old_actor=actors.actor(old);
-                const auto health=old_actor.health().max_health_3398;   // +3398 (a2 of 001b8130)
+                const auto health=old_actor.health().max_health_3398;   // saved before +4c (00148600)
+                const auto reset_matrix=old_actor.checkpoint().matrix; // +33f0 virtual +e8, before +4c
+                deactivate();
                 // 00148600's +8(-1): the destructor 001b57c0 on the deactivated actor.
                 SpawnedNpcTeardownInput in;
                 in.id_c=at->actor_id;in.root=old_actor.root_bytes();in.ai_inactive_159=at->ai->component().inactive_159;
@@ -8922,13 +8938,11 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 if(npc_system.routes)services.route_release=[&npc_system,c=at->actor_id]{npc_route_release(*npc_system.routes,c);};
                 SpawnedNpcTeardownResult teardown;
                 const auto teardown_live=[&](const std::function<void()>& network_cleanup){
-                    if(lan_net){
-                        AuthoredNpcResetTeardownPhases phases;
-                        phases.destroy_controller=[&]{at->ai->destroy_for_reset(old_actor);};
-                        phases.multiplayer=true;
-                        phases.network_cleanup=network_cleanup;
-                        teardown=run_authored_npc_reset_teardown(in,services,phases);
-                    }else teardown=run_spawned_npc_teardown(in,services);
+                    AuthoredNpcResetTeardownPhases phases;
+                    phases.destroy_controller=[&]{at->ai->destroy_for_reset(old_actor);};
+                    phases.multiplayer=static_cast<bool>(lan_net);
+                    phases.network_cleanup=network_cleanup;
+                    teardown=run_authored_npc_reset_teardown(in,services,phases);
                 if(game_sound)for(const auto& e:sound_stops)
                     game_sound->post(game_sound->owned_stop(game_sound->request(1,e.name,0,0),at->actor_id));
                 mission_host->reset_item_list(id);
@@ -8937,9 +8951,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 const auto rebuild_live=[&]{
                 // 001b8130 at the record's spawn matrix, at the same address: the same actor index and handles, the
                 // same place in the traversal and in combat_figures (the figure is rebuilt in its deque slot).
-                const auto& pose=entry->spawn;
                 auto figure=make_npc_figure(entry->appearance,entry->serial,"NPC record "+std::to_string(entry->record)+" (ResetNpc)",
-                    {pose.position.x,pose.position.y,pose.position.z,1.F},std::atan2(-pose.basis[3],pose.basis[4]));
+                    {reset_matrix[12],reset_matrix[13],reset_matrix[14],reset_matrix[15]},0.F,reset_matrix);
                 if(!figure)throw std::runtime_error("ResetNpc 00148600: NPC "+std::to_string(id)+"'s manifest resolves no parts");
                 figure->record=entry->record;
                 figure->config.population_parameters=std::array<std::uint32_t,2>{static_cast<std::uint32_t>(health),0};
@@ -8949,6 +8962,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 figure->ai=std::make_unique<NpcAiController>(npc_system,npc_graph,figure->start_node,figure->actor_id,actors.random());
                 SoloActorController controller;controller.ai=figure->ai.get();controller.navigation=*navigation_tuning;
                 actors.rebuild_ai(old,figure->config,figure->animation.get(),tuning,controller,false);
+                actors.retain_step_dependency(std::make_shared<NpcFigure>(std::move(*at)));
                 *at=std::move(*figure);auto& npc=*at;
                 if(lan_net){
                     lan_authored_hooks.erase(npc.actor);
@@ -8968,7 +8982,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 std::cout<<"ResetNpc 00148600 of NPC "<<id<<" at frame "<<actors.frame_counter()<<": actor "<<old<<" destroyed (001b57c0, "
                     <<teardown.calls.size()<<" child calls), rebuilt (001b8130) in place as actor "<<npc.actor<<": inactive, node "
                     <<(npc.start_node>=0?static_cast<std::int64_t>(npc_graph.nodes.at(static_cast<std::size_t>(npc.start_node)).id):-1)<<", health "<<health<<", serial "<<entry->serial
-                    <<", at ("<<pose.position.x<<", "<<pose.position.y<<", "<<pose.position.z<<")\n";
+                    <<", at ("<<reset_matrix[12]<<", "<<reset_matrix[13]<<", "<<reset_matrix[14]<<")\n";
                 rebuilt={npc.actor,npc.ai.get()};
                 };
                 if(lan_net){
@@ -9211,9 +9225,17 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 NiEventWorldHost nh;
                 nh.multiplayer=lan_net!=nullptr;
                 nh.session_host=!lan_net||lan_net->hosting();
+                nh.message_is_host=[&lan_net]{return !lan_net||lan_net->host_console();};
                 nh.beam_is_host=[&lan_net]{return !lan_net||lan_net->hosting();};
                 // 0023e180's camera object (004ffc14: the local player in play, as 00159020's camera_position).
                 nh.camera_position=[&actors]()->std::optional<RootVector>{return actors.actor(0).published_position();};
+                if(lan_net){
+                    const void* owner=&ni_events;
+                    nh.queue_message=[lan_net,owner](std::function<void()> deliver){lan_net->queue_world_message(owner,std::move(deliver));};
+                    nh.clear_messages=[lan_net,owner]{lan_net->clear_world_messages(owner);};
+                }
+                if(lan_net)nh.shuttle_broadcast=[lan_net](std::uint32_t id,std::int32_t mode){lan_net->send_ni_shuttle(id,mode);};
+                nh.shuttle_message=[&mission_host](std::uint32_t object){return mission_host->deliver_ni_message(object);};
                 nh.notice=[&mission_host](std::uint32_t object,std::int32_t value){return mission_host->deliver_ni_notice(object,value);};
                 // Checkpoint 132sx11: the kind-6 beam (0023a6f4). The asset's vt +88 (003947a0): the VUM's declared box.
                 nh.beam_asset_bounds=[&ni_asset_bounds](std::uint32_t object){
@@ -9544,7 +9566,10 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     const auto it=ni_model_bounds.find(object);
                     if(it==ni_model_bounds.end())throw std::runtime_error("0023a250: NIE "+std::to_string(object)+" has no loaded model asset (0023c3c0)");
                     return it->second;};
-                ni_events=std::make_unique<NiEventWorld>(population,std::move(nh));
+                // Construct before camera registration and script consumers. The constructor's
+                // autoplay queue touches network memory, so pause its owner; do not defer the
+                // whole world (nor capture this block-local host by reference for later replay).
+                lan_load_transaction([&]{ni_events=std::make_unique<NiEventWorld>(population,std::move(nh));});
                 if(lan_net)lan_net->set_beam_target_generation([&](std::uint32_t key)->std::uint64_t{
                     if(!mission_host||!ni_events||!ni_events->contains(key))return 0;
                     return mission_host->capture_human_seen_subject(key).generation;});
@@ -9566,9 +9591,9 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         throw std::runtime_error("001815e0: NIE "+std::to_string(id)+" collides before its +50 world is established: "+ni_events->node_reason(id));
                     return on;};
                 place_ni_collision(-1);
-                script_world->event_play=[&ni_events](Word object,bool){ni_events->play(object);return true;};
-                script_world->event_reset=[&ni_events](Word object){ni_events->reset(object);return true;};
-                script_world->event_stop=[&ni_events](Word object){ni_events->stop(object);return true;};
+                script_world->event_play=[&ni_events,&lan_load_transaction](Word object,bool){lan_load_transaction([&]{ni_events->play(object);});return true;};
+                script_world->event_reset=[&ni_events,&lan_load_transaction](Word object){lan_load_transaction([&]{ni_events->reset(object);});return true;};
+                script_world->event_stop=[&ni_events,&lan_load_transaction](Word object){lan_load_transaction([&]{ni_events->stop(object);});return true;};
                 script_world->event_end_state=[&ni_events](Word object){ni_events->end_state(object);return true;};
                 script_world->event_camera_action=[&ni_events](Word object,bool remove){
                     (void)ni_events->camera_action(object,remove);return true;};
@@ -10131,6 +10156,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     cc.agent_unlock_0=agent_has_perk(play_agent,AgentPerk::neck_snap);
                     cc.agent_unlock_2=agent_has_perk(play_agent,AgentPerk::subtargeting);
                     cc.increased_ammo=agent_has_perk(play_agent,AgentPerk::increased_ammo);
+                    cc.network_ammo_perk=play::network_ammo_perk_resolver([&]{return frontend_app.get();},lan_remotes);
                     cc.agent_unlock_1=agent_has_perk(play_agent,AgentPerk::dual_wield);   // 00254da0's 00332f90(.., 1)
                     if(const auto* set=omega::mods::active();set&&set->has_data())
                         if(const auto n=omega::mods::apply_tohit_overrides(*set,cc.to_hit))
@@ -10324,6 +10350,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     tc.schedule_projectile_delete=[&mission_host](float seconds,std::function<void()> release){
                         mission_host->events().enqueue(deferred_release_delay_ms(seconds),std::move(release));};
                     if(lan_net){
+                        tc.net_ignition=omega::play::make_network_ignition_sender(*lan_net,actors,lan_actor_key);
                         tc.net_shock=[&,key_of=lan_actor_key](std::size_t actor,std::uint8_t lethal,float duration,float value){
                             const auto key=key_of(actor);
                             if(key){
@@ -11681,13 +11708,15 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 }
             }
             // The revive's NotifyCheckpointMsg to the player component (00175fd0 -> 003e1aa0).
+            play::bind_controller_script_target(sim,*mission_host,mission_host->objects().player,false);
             sim.set_notify_checkpoint_filter([&]{return mission_host->deliver_notify_checkpoint();});
-            sim.set_out_of_ammo_filter([&](std::int32_t){return mission_host->deliver_out_of_ammo();});
+            sim.set_out_of_ammo_filter([&](std::int32_t item){return mission_host->deliver_out_of_ammo(item);});
             sim.set_weapon_vis_change_filter([&](std::int32_t v){return mission_host->deliver_weapon_vis_change(v);});
             // The AI notifications each NPC actor's pump delivers (003cc850 -> 003e1aa0).
             if(script_npcs_host)script_npcs_host->connect(*mission_host);
             // The PathedNotices the pathed objects send themselves (SetPos) and Trigger's GOBJTriggerEventMsg, offered to
             // their script filter (00211450).
+            pathed_objects.set_filter_authority([&]{return !lan_net||lan_net->host_console();});
             lan_load_transaction([&]{pathed_objects.set_filter([&](std::uint32_t id,const ObjectMessage& m){return mission_host->deliver_pathed_notice(id,m);});});
             // Type-1/6/7 hotbox links to the NPC actors: the load-time DisableMsgs (00172ae0) and the box's link sink.
             if(script_npcs_host){
@@ -13616,13 +13645,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 std::cout<<"LAN (134lt5): the player's floor GOB "<<lan_floor_logged<<(lan_floor_logged?" (003e5a48: ground-relative locomotion)":" (none)")<<"\n";
             }
             lan_net->set_local_floor_object(floor_object);
-            // 132ln5h: the player's inventory +3524 (the slots 00185a30 and 002493c0 read; +84 the held slot).
-            if(combat_session){
-                const auto& inv=combat_session->player_inventory();
-                std::array<std::int32_t,6> items{};
-                for(std::size_t k=0;k<6;++k)items[k]=inv.slots[k].item;
-                lan_net->set_local_inventory(items,inv.current_84<6?inv.current_84:std::uint8_t{6});
-            }
             // 132ln5h4: the player's animation fields (001b1710's network section sends them through the block),
             // and the remote figures' health / killed byte the section compares with their blocks.
             lan_net->set_local_animation(player.actions().flags_3248,player.state_words().current_3204,
@@ -13644,29 +13666,22 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             }
             else lan_register_joiner_authored("a frame");   // 134lt9: any figure 001350e0 did not register
         };
-        // Checkpoint 132ln5h6: the remote human's agent. 002c6b70 expands the message's compact appearance (00406ec0) into
-        // the descriptor 001b8130 builds the role-3 human from; its model +40 is that packing, which 0038db30 resolves as the
-        // front end's agent's ("CUSTOM", serial -1: 00406e00), so the figure wears the other console's agent. The port's
-        // figure is derived from record 0 at load (the player's parts and skeleton): its parts, images, LOD 1s, morph
-        // bindings, base shape, mod models and hit volumes are replaced here (0038c920 as after a body switch); what its
-        // constructor fixed (the skeleton and motion set, the shape table's curves, bone scales, the hard mesh's attach
-        // slots) must agree, else the new actor 001b8130 would make is named (not ported).
-        // Checkpoint 132ln5h8: they need not agree. 001b8130 builds the role-3 human from the message (its skeleton, motion
-        // set 001ae7d0, shape table, bone scales and hard mesh are the other console's agent's), so a figure whose fixed
-        // properties differ is rebuilt from the look at the same actor index (ActorWorld::rebuild_ai, as ResetNpc's
-        // in-place rebuild) before it is first activated; its parts are then the look's and nothing more is replaced.
-        const auto lan_rebuild_remote=[&](LanRemote& slot,const CharacterAppearance& look,const std::string& why){
+        // 002c6b70 constructs from every received agent descriptor, even if
+        // its appearance matches the previous human or load-time placeholder.
+        // Replace the native figure in place before activation; ActorWorld
+        // retains outgoing dependencies until any active traversal unwinds.
+        const auto lan_rebuild_remote=[&](LanRemote& slot,const CharacterAppearance& look,const std::string& why,const std::array<float,16>& matrix){
             auto& at=*slot.figure;
             const std::size_t old=at.actor;
             if(actors.actor(old).eligible())
                 throw std::runtime_error("002c6b70 -> 001b8130: the remote agent's "+why+" while its figure is active (a second 002c6b70 "
                     "for one human is not ported)");
             const float yaw=at.config.yaw_degrees*3.14159265F/180.0F;
-            auto figure=make_look_figure(look,"CUSTOM (the other console's agent)",at.label,at.config.start,yaw);
+            auto figure=make_look_figure(look,"CUSTOM (the other console's agent)",at.label,at.config.start,yaw,matrix);
             if(!figure)throw std::runtime_error("002c6b70 -> 001b8130: the remote agent's look resolves no parts");
             figure->record=at.record;figure->config.population_parameters=at.config.population_parameters;
             figure->config.fall_start_30a4=-std::numeric_limits<float>::max();
-            figure->start_node=at.start_node;figure->actor_id=at.actor_id;figure->actor=old;
+            figure->start_node=-1;figure->actor_id=at.actor_id;figure->actor=old; // 002c6ea8: no constructor node
             figure->animation=std::make_unique<CharacterAnimation>(*figure->character,*figure->model,clips,*figure->registry,motion);
             figure->animation->speech_clock=&speech_clock_ms;
             // The port-only figure's AI seed draw is undone (as at load): the level's stream stays solo's.
@@ -13676,6 +13691,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             SoloActorController controller;controller.ai=figure->ai.get();controller.navigation=*navigation_tuning;
             if(combat_session)combat_session->release_remote_flashlight(old);
             actors.rebuild_ai(old,figure->config,figure->animation.get(),tuning,controller,false);
+            actors.retain_step_dependency(std::make_shared<NpcFigure>(std::move(at)));
             at=std::move(*figure);
             at.character->play(motion,MotionInstallMode::reset);
             if(attach_actor_sound)attach_actor_sound(at.actor,at.actor_id);
@@ -13683,7 +13699,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             if(combat_session){
                 const NpcRosterEntry* entry=nullptr;for(const auto& e:roster)if(e.record==at.record)entry=&e;
                 if(!entry)throw std::runtime_error("002c6b70 -> 001b8130: the remote human's figure has no roster record");
-                combat_session->reset_actor(at.actor,at.combat_model,entry->item_words,make_secondary_motion_registry(at.model->graph,clips));
+                combat_session->reset_actor(at.actor,at.combat_model,std::nullopt,make_secondary_motion_registry(at.model->graph,clips));
                 if(combat_figures.at(at.actor)!=&at)throw std::runtime_error("002c6b70 -> 001b8130: the combat figures do not follow the actor world");
                 at.ai->set_combat_link(combat_session->npc_combat_link(at.actor));
                 combat_session->combat().inventory(at.actor).infinite_reserve_99=false;   // a human agent's (COOP.md "Rounds")
@@ -13705,74 +13721,15 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             }
             std::cout<<"\n";
         };
-        const auto lan_dress_remote=[&](LanRemote& slot,const omega::AgentPacking& bytes){
+        const auto lan_dress_remote=[&](LanRemote& slot,const omega::AgentPacking& bytes,const std::array<float,16>& matrix){
             AppearancePacking packing;packing.bytes=bytes;packing.initialized.fill(true);
             const auto look=resolve_character_appearance_custom(packing);
-            const auto fail=[&](const std::string& what){throw std::runtime_error("002c6b70 -> 001b8130: the remote agent's "+what);};
-            const auto table=appearance_shape_table(look.state);
-            const std::string preset=look.bone_scale_preset!="BONENOSCALE"&&bone_presets.count(look.bone_scale_preset+".BON")?look.bone_scale_preset:"";
-            const std::string hard=combat_session&&!look.hard_mesh.blank?look.hard_mesh.members[0]:slot.fixed_hard;
-            std::string why;
-            const auto differs=[&why](const std::string& what){why+=(why.empty()?"":", ")+what;};
-            if(look.skeleton!=slot.fixed_skeleton)differs("skeleton "+look.skeleton+" (its figure's "+slot.fixed_skeleton+")");
-            if(table!=slot.fixed_table)differs("shape table "+std::to_string(table)+" (its figure's "+std::to_string(slot.fixed_table)+")");
-            if(preset!=slot.fixed_preset)differs("bone-scale preset "+(preset.empty()?std::string("none"):preset)+" (its figure's "
-                +(slot.fixed_preset.empty()?std::string("none"):slot.fixed_preset)+")");
-            if(hard!=slot.fixed_hard)differs("hard mesh "+hard+" (its figure's "+slot.fixed_hard+")");
-            if(!why.empty()){
-                lan_rebuild_remote(slot,look,why);
-                slot.fixed_skeleton=look.skeleton;slot.fixed_table=table;slot.fixed_preset=preset;slot.fixed_hard=hard;
-                return;
-            }
-            auto& f=*slot.figure;
-            auto loaded=load_look_parts(look,f.label);
-            if(loaded.parts.empty())fail("look resolves no parts");
-            f.character->replace_parts(std::move(loaded.parts));
-            // 004068b0: the first pair whose mesh name reads "MOUT_" at bytes 1..5 loses its LOD 1.
-            const auto mouth=std::find_if(look.parts.begin(),look.parts.end(),[](const AppearancePart& pair){
-                return pair.mesh.name.size()>5&&pair.mesh.name.compare(1,5,"MOUT_")==0;});
-            f.lod1.clear();
-            for(std::size_t i=0;i<f.character->parts().size();++i){
-                const SkinnedMesh* lod1=loaded.lod1.at(i)?loaded.lod1[i]:&f.character->parts()[i].mesh;
-                if(mouth!=look.parts.end()&&loaded.pairs.at(i)==static_cast<std::size_t>(mouth-look.parts.begin())){lod1=nullptr;loaded.lod1_keys.at(i).clear();}
-                f.lod1.push_back(lod1);
-            }
-            std::string shape="off";
-            if(std::any_of(f.character->parts().begin(),f.character->parts().end(),[](const AnimatedCharacterPart& p){return p.binding==CharacterMorphBinding::face;})){
-                // 0038c920: the key at +50 in table +2c0c (as make_npc_figure).
-                const auto key=appearance_shape_key(look.state);const auto& names=morph_tables.faces.at(table);
-                const auto found=std::find(names.begin(),names.end(),key);
-                const std::string key_text(reinterpret_cast<const char*>(key.data()),strnlen(reinterpret_cast<const char*>(key.data()),key.size()));
-                const bool enabled=found!=names.end()&&key_text!="SHAPE_BASE";
-                f.character->set_base_shape(static_cast<std::uint8_t>(found==names.end()?0:found-names.begin()),enabled);
-                shape="'"+key_text+"'"+(enabled?" deformed":" off");
-            }
-            f.images=std::move(loaded.images);f.textured=std::move(loaded.textured);f.lod1_images=std::move(loaded.lod1_images);
-            f.models=omega::mods::character_model_overrides(f.character->skeleton(),look.skeleton,loaded.model_keys,loaded.lod1_keys,
-                omega::mods::part_shape_tables(f.character->parts(),table,morph_tables.faces,morph_tables.hands));
-            if(f.models)omega::mods::attach_model_images(*f.models,f.images,f.textured,f.lod1_images);
-            if(combat_session){
-                std::vector<HitVolumePart> hit_parts;
-                for(std::size_t i=0;i<f.character->parts().size();++i){
-                    HitVolumePart hp;hp.lod0=&f.character->parts()[i].mesh;hp.lod1=f.lod1[i];
-                    hp.flags0=hp.flags1=part_mesh_hit_flags(std::string_view(look.parts.at(loaded.pairs.at(i)).mesh.name));
-                    hit_parts.push_back(hp);
-                }
-                f.combat_model=make_combat_actor_model(f.character->skeleton(),hit_parts,combat_meshes.front().get(),{});
-                combat_session->actors().replace_model_parts(f.actor,std::move(hit_parts));
-            }
-            f.sort_state=look.state;f.morph_table=table;f.part_pairs=std::move(loaded.pairs);
-            f.body_backup.reset();f.last_body_sort.reset();f.body_restore_pending=false; // 001b8130 replaces the remote model
-            f.thermal_classes.clear();f.draw_positions.clear();f.wears_player_parts=false;   // 00390570 again at its next draw
-            npc_figures_added=true;   // the overlay images again
-            std::cout<<"LAN (132ln5h6): 002c6b70's 00406ec0 appearance for key "<<std::hex<<slot.key<<std::dec<<": "<<f.label<<" wears the other console's agent ("
-                     <<look.skeleton<<", hard mesh "<<look.hard_mesh.name<<", bone preset "<<look.bone_scale_preset<<", base shape "<<shape<<"), "
-                     <<f.character->parts().size()<<" parts:";
-            for(std::size_t i=0;i<f.character->parts().size();++i){
-                const auto& pair=look.parts.at(f.part_pairs.at(i));
-                std::cout<<' '<<pair.mesh.name<<'/'<<pair.texture.name<<(f.textured.at(i)?"":"(untextured)");
-            }
-            std::cout<<"\n";
+            // 002c6b70 always constructs a new human. Matching appearance is
+            // not permission to keep the placeholder's roots/controller state.
+            lan_rebuild_remote(slot,look,"new network incarnation",matrix);
+            slot.fixed_skeleton=look.skeleton;slot.fixed_table=appearance_shape_table(look.state);
+            slot.fixed_preset=look.bone_scale_preset!="BONENOSCALE"&&bone_presets.count(look.bone_scale_preset+".BON")?look.bone_scale_preset:"";
+            slot.fixed_hard=combat_session&&!look.hard_mesh.blank?look.hard_mesh.members[0]:slot.fixed_hard;
         };
         // 134lt5: 002c6b70 for a client that joins its slot again (NetCreateCharacterMsg_2.c, matched). The handler does not
         // reuse an object: a human already registered under the message's id is removed (0040b720 path: cNetObj_RemovePlayer,
@@ -13786,7 +13743,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         // load-time remote figure (make_partner_figure), and the key's script tables name the new actor from now on (as for
         // 0040c240's reused ID). The look (lan_dress_remote), the activation and the placement follow in lan_place_remotes.
         // PORT-ONLY as at load: the figure's AI seed draw is undone, so the level's random stream is not disturbed.
-        const auto lan_remake_remote=[&](LanRemote& slot,unsigned frame){
+        const auto lan_remake_remote=[&](LanRemote& slot,unsigned frame,const std::array<float,16>& matrix){
             const NpcFigure& old=*slot.figure;
             const NpcRosterEntry* entry=nullptr;for(const auto& e:roster)if(e.record==old.record)entry=&e;
             if(!entry)throw std::runtime_error("002c6b70 -> 001b8130: the returning human's figure has no roster record");
@@ -13794,10 +13751,10 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             if(!actors.removed(old.actor))throw std::runtime_error("002c6b70: the returning human's old figure is still in the traversal");
             const std::size_t old_actor=old.actor;
             NpcFigure figure=make_partner_figure("LAN remote human record "+std::to_string(old.record)+" (joined again)",old.config.start,
-                old.config.yaw_degrees*3.14159265F/180.0F);
+                old.config.yaw_degrees*3.14159265F/180.0F,matrix);
             figure.record=old.record;figure.config.population_parameters=old.config.population_parameters;
             figure.config.fall_start_30a4=-std::numeric_limits<float>::max();
-            figure.start_node=old.start_node;figure.actor_id=old.actor_id;
+            figure.start_node=-1;figure.actor_id=old.actor_id; // 002c6ea8: no constructor node
             npcs.push_back(std::move(figure));auto& npc=npcs.back();
             npc.animation=std::make_unique<CharacterAnimation>(*npc.character,*npc.model,clips,*npc.registry,motion);npc.animation->speech_clock=&speech_clock_ms;
             const auto random_before=actors.random();
@@ -13809,7 +13766,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             if(attach_actor_sound)attach_actor_sound(npc.actor,npc.actor_id);
             if(attach_actor_footsteps)attach_actor_footsteps(npc.actor);
             if(combat_session){
-                combat_session->append_actor(static_cast<std::int32_t>(npc.actor_id),npc.combat_model,false,entry->item_words,
+                combat_session->append_actor(static_cast<std::int32_t>(npc.actor_id),npc.combat_model,false,std::nullopt,
                     make_secondary_motion_registry(npc.model->graph,clips));
                 combat_ids.push_back(static_cast<std::int32_t>(npc.actor_id));
                 if(blast_objects)blast_objects->append_actor(static_cast<std::int32_t>(npc.actor_id));
@@ -13839,7 +13796,121 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         std::function<void(const lan::LanNetCore::RemoteMeleeAttack&)> lan_apply_melee;
         std::function<void(const lan::LanNetCore::RemoteTaser&,unsigned)> lan_apply_taser;
         std::function<void(const lan::LanNetCore::RemoteGrenade&,unsigned)> lan_apply_grenade;
+        play::NetworkGameplayPump<lan::LanNetCore::RemoteHumanLifecycle> lan_gameplay_pump;
+        const auto lan_combat_receive=play::network_combat_receiver([&]{return combat_session.get();},
+            [&](std::size_t actor,const NpcAiSend& action){
+                lan::LanNetCore::RemoteControllerUpdate target;
+                target.key=lan_actor_key(actor);target.target_token=lan_remote_play_tokens.token(target.key);
+                if(!target.target_token)throw std::runtime_error("nested remote combat action has no incarnation");
+                lan_gameplay_pump.queue_controller_fire(target,action);
+            });
+        unsigned lan_message_frame=0;
+        const auto lan_deliver_queued=[&](const lan::LanNetCore::RemoteHumanLifecycle& event,unsigned frame){
+            switch(event.kind){
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::timer_expired:
+                    lan_net->deliver_timer_expired_native(event.timer_expired);
+                    break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::max_npc_count: {
+                    const auto& value=event.max_npc_count;
+                    const auto key=lan_net->queued_actor_native_key(value.recipient);
+                    if(!key)break;
+                    const auto actor=lan_actor_of_key(*key,false,true,value.recipient.target_object);
+                    if(!actor||*actor!=0)break; // cNetPlayer ignores; cPlayer stores +1b8.
+                    if(!mission_host)throw std::runtime_error("00177380: local player has no script controller state");
+                    mission_host->receive_player_max_active_npc_count(value.count);
+                    break;
+                }
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::move:play::deliver_network_movement(actors,lan_remote_of,lan_remote_play_tokens,event.move,frame);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::respawn:
+                    if(event.respawn.target_token)play::deliver_network_respawn(actors,lan_remote_of,lan_remote_play_tokens,event.respawn);
+                    else play::deliver_network_local_respawn(actors,*lan_net,event.respawn,lan_actor_of_key);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::basic_action:
+                    if(event.basic_action.target_token)play::deliver_network_basic_action(actors,lan_remote_play_tokens,event.basic_action,lan_actor_of_key,lan_combat_receive);
+                    else play::deliver_network_local_basic_action(actors,*lan_net,event.basic_action,lan_actor_of_key,lan_combat_receive);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::inventory_message:
+                    if(event.inventory_message.target_token)
+                        play::deliver_network_inventory(actors,lan_remote_play_tokens,event.inventory_message,
+                            lan_actor_of_key,[&]{return combat_session.get();});
+                    else play::deliver_network_local_inventory(actors,*lan_net,event.inventory_message,
+                            lan_actor_of_key,[&]{return combat_session.get();});break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::combat_action:
+                    play::deliver_network_combat_action(actors,lan_remote_play_tokens,event.combat_action,
+                        lan_combat_receive,lan_actor_of_key);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::death: {
+                    const auto delivered=event.death.target_token
+                        ?play::deliver_network_death(actors,lan_remote_play_tokens,event.death,lan_actor_of_key)
+                        :play::deliver_network_local_death(actors,*lan_net,event.death,lan_actor_of_key);
+                    if(delivered)std::cout<<"LAN: the received death action delivered to actor "<<*delivered
+                        <<" key 0x"<<std::hex<<event.death.key<<std::dec<<" code "<<event.death.code
+                        <<" incarnation "<<actors.incarnation(*delivered)<<" at frame "<<frame<<"\n";
+                    else std::cout<<"LAN: received death action has no live recipient key 0x"<<std::hex
+                        <<event.death.key<<std::dec<<" at frame "<<frame<<"\n";
+                    break;
+                }
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::typed_action:
+                    if(event.typed_action.target_token)play::deliver_network_typed_action(actors,lan_remote_play_tokens,event.typed_action,
+                        [&]{return combat_session?combat_session->throws():nullptr;},lan_actor_of_key,
+                        play::network_object_resolver([&]{return mission_host.get();}),
+                        lan_combat_receive,
+                        play::network_support_resolver(gob_collision_handle));
+                    else play::deliver_network_local_typed_action(actors,*lan_net,event.typed_action,
+                        [&]{return combat_session?combat_session->throws():nullptr;},lan_actor_of_key,
+                        play::network_object_resolver([&]{return mission_host.get();}),lan_combat_receive,
+                        play::network_support_resolver(gob_collision_handle));break;
+            default:throw std::runtime_error("Immediate lifecycle event submitted to shared message delivery");
+            }
+        };
+        std::map<std::uint32_t,RuntimeObjectHandle> retained_remote_scripts;
+        const auto retain_remote_script=[&](std::uint32_t key,std::size_t actor){
+            if(!mission_host)return;
+            const auto raw=std::find_if(lan_raw_remote_actors.begin(),lan_raw_remote_actors.end(),
+                [actor](const auto& entry){return entry.second==actor;});
+            if(raw==lan_raw_remote_actors.end())throw std::runtime_error("Remote script retirement without its raw human address");
+            retained_remote_scripts.insert_or_assign(raw->first,mission_host->retain_remote_player(key));
+        };
+        struct PlayerMessageBindingLifetime{
+            lan::LanNetCore* net; const void* owner; const void* backpack_owner; MissionScriptHost* scripts;
+            ~PlayerMessageBindingLifetime(){if(!net)return;
+                try{if(net->load_pump_running())net->stop_load_pump();}catch(const std::exception& e){std::cerr<<"Player message teardown: "<<e.what()<<'\n';}
+                net->clear_world_messages(owner);
+                net->clear_world_messages(backpack_owner);
+                try{net->detach_remote_delete_host();}
+                catch(const std::exception& e){std::cerr<<"Remote delete teardown: "<<e.what()<<'\n';}
+                if(scripts)scripts->set_retained_item_network_send({});
+            }
+        } player_message_binding_lifetime{lan_net,&lan_gameplay_pump,&received_backpack_notices,mission_host.get()};
+        if(lan_net&&mission_host)mission_host->set_retained_item_network_send(
+            [&](RuntimeObjectHandle owner,std::int16_t item,std::uint8_t count,bool added){
+                const auto found=std::find_if(retained_remote_scripts.begin(),retained_remote_scripts.end(),
+                    [owner](const auto& entry){return entry.second==owner;});
+                if(found==retained_remote_scripts.end())throw std::runtime_error("Retained inventory owner has no native human address");
+                lan_net->send_item_inventory_target(found->first,item,count,added);
+            });
+        // Install under exclusive network-memory ownership, like the other
+        // gameplay bindings established while the level load pump is active.
+        if(lan_net)lan_load_transaction([&]{lan_net->set_remote_delete_host([&](std::uint32_t raw,std::uint64_t){
+            const auto found=lan_raw_remote_actors.find(raw);
+            if(found==lan_raw_remote_actors.end())throw std::runtime_error("Remote DeleteNow without a materialized actor");
+            const auto actor=found->second;
+            if(!actors.removed(actor))throw std::runtime_error("Remote DeleteNow before scene removal admission");
+            if(!actors.destroyed(actor))actors.destroy(actor);
+            if(const auto script=retained_remote_scripts.find(raw);script!=retained_remote_scripts.end()){
+                if(mission_host)mission_host->destroy_retained_remote_player(script->second);
+                retained_remote_scripts.erase(script);
+            }
+            // Synthetic native storage has no renderer/animation ownership;
+            // those live in ActorWorld. Clear native receiver admission too.
+            lan_net->call(lan_net->memory(),0x3cb330,{raw,0});
+        });});
+        if(lan_net)lan_gameplay_pump.set_shared_queue([&](lan::LanNetCore::RemoteHumanLifecycle event){
+            const auto order=event.queue_order;
+            lan_net->queue_world_message(&lan_gameplay_pump,[&,event=std::move(event)]{
+                if(!play::filter_network_actor_message(event,*lan_net,mission_host.get(),lan_remote_play_tokens))
+                    lan_deliver_queued(event,lan_message_frame);
+            },order);
+        });
         const auto lan_place_remotes=[&](unsigned frame){
+            lan_message_frame=frame;
             const auto place_created=[&](const lan::LanNetCore::RemoteHuman& h){
                 const auto& m=h.matrix;
                 std::cout<<"LAN (port-only, 132ln5f): 002c6b70: remote human key "<<std::hex<<h.key<<std::dec<<" from client "<<h.client<<" at ("
@@ -13856,11 +13927,11 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     actors.remove(old.actor);actors.deactivate(old.actor);
                     old.body_backup.reset();old.last_body_sort.reset();old.body_restore_pending=false;
                     slot->gone=true;
-                    if(mission_host)mission_host->unregister_remote_player(h.key);
+                    retain_remote_script(h.key,old.actor);
                 }
                 // A peer's figure taken out by its leave (0040b720) is not traversed again: 002c6b70 constructs a new human
                 // (001b8130) for the client that joined again (134lt5: lan_remake_remote).
-                if(slot->gone){std::cout<<"\n";lan_remake_remote(*slot,frame);std::cout<<"\nLAN (port-only, 132ln5f): 002c6b70: remote human key "<<std::hex<<h.key<<std::dec;}
+                if(slot->gone){std::cout<<"\n";lan_remake_remote(*slot,frame,m);std::cout<<"\nLAN (port-only, 132ln5f): 002c6b70: remote human key "<<std::hex<<h.key<<std::dec;}
                 slot->key=h.key;
                 // A load-time placeholder can already be in the combat target
                 // list under its derived roster ID. Its live role-3 +c begins
@@ -13869,18 +13940,20 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 if(mission_host){mission_host->register_remote_player(h.key);   // 133lt4: Who / WhoPlayer / SetCheckpoint
                     mission_host->set_remote_player_figure(h.key,slot->figure->actor_id);}   // 134lt5: its CAS actions' receiver
                 // 132ln5h8: the agent first (a rebuild of the figure, 001b8130, replaces its actor before it is activated).
-                bool dress=false;
-                if(h.packing&&slot->dressed!=*h.packing){
+                if(h.packing){
                     std::cout<<"\n";
-                    lan_dress_remote(*slot,*h.packing);slot->dressed=*h.packing;dress=true;
+                    lan_dress_remote(*slot,*h.packing,m);slot->dressed=*h.packing;
                     std::cout<<"LAN (port-only, 132ln5f): 002c6b70: remote human key "<<std::hex<<h.key<<std::dec;
                 }
                 auto& f=*slot->figure;
                 auto& remote=actors.actor(f.actor);
+                remote.initialize_remote_human_health_checkpoint(h.matrix,h.health);
+                play::bind_network_visibility(remote,*lan_net,lan_remote_play_tokens,h.key,h.token,[&]{return mission_host.get();});
                 remote.receive_remote_human_floor_plane({});               // fresh cHuman +3570 is zero
                 // Reinstall after an appearance rebuild/rejoin: CAS tokens and queued completion triggers
                 // must reach the same native pairing as this console's player, using the live network identity.
                 const auto remote_key=h.key;
+                if(mission_host)play::bind_controller_script_target(*f.ai,*mission_host,remote_key,true);
                 remote.set_native_trigger_receiver([&,remote_key](const HotboxTrigger& t){
                     return lan_native_trigger&&lan_native_trigger(remote_key,t);
                 });
@@ -13891,18 +13964,24 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 remote.set_object_code_receiver([&,remote_key](std::uint64_t object,std::int32_t code){
                     if(lan_object_code)lan_object_code(remote_key,object,code);
                 });
+                if(combat_session)combat_session->initialize_remote_human_inventory(f.actor,h.items);
                 if(combat_session)combat_session->create_remote_flashlight(f.actor); // 001b5fe0 role 3, after any rebuild
-                if(!remote.eligible())script_npcs_host->activate(f.actor_id);
-                const ActorTeleportMatrix rows{RootVector{m[0],m[1],m[2],0},RootVector{m[4],m[5],m[6],0},RootVector{m[8],m[9],m[10],0},
-                    RootVector{m[12],m[13],m[14],1}};
-                const auto r=remote.teleport(ActorTeleportMode::place,rows);
-                f.ai->port_drop_path_segment();
-                f.ai->stop_movement(remote,100,3600.0F);
+                play::activate_network_human(remote,sim,[&]{script_npcs_host->activate(f.actor_id);});
+                // Decoded creation already installed the matrix in the constructor.
+                // 002c6b70 has no gameplay teleport or NPC stop after Activate.
+                // Keep placement only for the explicitly incomplete no-cache fallback.
+                if(!h.packing){
+                    const ActorTeleportMatrix rows{RootVector{m[0],m[1],m[2],0},RootVector{m[4],m[5],m[6],0},RootVector{m[8],m[9],m[10],0},
+                        RootVector{m[12],m[13],m[14],1}};
+                    remote.teleport(ActorTeleportMode::place,rows);
+                    f.ai->port_drop_path_segment();
+                    f.ai->stop_movement(remote,100,3600.0F);
+                }
                 const auto q=remote.floor_root_placement().position;
-                std::cout<<"; "<<f.label<<" ("<<f.actor_id<<") activated and placed (001bc4b0 mode 2"<<(r.applied?"":", NOT applied")<<") at ("
-                         <<q[0]<<", "<<q[1]<<", "<<q[2]<<"), held there\n";
+                std::cout<<"; "<<f.label<<" ("<<f.actor_id<<") activated at ("<<q[0]<<", "<<q[1]<<", "<<q[2]<<")\n";
                 if(!h.packing)std::cout<<"LAN (132ln5h6): no appearance with key "<<std::hex<<h.key<<std::dec<<" (no part cache): "<<f.label<<" keeps the player's parts\n";
-                else if(!dress)std::cout<<"LAN (132ln5h6): key "<<std::hex<<h.key<<std::dec<<": "<<f.label<<" already wears that agent\n";
+
+                lan_raw_remote_actors[h.human]=f.actor;
                 lan_remote_play_tokens.materialize(h.key,h.token);
             };
             const auto place_left=[&](const lan::LanNetCore::RemoteLeft& l){
@@ -13919,49 +13998,72 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 f.body_backup.reset();f.last_body_sort.reset();f.body_restore_pending=false;
                 slot->gone=true;
                 lan_remote_play_tokens.retire(l.key,l.token);
-                if(mission_host)mission_host->unregister_remote_player(l.key);
+                retain_remote_script(l.key,f.actor);
                 std::cout<<"; "<<f.label<<" ("<<f.actor_id<<") removed from the traversal (0040b720) and deactivated (+60)\n";
             };
-            const auto apply_remote_move=[&](const lan::LanNetCore::RemoteMove& mv){
-                auto* slot=lan_remote_of(mv.key);
-                if(!slot||slot->gone||slot->key!=mv.key||
-                   lan_remote_play_tokens.token(mv.key)!=mv.target_token)return;
-                auto& f=*slot->figure;
-                auto& remote=actors.actor(f.actor);
-                const RootVector p{mv.position[0],mv.position[1],mv.position[2],1.0F};
-                const auto q=remote.floor_root_placement().position;
-                const char* how="walks";
-                if(mv.clock-slot->los_3580>=150){
-                    const bool free=remote.physical().history.current.value==0&&(remote.actions().active_actions&0x30U)==0;
-                    if(free&&(q[0]!=p[0]||q[1]!=p[1]||q[2]!=p[2])){
-                        const auto& w=actors.actor(0).world();
-                        const RootVector d{p[0]-q[0],p[1]-q[1],p[2]-q[2],0.0F};
-                        const auto blocked=[&](float z){
-                            return trace_world_los(w,{RootVector{q[0],q[1],q[2]+z,1.0F},d,0,4,{remote.handle(),0}}).has_value();
-                        };
-                        const bool high=blocked(4.5F),low=blocked(2.5F);
-                        if(high||low){
-                            const ActorTeleportMatrix rows{RootVector{1,0,0,0},RootVector{0,1,0,0},RootVector{0,0,1,0},p};
-                            how=remote.teleport(ActorTeleportMode::place,rows).applied?"placed (its line blocked)":"placed (its line blocked), NOT applied";
-                        }
-                    }
-                    slot->los_3580=mv.clock;
-                }
-                remote.receive_navigation_request(p,mv.heading,1.0F);
-                remote.receive_remote_human_floor_plane({mv.floor_plane[0],mv.floor_plane[1],mv.floor_plane[2],mv.floor_plane[3]});
-                const bool moved=!slot->last||std::hypot(p[0]-(*slot->last)[0],p[1]-(*slot->last)[1])>0.5F;
-                if(moved||how[0]=='p'){
-                    slot->last=std::array<float,3>{p[0],p[1],p[2]};
-                    std::cout<<"LAN (132ln5h3): 001a92a0: remote human key "<<std::hex<<mv.key<<std::dec<<" locomotion (stamp "<<mv.stamp
-                             <<") at frame "<<frame<<": to ("<<p[0]<<", "<<p[1]<<", "<<p[2]<<") heading "<<mv.heading*57.29578F
-                             <<" deg; the figure "<<how<<" (at ("<<q[0]<<", "<<q[1]<<", "<<q[2]<<"))\n";
-                }
-            };
-            for(const auto& event:lan_net->take_remote_human_lifecycle()){
+            const auto deliver_event=[&](const lan::LanNetCore::RemoteHumanLifecycle& event){
                 switch(event.kind){
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::created:place_created(event.created);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::left:place_left(event.left);break;
-                case lan::LanNetCore::RemoteHumanLifecycle::Kind::move:apply_remote_move(event.move);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::goggles: {
+                    const auto& g=event.goggles;
+                    const auto actor=lan_actor_of_key(g.target_key,false,true,g.target_object);
+                    if(actor&&combat_session)combat_session->receive_goggles_network(*actor,g.value);
+                    break;
+                }
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::human_flag: {
+                    const auto& flag=event.human_flag;
+                    const auto actor=lan_actor_of_key(flag.target_key,false,true,flag.target_object);
+                    if(!actor)break;
+                    actors.actor(*actor).set_human_flag(flag.selector,flag.value,true);
+                    if(flag.selector==1)for(auto& n:npcs)if(n.actor==*actor&&n.ai)n.ai->set_not_gasable(flag.value!=0);
+                    break;
+                }
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::body_toss: {
+                    // 004768e0: flags1 transport1, immediate controller effect.
+                    const auto& toss=event.body_toss;
+                    const auto actor=lan_actor_of_key(toss.target_key,false,true,toss.target_object);
+                    if(!actor)break;
+                    if(*actor==0)actors.actor(0).receive_player_body_toss(toss.active);
+                    else if(mission_host&&mission_host->remote_player(toss.target_key))break;
+                    else for(const auto& n:npcs)if(n.actor==*actor&&n.ai){
+                        if(!n.ai->port_is_remote_controlled()&&script_npcs_host&&script_npcs_host->has_npc(n.actor_id))
+                            script_npcs_host->activate_body_toss(n.actor_id,toss.active);
+                        break;
+                    }
+                    break;
+                }
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::item_inventory: {
+                    // Direct 00470b20 receipt belongs between its surrounding
+                    // create/leave effects, not in a later per-family batch.
+                    const auto& item=event.item_inventory;
+                    const auto actor=lan_actor_of_key(item.target_key,false,true,item.target_object);
+                    if(!actor||!mission_host)break;
+                    std::optional<Word> owner;
+                    if(*actor==0)owner=mission_host->objects().player;
+                    else if(mission_host->remote_player(item.target_key))owner=item.target_key;
+                    else for(const auto& n:npcs)if(n.actor==*actor){owner=static_cast<Word>(n.actor_id);break;}
+                    if(!owner)throw std::runtime_error("00470b20: live inventory target has no script actor identity");
+                    mission_host->receive_net_item(*owner,item.item,item.count,item.added);
+                    break;
+                }
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::max_npc_count:lan_deliver_queued(event,frame);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::move:lan_deliver_queued(event,frame);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::respawn:lan_deliver_queued(event,frame);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::basic_action:lan_deliver_queued(event,frame);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::inventory_message:lan_deliver_queued(event,frame);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::weapon_selection:
+                    play::deliver_network_weapon_selection(lan_remote_play_tokens,event.weapon_selection,lan_remote_of);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::controller_aim:
+                    play::deliver_network_controller_aim(actors,lan_remote_play_tokens,event.controller_aim,
+                        lan_actor_of_key,[&]{return combat_session.get();});break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::controller_update:
+                    play::deliver_network_controller_update(actors,lan_remote_play_tokens,event.controller_update,
+                        lan_actor_of_key,[&]{return combat_session.get();},
+                        [&](const NpcAiSend& shot){lan_gameplay_pump.queue_controller_fire(event.controller_update,shot);});break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::combat_action:lan_deliver_queued(event,frame);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::death:lan_deliver_queued(event,frame);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::typed_action:lan_deliver_queued(event,frame);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::shock:
                     if(lan_apply_shock)lan_apply_shock(event.shock,frame);
                     break;
@@ -13980,25 +14082,11 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::force_holster:
                     if(lan_apply_force_holster)lan_apply_force_holster(event.force_holster,frame);
                     break;
-                case lan::LanNetCore::RemoteHumanLifecycle::Kind::timer_expired: {
-                    const auto& expiry=event.timer_expired;
-                    if(!mission_host||!expiry.remote_human_token||
-                       lan_remote_play_tokens.token(expiry.target_key)!=expiry.remote_human_token)break;
-                    const auto current=lan_net->timer_expired_binding(expiry.target_key);
-                    if(current&&current->script_id==expiry.target_key&&current->actor_incarnation)
-                        mission_host->deliver_net_timer_expired(current->script_id,expiry.value);
-                    break;
-                }
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::timer_expired:lan_deliver_queued(event,frame);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::super_jump: {
                     const auto& jump=event.super_jump;
-                    if(!jump.remote_human_token||
-                       lan_remote_play_tokens.token(jump.target_key)!=jump.remote_human_token)break;
-                    auto* slot=lan_remote_of(jump.target_key);
-                    if(slot&&!slot->gone&&slot->figure){
-                        const auto actor=slot->figure->actor;
-                        if(actor<actors.size()&&!actors.destroyed(actor)&&actors.traversed(actor))
-                            actors.actor(actor).receive_super_jump(jump.enabled);
-                    }
+                    const auto actor=lan_actor_of_key(jump.target_key,false,true,jump.target_object);
+                    if(actor)actors.actor(*actor).receive_super_jump(jump.enabled);
                     break;
                 }
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::spec_fx: {
@@ -14022,21 +14110,9 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     break;
                 }
                 }
-            }
-            // Checkpoint 132ln5h3: the other console's locomotion messages (action 0 kind 0xd, 001770f0 every 250 ms;
-            // LanNetCore::RemoteMove, research/NET_INLEVEL.md 4.14), in their order, as 001a92a0's network branch for a
-            // human whose +14 is clear: every 150 ms (+3580) while 001a9210 (physical mode +20 0, the actions +3210
-            // bits 4 / 5 clear) and the position differs, two world line tests (mask 4, the human excluded) from the
-            // human's position to the message's at +4.5 and +2.5; either blocked: the place teleport (001bc4b0 mode 2,
-            // the identity rotation 0x0055c9f0 at the message's position; the original's immediate action 004d9360).
-            // Then the navigation request: +30b0 the position, +30c0 the heading, +30d0 its direction, +30e0 1.0,
-            // +30ac 1. The message's +40 floor plane is retained at human +3570;
-            // 0019e330 consumes it in the actor's next logic traversal when local +e8 has no floor.
-            // Applied above in callback order with ID14/15, including create/leave.
-            // Checkpoint 132ln5h4: the remote human's network section (001b1710; LanNetCore::RemoteAnimation, research/
-            // NET_INLEVEL.md 4.15) applied to its figure: +0x3248 bits 0 / 1 (the pending stance 8 / 0x10, 0019a6b0's
-            // crouch) and 30 / 31 (the direction channel 17's target), +0x31b3 / +0x31b4 / +0x31b5, the physical
-            // +0x12 / +0x13 (the action 0x43, 001ad5e0), the health (003cc990: +0x40) and the killed byte +0x33a5.
+            };
+            for(auto& event:lan_net->take_remote_human_lifecycle())lan_gameplay_pump.submit(std::move(event),deliver_event);
+            // Queued actor records join the world FIFO; immediate effects and section snapshots run here.
             for(const auto& a:lan_net->take_remote_animations()){
                 auto* slot=lan_remote_of(a.key);
                 if(!slot||slot->gone||slot->key!=a.key)continue;
@@ -14064,21 +14140,13 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     slot->anim_bits=bits;
                 }
             }
-            // Checkpoint 132ln5h: the remote controller 002d83c0's actions (LanNetCore; the remote human's ids are LAN
-            // ids: the local player's key, the other console's key, else an NPC's id, which both consoles share). The
-            // weapon 001439b0 (port-only: the NPC's AddWeapon 0014b890 + DrawWeapon 0014bae0, StoreWeapon 0014bbd0 for
-            // none), the aim (virtual +60 = 0022f5b0 with the skill 1.0, 00230240) and the actor actions 002d7ed0 /
-            // 002d7d10 send to the human (001a92a0: the aim / look actions and the fire 0x3b).
-            // The original actor/action and cNetHuman fields carry GOBJ +c.
-            // CombatPlay's live lookup now accepts those keys directly;
-            // rewriting a role-3 key to its port-only roster ID loses it.
+            // Legacy projections without a lifecycle binding still use original GOBJ keys.
             const auto gobj_id=[](std::uint32_t key){return std::bit_cast<std::int32_t>(key);};
             for(const auto& w:lan_net->take_remote_weapons()){
                 const auto* slot=lan_remote_of(w.key);
                 if(!slot||slot->gone||slot->key!=w.key)continue;
                 auto& ai=*slot->figure->ai;
-                if(w.item==-1)ai.script_store_weapon();
-                else{ai.script_add_weapon(w.item);ai.script_draw_weapon(w.item);}
+                (void)ai.net_hold_item(w.item);
                 std::cout<<"LAN (132ln5h): 001439b0: the remote human holds item "<<w.item<<" at frame "<<frame<<"\n";
             }
             for(const auto& a:lan_net->take_remote_aims()){
@@ -14173,6 +14241,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 lan_net->send_respawn(lan_net->local_player_key(),0);
                 std::cout<<"LAN (134lt15): 00177c60's MSGGAME_RESPAWN for player 0x"<<std::hex<<lan_net->local_player_key()<<std::dec
                          <<" sent to every client (byte +20 5) at frame "<<lan_world_frame<<"\n";});
+            sim.set_message_clock([&]{return lan_net->call(lan_net->memory(),0x42b1a0,{0});});
             if(script_world)script_world->network_trigger=[&](Word target,Word action,Word word_28,Word other_2c,Word source_30){
                 lan_net->send_trigger(target,static_cast<std::uint16_t>(action),word_28,other_2c,source_30,lan::kLanAll);
                 std::cout<<"LAN (133lt4): Trigger(PathedGOBJ) 00211350's GOBJTriggerEventMsg to "<<target<<" sent to every client (byte +20 5)\n";
@@ -14227,29 +14296,19 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 std::cout<<": MSGGAME_ADD_CHECKPOINT queued to the local player\n";
             }
             for(const auto& p:lan_net->take_remote_player_messages()){
-                std::cout<<"LAN (133lt4): "<<(p.respawn?"0022e320 MSGGAME_RESPAWN":"0022e4f0 MSGGAME_NOTIFY_CHECKPOINT")<<" for 0x"<<std::hex<<p.target_key
+                if(p.respawn)continue; // resolved respawns use the shared pump; null native recipients never deliver
+                std::cout<<"LAN (133lt4): 0022e4f0 MSGGAME_NOTIFY_CHECKPOINT for 0x"<<std::hex<<p.target_key
                          <<std::dec<<" from client "<<p.origin<<" at frame "<<frame;
                 if(p.target_key!=local_key){
                     // 0022e4f0 queues it to the NetMap object of the key: the remote human's cNetPlayer, whose script
                     // filter takes OnNotifyCheckpointMsg (the co-op levels' checkpoint bookkeeping per player).
-                    if(p.respawn){
-                        // 134lt15: 0022e320 queues MSGGAME_RESPAWN (+24 = +8) to this console's copy of that human
-                        // (transport 0). Its 001b45dc: +14 clear, so the revive 001898f0 (death actions off).
-                        auto* remote=lan_remote_of(p.target_key);
-                        if(!remote||remote->gone||!remote->figure){std::cout<<": another player's human, not placed here: dropped\n";continue;}
-                        auto& a=actors.actor(remote->figure->actor);
-                        a.queue_respawn();
-                        std::cout<<": queued to the remote human (actor "<<remote->figure->actor<<", life state "<<int(a.life_state())<<")\n";
-                        continue;
-                    }
                     if(mission_host&&mission_host->remote_player(p.target_key)){
                         const bool taken=mission_host->deliver_notify_checkpoint(p.target_key);
                         std::cout<<": the remote player's controller"<<(taken?": script handler\n":": no script handler\n");
                     }else std::cout<<": another player's controller here (no port state)\n";
                     continue;
                 }
-                if(p.respawn){sim.queue_respawn();std::cout<<": queued to the local player\n";}
-                else std::cout<<": to the local player's controller (its own respawn already queued one; no network sender targets it)\n";
+                std::cout<<": to the local player's controller (its own respawn already queued one; no network sender targets it)\n";
             }
             for(const auto& l:lan_net->take_remote_lift_locks()){
                 std::cout<<"LAN (133lt4): 002115e0 lift "<<l.lift_key<<" floor "<<l.floor<<(l.locked?" locked":" unlocked")<<" from client "<<l.origin<<" at frame "<<frame;
@@ -14295,6 +14354,16 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         const auto lan_backpacks=[&](unsigned frame){
             if(!combat_session)return;
             play::replay_backpack_notice_events(*combat_session,*lan_net,received_backpack_notices,frame,std::cout);
+            play::queue_received_backpack_notices(*lan_net,received_backpack_notices,
+                [&,frame](std::size_t index,const lan::LanNetCore::RemoteBackpackScriptNotice& n){
+                    if(!mission_host||!combat_session)return;
+                    const auto subject=[&]{return play::resolve_backpack_notice_who(*lan_net,n,retained_remote_scripts,[&]{
+                        const auto who=play::backpack_notice_who_id(n.who_key,lan_net->local_player_key(),
+                            mission_host->objects().player,lan_actor_of_key,spawned_npcs,lan_remotes,npcs);
+                        return mission_host->capture_human_seen_subject(who);
+                    });};
+                    play::deliver_received_backpack_notice(*mission_host,*combat_session,*lan_net,index,n,subject,frame,std::cout);
+                });
         };
         // Checkpoint 132ln5h14b / 132ln5h15 (research/NET_INLEVEL.md 4.25):
         // each traversed spawned or authored network NPC's update 001b1710
@@ -14320,7 +14389,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 in.accumulate_31b4=a.controls().accumulate_31b4;
                 in.byte_31b5=a.byte_31b5();
                 in.physical_12=a.physical().response.physical.enabled_12;
-                const auto out=lan_net->npc_section_001b1710(key,in);
+                const auto out=play::network_npc_inventory_section(*lan_net,key,in,a,actor,combat_session.get());
                 auto& seen=lan_npc_seen[key];
                 const auto who=[&]{std::ostringstream o;o<<"NPC +c 0x"<<std::hex<<key<<std::dec<<" (actor "<<actor<<")";return o.str();};
                 if(!seen.seen||seen.owner!=out.owner)
@@ -14380,12 +14449,18 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             }
             return std::nullopt;
         });
+        if(lan_net)lan_net->set_remote_target_position(play::network_target_position(
+            actors,lan_remote_play_tokens,lan_actor_of_key,[&]{return combat_session.get();}));
         if(lan_net)lan_net->set_spec_fx_target_capture([&](std::uint32_t key)->std::optional<lan::LanNetCore::SpecFxTarget>{
             const auto token=lan_net->remote_human_token(key);
             if(!token&&lan_remote_play_tokens.token(key))return std::nullopt;
             return play::capture_spec_fx_target(key,lan_actor_of_key(key,false),
                 !token||lan_remote_play_tokens.token(key)==token,actors,mission_host.get(),
                 script_world?script_world->object_e4:std::function<std::optional<RootVector>(Word)>{});
+        });
+        if(lan_net)lan_net->set_queued_actor_binding([&](std::uint32_t key)->std::uint64_t{
+            const auto actor=lan_actor_of_key(key,false,true);
+            return actor&&!actors.destroyed(*actor)?actors.incarnation(*actor):0;
         });
         if(lan_net)lan_net->set_shock_actor_binding([&](std::uint32_t key)->std::uint64_t{
             if(const auto native=lan_net->remote_human_token(key);
@@ -14422,12 +14497,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         };
         if(lan_net&&lan_net->level_loaded())lan_net->set_tank_target_binding(live_tank_target_binding);
         lan_apply_force_holster=[&](const lan::LanNetCore::RemoteForceHolster& h,unsigned frame){
-            const auto actor=lan_actor_of_key(h.target_key,false);
-            if(!actor||*actor>=actors.size()||actors.destroyed(*actor)||!actors.traversed(*actor))return;
-            if(h.remote_human){
-                if(lan_remote_play_tokens.token(h.target_key)!=h.target_token)return;
-            }else if(!lan_net->human_target_still_current(h.target_key,h.target_token,
-                     h.actor_incarnation,actors.incarnation(*actor)))return;
+            const auto actor=lan_actor_of_key(h.target_key,false,true,h.target_object);
+            if(!actor||*actor>=actors.size()||actors.destroyed(*actor))return;
             // 00185630 invokes 00143cc0 directly. These leaves do not invoke
             // the script sender, so a directed receipt never echoes.
             std::int32_t item_before=-1,item_after=-1,previous_before=-1,previous_after=-1;
@@ -14466,17 +14537,11 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         };
         lan_apply_shock=[&](const lan::LanNetCore::RemoteShock& s,unsigned frame){
             if(!combat_session||!combat_session->throws())return;
-            if(s.remote_human){
-                if(lan_remote_play_tokens.token(s.target_key)!=s.target_token)return;
-            }
-            const auto actor=lan_actor_of_key(s.target_key,false);
-            if(!actor||*actor>=actors.size()||actors.destroyed(*actor)||!actors.traversed(*actor))return;
-            // A later leave/create in this net_frame may have changed the
-            // core's current token already. Ordered replay still sees the
-            // old play figure until its leave event, as native 00184f90 did.
-            if(s.remote_human){
-                if(!lan_remote_play_tokens.accepts(s,actors.incarnation(*actor)))return;
-            }else if(!lan_net->shock_target_still_current(s,actors.incarnation(*actor)))return;
+            if(s.remote_human&&!lan_raw_remote_actors.contains(s.target_object))return;
+            const auto actor=lan_actor_of_key(s.target_key,false,true,s.target_object);
+            if(!actor||*actor>=actors.size()||actors.destroyed(*actor))return;
+            // Remote figures use their captured address. NPC address reuse still needs the token guard.
+            if(!s.remote_human&&!lan_net->shock_target_still_current(s,actors.incarnation(*actor)))return;
             combat_session->throws()->receive_shock(*actor,s.lethal,s.duration,s.value);
             std::cout<<"LAN generic8 received target 0x"<<std::hex<<s.target_key<<std::dec
                 <<" lethal "<<unsigned(s.lethal)<<" duration "<<s.duration<<" value "<<s.value
@@ -14495,11 +14560,12 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         });
         lan_apply_star=[&](const lan::LanNetCore::RemoteStarThrow& s){
             if(!combat_session||!combat_session->throws())return;
-            const auto owner=lan_actor_of_key(s.owner_key,false);
-            if(!owner||*owner>=actors.size()||actors.destroyed(*owner)||!actors.traversed(*owner))return;
-            if(s.remote_human){
-                if(lan_remote_play_tokens.token(s.owner_key)!=s.owner_token)return;
-            }else if(!lan_net->human_target_still_current(s.owner_key,s.owner_token,
+            if(s.remote_human&&!lan_raw_remote_actors.contains(s.owner_object))return;
+            const auto owner=lan_actor_of_key(s.owner_key,false,true,s.owner_object);
+            if(!owner||*owner>=actors.size()||actors.destroyed(*owner))return;
+            // NPC projections still resolve by key; prevent redirection to a replacement until
+            // their retained raw-address registry is hosted like remote players.
+            if(!s.remote_human&&!lan_net->human_target_still_current(s.owner_key,s.owner_token,
                     s.owner_actor_incarnation,actors.incarnation(*owner)))return;
             combat_session->throws()->receive_star(*owner,s.target_id,
                 RootVector{s.point[0],s.point[1],s.point[2],1.0F});
@@ -14507,41 +14573,40 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         };
         lan_apply_melee=[&](const lan::LanNetCore::RemoteMeleeAttack& m){
             if(!combat_session||!combat_session->throws())return;
-            const auto owner=lan_actor_of_key(m.owner_key,false);
-            if(!owner||*owner>=actors.size()||actors.destroyed(*owner)||!actors.traversed(*owner))return;
-            if(m.remote_human){
-                if(lan_remote_play_tokens.token(m.owner_key)!=m.owner_token)return;
-            }else if(!lan_net->human_target_still_current(m.owner_key,m.owner_token,
+            if(m.remote_human&&!lan_raw_remote_actors.contains(m.owner_object))return;
+            const auto owner=lan_actor_of_key(m.owner_key,false,true,m.owner_object);
+            if(!owner||*owner>=actors.size()||actors.destroyed(*owner))return;
+            // NPC raw-address retention remains incomplete; do not redirect to a same-key replacement.
+            if(!m.remote_human&&!lan_net->human_target_still_current(m.owner_key,m.owner_token,
                     m.owner_actor_incarnation,actors.incarnation(*owner)))return;
             std::uint64_t target=0,target_actor_incarnation=0;
             if(const auto a=lan_actor_of_key(m.target_key,false);a&&*a<actors.size()&&
                !actors.destroyed(*a)&&actors.traversed(*a))
                 target_actor_incarnation=actors.incarnation(*a);
-            const bool present=m.target_remote_human
-                ?m.target_human_token&&lan_remote_play_tokens.token(m.target_key)==m.target_human_token
-                :lan_net->melee_target_still_current(m,target_actor_incarnation);
-            if(present)target=combat_session->object_by_key(static_cast<std::int32_t>(m.target_key));
+            if(m.target_remote_human)
+                target=play::retained_network_actor_handle(m.target_object,lan_raw_remote_actors,actors);
+            else if(lan_net->melee_target_still_current(m,target_actor_incarnation))
+                target=combat_session->object_by_key(static_cast<std::int32_t>(m.target_key));
             combat_session->throws()->receive_melee(*owner,target,m.takedown);
             std::cout<<"LAN generic5 received owner 0x"<<std::hex<<m.owner_key<<" target 0x"<<m.target_key<<std::dec
                 <<" takedown "<<m.takedown<<"\n";
         };
         lan_apply_taser=[&](const lan::LanNetCore::RemoteTaser& t,unsigned frame){
             if(!combat_session||!combat_session->throws())return;
-            const auto owner=lan_actor_of_key(t.owner_key,false);
-            if(!owner||*owner>=actors.size()||actors.destroyed(*owner)||!actors.traversed(*owner))return;
-            if(t.remote_human){
-                if(lan_remote_play_tokens.token(t.owner_key)!=t.owner_token)return;
-            }else if(!lan_net->human_target_still_current(t.owner_key,t.owner_token,
+            if(t.remote_human&&!lan_raw_remote_actors.contains(t.owner_object))return;
+            const auto owner=lan_actor_of_key(t.owner_key,false,true,t.owner_object);
+            if(!owner||*owner>=actors.size()||actors.destroyed(*owner))return;
+            // NPC raw-address retention remains incomplete; guard same-key replacements.
+            if(!t.remote_human&&!lan_net->human_target_still_current(t.owner_key,t.owner_token,
                     t.owner_actor_incarnation,actors.incarnation(*owner)))return;
             std::uint64_t target=0,target_actor_incarnation=0;
             if(t.mode!=2&&t.target_key!=0xffffffffU){
                 if(const auto a=lan_actor_of_key(t.target_key,false);a&&*a<actors.size()&&
                    !actors.destroyed(*a)&&actors.traversed(*a))
                     target_actor_incarnation=actors.incarnation(*a);
-                const bool present=t.target_remote_human
-                    ?t.target_human_token&&lan_remote_play_tokens.token(t.target_key)==t.target_human_token
-                    :lan_net->taser_target_still_current(t,target_actor_incarnation);
-                if(present){
+                if(t.target_remote_human)
+                    target=play::retained_network_actor_handle(t.target_object,lan_raw_remote_actors,actors);
+                else if(lan_net->taser_target_still_current(t,target_actor_incarnation)){
                     target=combat_session->object_by_key(static_cast<std::int32_t>(t.target_key));
                     if(!target)for(std::size_t i=0;i<population.objects.size();++i)
                         if(population.objects[i].id==t.target_key){target=gob_host_handle(i);break;}
@@ -14554,14 +14619,13 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         };
         lan_apply_grenade=[&](const lan::LanNetCore::RemoteGrenade& g,unsigned frame){
             if(!combat_session||!combat_session->throws())return;
-            const auto owner=lan_actor_of_key(g.owner_key,false);
-            if(!owner||*owner>=actors.size()||actors.destroyed(*owner)||!actors.traversed(*owner))return;
-            if(g.remote_human){
-                if(lan_remote_play_tokens.token(g.owner_key)!=g.owner_token)return;
-            }else if(!lan_net->human_target_still_current(g.owner_key,g.owner_token,
+            if(g.remote_human&&!lan_raw_remote_actors.contains(g.owner_object))return;
+            const auto owner=lan_actor_of_key(g.owner_key,false,true,g.owner_object);
+            if(!owner||*owner>=actors.size()||actors.destroyed(*owner))return;
+            // NPC projections still resolve by key; prevent redirection to a replacement until
+            // their retained raw-address registry is hosted like remote players.
+            if(!g.remote_human&&!lan_net->human_target_still_current(g.owner_key,g.owner_token,
                     g.owner_actor_incarnation,actors.incarnation(*owner)))return;
-            // 0027c070 reads cNetMsg_GetID; the later throw trigger resolves
-            // the raw target ID. No receipt-time GOBJ binding belongs here.
             combat_session->throws()->receive_grenade(*owner,g.target_key,
                 RootVector{g.point[0],g.point[1],g.point[2],1.0F},g.arc);
             std::cout<<"LAN generic21 received owner 0x"<<std::hex<<g.owner_key<<" target 0x"<<g.target_key
@@ -14642,22 +14706,15 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             const auto figure=static_cast<std::size_t>(found-npcs.begin());
             auto& npc=*found;auto& actor=actors.actor(npc.actor);
             lan_named_npcs[npc.actor]=figure;
-            actor.set_health_40(static_cast<float>(msg.health));
-            if(msg.state)actor.queue_network_death(msg.state);
-            if(msg.active&&!actor.eligible()){
-                actors.actor(npc.actor).activate(false); // 002c6690 owns the NetActivate network path
-            }
-            const float x=msg.angles[0],y=msg.angles[1],z=msg.angles[2];
-            const float cy=std::cos(y),sy=std::sin(y),cx=std::cos(x),sx=std::sin(x),cz=std::cos(z),sz=std::sin(z);
-            const ActorTeleportMatrix matrix{
-                RootVector{cz*cy-sz*sy*sx,sz*cy+cz*sy*sx,-cx*sy,0},
-                RootVector{-sz*cx,cz*cx,sx,0},
-                RootVector{cz*sy+sz*cy*sx,sz*sy-cz*cy*sx,cx*cy,0},
-                RootVector{msg.position[0],msg.position[1],msg.position[2],1}};
+            npc.ai->set_remote_link(lan_authored_remote_link(msg.key));
+            npc.ai->create_remote(actor); // 002c686c: fresh controller; explicit activation follows setup
+            lan_net->recreate_named_npc_controller_002d6030(msg.key);
+            if(play::apply_named_character_health(actor,msg,[&](std::int16_t hp){lan_net->set_health_003cc990(msg.key,hp);}))
+                play::apply_named_character_dead_setup(actor,msg.state,[&](std::uint8_t code){lan_net->queue_named_npc_death_setup(msg.key,code);});
+            play::activate_named_character(actor,msg.active,[&]{lan_net->npc_net_activate_tail_001b50d0(msg.key);});
+            const auto matrix=network_character_creation_matrix(msg.angles,msg.position);
             const auto placed=actor.teleport(ActorTeleportMode::place,matrix);
             actor.set_byte_14(0);
-            npc.ai->set_remote_link(lan_authored_remote_link(msg.key));
-            npc.ai->set_remote(actor);
             npc.active=actor.eligible();
             std::cout<<"LAN (132ln5h15): 002c6690 attached remote controller to existing "<<npc.label<<" (actor "<<npc.actor
                      <<", key 0x"<<std::hex<<msg.key<<std::dec<<"), health "<<msg.health<<", "
@@ -14667,7 +14724,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         });
         std::set<std::size_t> lan_damage_unkeyed;
         bool lan_weapon_network=false;
-        std::vector<std::size_t> lan_deaths_queued;   // logged once delivered (the actor's next pump)
         unsigned lan_hook_frame=0;
         // A network game's 003ccb00 / 00187b58 (005721c8 set, 005721c0 the host flag) and their DamageMsg's 003c9420.
         const auto lan_network_actors=[&](unsigned frame){
@@ -14676,8 +14732,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             if(blast_objects)blast_objects->set_network_role(host);   // 134lt5: 003ccb00's network branch on the GOBs
             if(combat_session&&!lan_weapon_network){
                 lan_weapon_network=true;
-                combat_session->combat().set_inventory_network([&](std::size_t,std::uint8_t op,std::uint8_t slot,std::int32_t value){
-                    lan_net->send_weapon_message(lan_net->local_player_key(),op,slot,value);
+                combat_session->combat().set_inventory_network([&](std::size_t actor,std::uint8_t op,std::uint8_t slot,std::int32_t value){
+                    if(const auto key=lan_actor_key(actor))lan_net->send_weapon_message(key,op,slot,value);
                 });
             }
             for(std::size_t i=0;i<actors.size();++i){
@@ -14780,6 +14836,282 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     }
             }
         };
+        const auto lan_ai_receiver=[&](const lan::LanNetCore::AiNotice& an)->std::optional<std::size_t>{
+            if(!an.receiver_object)return std::nullopt;
+            const bool retained=lan_raw_remote_actors.contains(an.receiver_object);
+            if(!retained&&an.receiver_token&&lan_net->shock_target_token(an.receiver)!=an.receiver_token)return std::nullopt;
+            return lan_actor_of_key(an.receiver,false,true,an.receiver_object);
+        };
+        const auto lan_dispatch_npc_method=[&](const lan::LanNetCore::RemoteNpcMessage& nm,unsigned frame){
+                std::cout<<"LAN (134lt6): cNetNPCMsgs type 0x"<<std::hex<<int(nm.type)<<" for +c 0x"<<nm.key<<" (a 0x"<<nm.a
+                    <<", b 0x"<<nm.b<<")"<<std::dec;
+                const auto target=lan_actor_of_key(nm.key,false,true,nm.receiver_object);
+                NpcFigure* npc=nullptr;
+                if(target)for(auto& n:npcs)if(n.actor==*target)npc=&n;
+                if(!npc||!npc->ai){std::cout<<": no controller here (002d63e0 does nothing) at frame "<<frame<<"\n";return;}
+                const bool owner=npc->ai->damage_predicates().virtual_58;
+                const auto method=npc_network_method_status(owner?NpcNetworkControllerRole::Active:NpcNetworkControllerRole::Remote,nm.type);
+                if(method==NpcNetworkMethodStatus::NoOp){
+                    std::cout<<": original controller switch does nothing at frame "<<frame<<"\n";
+                    return;
+                }
+                // 0040c540 maps a raw GOBJ +c identity to a live object. A
+                // missing/deleted object is null; declared live classes whose
+                // perception handle this port does not host remain explicit.
+                const auto npc_method_gobj=[&](std::uint32_t id)->std::optional<std::uint64_t>{
+                    // A role-3 cHuman's +c is the received create key
+                    // (002c6b70), while its port-only roster figure can have
+                    // a different derived actor_id. Resolve the live key first.
+                    if(const auto a=lan_actor_of_key(id,false);a&&*a<actors.size()&&
+                       !actors.destroyed(*a)&&actors.traversed(*a))
+                        return actors.actor(*a).handle();
+                    bool known_actor=false;
+                    for(std::size_t a=0;a<combat_ids.size();++a){
+                        if(static_cast<std::uint32_t>(combat_ids[a])!=id)continue;
+                        known_actor=true;
+                        // Neither player has the figure's derived ID as its
+                        // runtime GOBJ +c in a network game.
+                        if(a==0||std::any_of(lan_remotes.begin(),lan_remotes.end(),
+                            [a](const auto& r){return r.figure&&r.figure->actor==a;}))continue;
+                        if(a<actors.size()&&!actors.destroyed(a)&&actors.traversed(a))return actors.actor(a).handle();
+                    }
+                    if(!known_actor)for(const auto& record:population.npcs)
+                        if(record.id==id){known_actor=true;break;}
+                    if(known_actor)return std::nullopt;
+                    for(std::size_t k=0;k<population.nodes.size();++k)
+                        if(population.nodes[k].id==id)return npc_node_object(static_cast<std::int32_t>(k));
+                    for(std::size_t k=0;k<population.objects.size();++k)if(population.objects[k].id==id){
+                        if(!npc_hotbox_gobj_view||!npc_hotbox_gobj_view(id))
+                            throw std::runtime_error("002d63e0: live population GOBJ has no hosted perception view");
+                        return gob_host_handle(k);
+                    }
+                    const bool live_nie=ni_events&&ni_events->contains(id);
+                    const bool live_sound=sound_world&&sound_world->contains(id);
+                    const auto box=sim.hotboxes().find(id);
+                    const bool live_box=box.has_value();
+                    if(live_nie||live_sound||live_box){
+                        if(!npc_hotbox_gobj_view||!npc_hotbox_gobj_view(id))
+                            throw std::runtime_error("002d63e0: live GOBJ has no hosted +e4 perception view");
+                        if(live_nie)for(std::size_t k=0;k<population.event_objects.size();++k)
+                            if(population.event_objects[k].id==id)return 0xa0000000ULL+k;
+                        if(live_sound)for(std::size_t k=0;k<population.sound_objects.size();++k)
+                            if(population.sound_objects[k].id==id)return sound_host_handle(k);
+                        if(box)return hotbox_host_handle(*box);
+                        throw std::runtime_error("002d63e0: hosted GOBJ has no population handle");
+                    }
+                    bool stale_record=false;
+                    if(!live_nie)for(const auto& r:population.event_objects)if(r.id==id){stale_record=true;break;}
+                    if(!live_sound)for(const auto& r:population.sound_objects)if(r.id==id){stale_record=true;break;}
+                    if(!live_box)for(const auto& b:sim.hotboxes().boxes)if(b.record.id==id){stale_record=true;break;}
+                    if(!stale_record&&mission_host&&mission_host->has_receiver(id))
+                        throw std::runtime_error("002d63e0: live GOBJ class without a received-method lookup host");
+                    return std::nullopt;
+                };
+                if(owner&&nm.type>=0x08&&nm.type<=0x0d){
+                    if(!npc->ai->receive_active_owner_method_002d63e0(nm.type,nm.a,nm.b))
+                        throw std::runtime_error("002d63e0: active NPC owner method lost its controller role");
+                    std::cout<<": active aim/fire state applied without echo at frame "<<frame<<"\n";
+                    return;
+                }
+                if(owner&&(nm.type==0x10||nm.type==0x11||nm.type==0x12||nm.type==0x14||nm.type==0x15||nm.type==0x16||nm.type==0x1a)){
+                    if(!script_npcs_host||!script_npcs_host->receive_npc_motion_method_002d63e0(
+                        npc->actor,nm.type,nm.a,nm.b))
+                        throw std::runtime_error("002d63e0: active NPC motion method target missing from the script actor host");
+                    std::cout<<": active NPC look/travel/action/movement method applied without owner echo at frame "<<frame<<"\n";
+                    return;
+                }
+                if(owner&&(nm.type==0x27||nm.type==0x28)){
+                    const auto object=nm.type==0x28?npc_method_gobj(nm.a):std::optional<std::uint64_t>{};
+                    if(!script_npcs_host||!script_npcs_host->receive_npc_deactivate_002d63e0(
+                        npc->actor,nm.type,nm.a,object))
+                        throw std::runtime_error("002d63e0: active deactivation target has no script actor host");
+                    std::cout<<": NPC deactivation method handled at frame "<<frame<<"\n";
+                    return;
+                }
+                if(owner&&nm.type==0x1e){
+                    const auto object=npc_method_gobj(nm.a);
+                    if(!script_npcs_host||!script_npcs_host->receive_npc_grenade_method_002d63e0(
+                        npc->actor,nm.a,nm.b,nm.c,object))
+                        throw std::runtime_error("002d63e0: active grenade target has no script actor host");
+                    std::cout<<": NPC grenade target "<<(object?"applied":"lookup missing, skipped")
+                        <<" at frame "<<frame<<"\n";
+                    return;
+                }
+                if(owner&&(nm.type==0x0e||nm.type==0x0f)){
+                    const auto object=npc_method_gobj(nm.a);
+                    if(!object){
+                        std::cout<<": 0040c540 of look GOBJ +c finds nothing at frame "<<frame<<"\n";
+                        return;
+                    }
+                    if(!script_npcs_host||!script_npcs_host->receive_npc_look_method_002d63e0(
+                        npc->actor,nm.type,nm.a,nm.b,nm.c,object))
+                        throw std::runtime_error("002d63e0: active NPC look target missing from the script actor host");
+                    std::cout<<": active NPC look/facial method applied without owner echo at frame "<<frame<<"\n";
+                    return;
+                }
+                if(owner&&(nm.type==0x01||nm.type==0x02||nm.type==0x03||nm.type==0x04||nm.type==0x06||
+                           nm.type==0x25||nm.type==0x29||nm.type==0x2c||nm.type==0x35||nm.type==0x36||nm.type==0x2f||nm.type==0x30||nm.type==0x31)){
+                    // 002d63e0's active switch uses raw path-table node IDs
+                    // (+78) for 01/06. 03/29 lookup misses skip the virtual;
+                    // 35 passes null through (including its a=-1 sentinel);
+                    // 25/2c also pass null, whose base virtuals dereference it.
+                    std::optional<std::uint64_t> object;
+                    if(nm.type==0x03||nm.type==0x25||nm.type==0x29||nm.type==0x2c||(nm.type==0x35&&nm.a!=0xffffffffU)){
+                        object=npc_method_gobj(nm.a);
+                        if(!object&&nm.type!=0x35&&nm.type!=0x2c&&nm.type!=0x25){
+                            std::cout<<": 0040c540 of awareness GOBJ +c finds nothing at frame "<<frame<<"\n";
+                            return;
+                        }
+                    }
+                    if(!script_npcs_host||!script_npcs_host->receive_npc_path_method_002d63e0(
+                        npc->actor,nm.type,nm.a,nm.b,object))
+                        throw std::runtime_error("002d63e0: active NPC path method target missing from the script actor host");
+                    std::cout<<": active NPC path/awareness method applied without cNetNPC owner echo at frame "<<frame<<"\n";
+                    return;
+                }
+                if(!owner&&nm.type==0x0e){
+                    if(!combat_session)throw std::runtime_error("002d63e0: head-look receipt requires the actor action pump");
+                    const auto action=npc_remote_look_action_002d63e0(nm.a,nm.b,nm.c,
+                        [&](std::int32_t id){return npc_method_gobj(static_cast<std::uint32_t>(id)).has_value();});
+                    if(action)combat_session->queue_network_actor_action(npc->actor,*action);
+                    std::cout<<(action?": remote head-look action queued":": missing look GOBJ, no action")
+                        <<" at frame "<<frame<<"\n";
+                    return;
+                }
+                if(nm.type==0x2a){
+                    // NetNPCMsgs.c 002d63e0 looks up payload a with 0040c540
+                    // on both controller roles. It does not require that a
+                    // equal the message's outer NPC key.
+                    std::optional<NpcInteractableBounds> bounds;
+                    bool found=false;
+                    const auto source_actor=script_npcs_host?script_npcs_host->lookup_actor_gobj(nm.a):std::nullopt;
+                    if(source_actor){
+                        if(!script_npcs_host->has_actor_box_trigger_receiver(*source_actor))
+                            throw std::runtime_error("00172598: received type-3 hotbox target is a human without a hosted trigger receiver");
+                        const auto& source=actors.actor(*source_actor);
+                        const auto b=human_context_bounds(source.skeleton_node_matrices());
+                        bounds=npc_interactable_bounds(source.component(),
+                            RootVector{b.minimum[0],b.minimum[1],b.minimum[2],b.minimum[3]},
+                            RootVector{b.maximum[0],b.maximum[1],b.maximum[2],b.maximum[3]},true);
+                        found=true;
+                    }
+                    if(!found&&npc_hotbox_gobj_view)if(const auto g=npc_hotbox_gobj_view(nm.a)){
+                        found=true;
+                        if(!g->bounds_88)throw std::runtime_error("001710a0: received NPC hotbox source has no hosted GetBBox");
+                        if(std::find(config.hotbox_trigger_gobs.begin(),config.hotbox_trigger_gobs.end(),nm.a)==config.hotbox_trigger_gobs.end())
+                            throw std::runtime_error("00172598: received type-3 hotbox target has no hosted GOBJTriggerEventMsg receiver");
+                        bounds=npc_interactable_bounds(g->position,(*g->bounds_88)[0],(*g->bounds_88)[1],true);
+                    }
+                    if(!found){
+                        if(mission_host&&mission_host->has_receiver(nm.a))
+                            throw std::runtime_error("00170360: a live GOBJ payload without hosted transform/GetBBox");
+                        std::cout<<": payload a GOBJ missing (0040c540), nothing at frame "<<frame<<"\n";
+                        return;
+                    }
+                    if(!mission_host||!bounds)throw std::runtime_error("00170360: received NPC hotbox needs script ID and bounds hosts");
+                    // 00170e20 consumes an F4 construction ID, then 00170360
+                    // replaces +c/+10 with wire b and registers a system NetObj.
+                    mission_host->register_received_npc_hotbox(nm.b);
+                    sim.add_network_npc_hotbox(nm.b,nm.a,*bounds);
+                    lan_net->register_network_npc_hotbox(nm.b);
+                    std::cout<<": network type-3 hotbox 0x"<<std::hex<<nm.b<<std::dec<<" linked to GOBJ 0x"
+                        <<std::hex<<nm.a<<std::dec<<" at frame "<<frame<<"\n";
+                    return;
+                }
+                if(nm.type==0x18||nm.type==0x21||nm.type==0x2e||nm.type==0x39){
+                    auto& actor=actors.actor(npc->actor);
+                    npc->ai->receive_npc_state_effect_002d63e0(actor,nm.type,nm.a);
+                    std::cout<<": quiet state effect; pickupable "<<int(actor.pickupable_3468())
+                        <<", disguise "<<int(actor.disguise_3469())<<", invulnerable "<<actor.health().invulnerable_33a4
+                        <<", flags141 0x"<<std::hex<<int(npc->ai->component().flags_141)<<std::dec
+                        <<" at frame "<<frame<<"\n";
+                    return;
+                }
+                if(nm.type==0x07||nm.type==0x33||nm.type==0x34){
+                    // Owner receipt invokes the active method, including its
+                    // original broadcast. Remote teleport only defers the move;
+                    // radius on either role still uses the session-host gate.
+                    if(!script_npcs_host||!script_npcs_host->receive_npc_method_002d63e0(npc->actor,nm.type,nm.a))
+                        throw std::runtime_error("002d63e0: NPC method target missing from the script actor host");
+                    std::cout<<": "<<(owner?"active":"remote")<<" NPC method applied; radius squared "
+                        <<npc->ai->component().radius_squared_98<<" at frame "<<frame<<"\n";
+                    return;
+                }
+                if(owner&&(nm.type==0x19||nm.type==0x1f||nm.type==0x20||nm.type==0x24||nm.type==0x38)){
+                    // 002d63e0 active +168/+1a8/+1ac/+a0/+174. Remote SetTeam is an
+                    // explicit no-op; Kill/weapon/HP have no case. Apply the base method
+                    // without another cNetNPCMsgs send.
+                    if(!script_npcs_host||!script_npcs_host->receive_npc_method_002d63e0(npc->actor,nm.type,nm.a))
+                        throw std::runtime_error("002d63e0: active Kill/weapon/SetTeam/SetHitPoints target has no script actor host");
+                    std::cout<<": active NPC Kill/weapon/SetTeam/SetHitPoints applied at frame "<<frame<<"\n";
+                    return;
+                }
+                if(nm.type==0x37){
+                    // Both original switches call 0022f2d0: raw float bits, no clamp. The session authority
+                    // broadcasts even on receipt; joiners apply without sending, so it does not echo forever.
+                    set_npc_skill(npc->ai->component(),std::bit_cast<float>(nm.a));
+                    if(lan_net->host_console())lan_net->send_npc_message(nm.key,0x37,4,nm.a,0,0);
+                    std::cout<<": skill "<<npc->ai->component().skill_38<<" at frame "<<frame<<"\n";
+                    return;
+                }
+                if(nm.type==0x2d){   // 134lt18: the owner's 00151d30 node reached (path ids 5 / 6)
+                    // The second switch: cNetNPC_NodeReachedByLocalNpc 002d3ff0(npc, a): +208 = a, +1e8 = GetNode(a).
+                    npc->ai->remote_node_reached_002d3ff0(static_cast<std::int32_t>(nm.a));
+                    std::cout<<": cNetNPC_NodeReachedByLocalNpc 002d3ff0 node "<<static_cast<std::int32_t>(nm.a)<<" at frame "<<frame<<"\n";
+                    return;
+                }
+                if(nm.type==0x32){   // 134lt7: the follow (the owner's 001488f0 broadcast, a remote controller's 002d2d50)
+                    // The second switch: 0040c540(a), cNetNPC_NetFollow 002d2ca0(npc, it, (float)b, (float)c).
+                    std::optional<std::int32_t> id;
+                    if(npc_method_gobj(nm.a))id=std::bit_cast<std::int32_t>(nm.a); // original target GOBJ +c
+                    npc->ai->remote_follow_002d2ca0(actors.actor(npc->actor),id,std::bit_cast<float>(nm.b),std::bit_cast<float>(nm.c));
+                    std::cout<<": cNetNPC_NetFollow 002d2ca0 "<<(id?"follows actor id "+std::to_string(*id):std::string("stops (no target)"))
+                        <<" at frame "<<frame<<"\n";
+                    return;
+                }
+                if(nm.type!=0x3b){
+                    char text[128];std::snprintf(text,sizeof text,"unhosted(0x002d63e0): cNetNPCMsgs type 0x%02x (%s switch) is not ported",
+                        int(nm.type),owner?"the owner's":"the remote controller's");
+                    throw std::runtime_error(text);
+                }
+                if(nm.b==0xffffffffU){std::cout<<": b -1, nothing at frame "<<frame<<"\n";return;}
+                const auto source=npc_method_gobj(nm.b);
+                if(!source){std::cout<<": 0040c540 of b finds nothing at frame "<<frame<<"\n";return;}
+                npc->ai->hear(actors.actor(npc->actor),static_cast<std::uint8_t>(nm.a&0xffU),*source,0.0F);
+                std::cout<<": the owner's AI heard cause "<<(nm.a&0xffU)<<" from GOBJ handle "<<*source<<" (Hear +d0) at frame "<<frame<<"\n";
+
+        };
+        const auto lan_ai_notices=[&](unsigned frame){
+            // AIMsgs.c receives reconstruct their script message, resolve both IDs, and queue on the receiver.
+            // Missing subjects remain null, as in 0026f850/0026f610/0026f400; they are not dropped or made player.
+            play::queue_received_ai_notices(*lan_net,&lan_gameplay_pump,[&,frame](const lan::LanNetCore::AiNotice& an){
+                const auto receiver=lan_ai_receiver(an);
+                if(!receiver)return;
+                ActorAiNotification n;
+                n.key=an.key;n.network_received=true;
+                if(an.who_object){
+                    const bool retained_who=lan_raw_remote_actors.contains(an.who_object);
+                    if(retained_who||!an.who_token||lan_net->shock_target_token(an.who)==an.who_token){
+                        if(const auto subject=lan_actor_of_key(an.who,false,true,an.who_object))n.object=actors.actor(*subject).handle();
+                        else if(combat_session)n.object=combat_session->object_by_key(static_cast<std::int32_t>(an.who));
+                    }
+                }
+                n.node=an.node;n.node2=an.node2;
+                if(an.key==npc_script_new_awareness)n.value=static_cast<std::int8_t>(an.flag);
+                else if(an.key==actor_body_moved_message_key)n.value=an.flag;
+                else if(an.key==npc_script_death)n.value=0;   // the original callback's unwritten damage byte
+                if(!actors.actor(*receiver).network_game())lan_network_actors(frame);
+                actors.actor(*receiver).deliver_ai_notification(n);   // already in 003c8de0: no second actor queue
+            },[&](const lan::LanNetCore::AiNotice& an){
+                // Receipt-side controller changes must all be visible before
+                // any queued script runs, including earlier notices in a batch.
+                const auto receiver=lan_ai_receiver(an);
+                if(!receiver)return;
+                if((an.key==npc_script_waypoint_reached&&an.node2>=0)||an.key==npc_script_destination_reached)
+                    for(auto& figure:npcs)if(figure.actor==*receiver&&figure.ai)
+                        figure.ai->remote_node_210_0026fa90(an.key==npc_script_waypoint_reached?an.node2:-1);
+            });
+        };
         const auto lan_damages=[&](unsigned frame){
             lan_network_actors(frame);
             lan_npc_diagnostics(frame);
@@ -14853,10 +15185,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 ni_events->queue_received_beam(beam.target_key,beam.target_generation,
                     bound.generation?std::optional<std::uint32_t>{bound.id}:std::nullopt,bound.generation);
             }
-            for(const auto a:lan_deaths_queued)if(!actors.destroyed(a))
-                std::cout<<"LAN (132ln5h14c): the received death action delivered to actor "<<a<<" (001a92a0 -> 0018a950): life state "
-                    <<int(actors.actor(a).life_state())<<" at frame "<<frame<<"\n";
-            lan_deaths_queued.clear();
             for(const auto& s:lan_net->take_kill_statistics()){
                 const auto victim=lan_actor_of_key(s.victim_key,false);
                 std::cout<<"LAN (A8): cNetUpdateStatsMsg received for victim +c 0x"<<std::hex<<s.victim_key
@@ -14897,6 +15225,26 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             for(const auto& a:lan_net->take_typed_actions()){
                 const auto actor=lan_actor_of_key(a.key,false);
                 if(!actor)continue;  // 003fbb10 found it at receipt; it may have left before this frame
+                if(play::deliver_network_motion_or_interact(actors.actor(*actor),a,gob_collision_handle))continue;
+                if(a.vtable==0x4e01c0&&a.kind==3&&(a.action==0x45||a.action==0x46)){
+                    if(!combat_session||!combat_session->throws())throw std::runtime_error("received sensory action requires combat effects");
+                    combat_session->throws()->receive_sensory_action(*actor,a.action,std::bit_cast<float>(a.words[0]));continue;
+                }
+                if(a.vtable==0x4e01e0&&a.kind==2&&a.action==7){
+                    actors.actor(*actor).receive_stunned_action(a.words[0]);continue;
+                }
+                if(a.vtable==0x4e01a0&&a.kind==5&&a.action==0x2b){
+                    const auto body=lan_actor_of_key(a.words[0],false);
+                    actors.actor(*actor).queue_carry_pickup(body?actors.actor(*body).handle():0,5);continue;
+                }
+                if(a.vtable==0x4e01c0&&a.kind==1&&(a.action==3||a.action==4||a.action==0x43)){
+                    play::deliver_network_byte_action(actors.actor(*actor),a.action,static_cast<std::uint8_t>(a.words[0]));continue;
+                }
+                if(a.vtable==0x4e0180&&a.action==0x44&&a.kind==6){
+                    omega::play::queue_network_ignition(actors,*actor,a.stamp,a.words[0],a.words[1],
+                        [&]{return combat_session?combat_session->throws():nullptr;},lan_actor_of_key);
+                    continue;
+                }
                 if(a.vtable==0x4e01e0&&a.action==0x28&&a.kind==2){
                     // 003e6690 / 003e4f70: a quiet received StopPerformingAction request.
                     actors.actor(*actor).queue_cancel_request(a.kind,a.words[0]);
@@ -14911,15 +15259,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     // Resolve at the actor pump, not at packet receipt: the GOBJ can leave the world or
                     // its node can move before delivery. 0x32/0x36 bypass this lookup in the actor adapter.
                     actors.actor(*actor).queue_received_object_action(packet,
-                        [&mission_host](std::uint32_t object)->std::optional<SoloActorSimulation::ResolvedObjectAction>{
-                            if(!mission_host)throw std::runtime_error("unhosted(0x0018d2c0): object action without world registry");
-                            if(!mission_host->objects().objects.resolve(object|0x80000000U).generation)return std::nullopt;
-                            const auto links=mission_host->interact_links(object);
-                            if(!links)throw std::runtime_error("unhosted(0x0018d2c0): network object action for non-InteractGOBJ "+
-                                std::to_string(object));
-                            return SoloActorSimulation::ResolvedObjectAction{object,
-                                ActorObjectActionNode{links->node.position,links->node.yaw},links->world_object};
-                        });
+                        play::network_object_resolver([&]{return mission_host.get();}));
                     std::cout<<"LAN: ID47 action "<<int(a.action)<<" object "<<packet.object_id
                              <<" queued to actor "<<*actor<<" at frame "<<frame<<"\n";
                     continue;
@@ -14930,7 +15270,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     actors.actor(*actor).queue_running_jump(a.action,point);
                     continue;
                 }
-                if(combat_session&&((a.vtable==0x4e0140&&a.kind==4&&(a.action==0x39||a.action==0x3d))||
+                if(combat_session&&((a.vtable==0x4e01c0&&a.kind==1&&(a.action==0x39||a.action==0x3d))||
+                   (a.vtable==0x4e0140&&a.kind==4&&(a.action==0x39||a.action==0x3d))||
                    (a.vtable==0x4e01a0&&a.kind==5&&(a.action==0x39||a.action==0x3d||a.action==0x3e)))){
                     NpcAiSend action;
                     action.kind=NpcAiSend::Kind::action;
@@ -14947,45 +15288,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 }
                 throw std::runtime_error("unhosted(0x001a92a0): typed cCharActionMsg action "+
                     std::to_string(a.action)+" kind "+std::to_string(a.kind)+" vtable "+std::to_string(a.vtable));
-            }
-            // 0027bb70 / 0027c070: generic cNetTaserMsg and
-            // cNetGrenadeMsg target the human named by the envelope's +4.
-            // Their vector overloads apply the original effect without
-            // repeating the local target acquisition or outbound send.
-            if(combat_session&&combat_session->throws()){
-                auto* throws=combat_session->throws();
-                for(const auto& s:lan_net->take_star_throws())if(lan_apply_star)lan_apply_star(s);
-                for(const auto& m:lan_net->take_melee_attacks())if(lan_apply_melee)lan_apply_melee(m);
-                // NPC generator figures materialize in lan_network_actors
-                // above. Receipts with a remote-human owner or target ran in
-                // the ordered create/leave stream instead.
-                for(const auto& t:lan_net->take_taser())if(lan_apply_taser)lan_apply_taser(t,frame);
-                for(const auto& g:lan_net->take_grenades())if(lan_apply_grenade)lan_apply_grenade(g,frame);
-            }
-            for(const auto& h:lan_net->take_force_holsters())
-                if(lan_apply_force_holster)lan_apply_force_holster(h,frame);
-            for(const auto& value:lan_net->take_player_max_active_npc_counts()){
-                // 002101d0 bound the controller when it received the packet;
-                // only cPlayer_HandleMessage stores +1b8. cNetPlayer ignores.
-                const auto actor=lan_actor_of_key(value.target_key,false);
-                if(!actor||*actor!=0||actors.destroyed(*actor)||!actors.traversed(*actor)||
-                   !lan_net->human_target_still_current(value.target_key,value.target_token,
-                       value.actor_incarnation,actors.incarnation(*actor)))continue;
-                if(!mission_host)throw std::runtime_error("00177380: local player has no script controller state");
-                mission_host->receive_player_max_active_npc_count(value.count);
-                std::cout<<"LAN generic11 received local Player +1b8 = "<<value.count
-                         <<" at frame "<<frame<<"\n";
-            }
-            for(const auto& expiry:lan_net->take_timer_expired()){
-                if(!mission_host||lan_net->timer_expired_binding(expiry.target_key)!=expiry.target)continue;
-                mission_host->deliver_net_timer_expired(expiry.target.script_id,expiry.value);
-            }
-            for(const auto& jump:lan_net->take_super_jumps()){
-                const auto actor=lan_actor_of_key(jump.target_key,false);
-                if(!actor||*actor>=actors.size()||actors.destroyed(*actor)||!actors.traversed(*actor)||
-                   !lan_net->human_target_still_current(jump.target_key,jump.target_token,
-                       jump.actor_incarnation,actors.incarnation(*actor)))continue;
-                actors.actor(*actor).receive_super_jump(jump.enabled);
             }
             std::map<std::uint32_t,std::uint64_t> received_tanks_this_frame;
             for(const auto& message:lan_net->take_tank_messages()){
@@ -15038,21 +15340,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                              <<" at frame "<<frame<<"\n";
                 }
             }
-            // 133on2: the cEquipGogglesMsgs the other consoles sent: 00199500 resolves the header's key (0040c540) and
-            // runs 001992b0(object, byte != 0, 1) on it; a key of no object here does nothing.
-            for(const auto& g:lan_net->take_goggles()){
-                const auto actor=lan_actor_of_key(g.target_key,false);
-                std::cout<<"LAN (133on2): cEquipGogglesMsg received for +c 0x"<<std::hex<<g.target_key<<std::dec
-                    <<" value "<<int(g.value)<<" from client "<<g.origin;
-                if(!actor||!combat_session){
-                    std::cout<<": no actor of the key here (00199500's null object: nothing) at frame "<<frame<<"\n";
-                    continue;
-                }
-                const auto r=combat_session->receive_goggles_network(*actor,g.value);
-                std::cout<<": 001992b0(actor "<<*actor<<", "<<int(g.value!=0)<<", 1)"
-                    <<(r.requested?(r.accepted?", switch_on_ir accepted":", switch_on_ir refused"):", no request")
-                    <<" at frame "<<frame<<"\n";
-            }
             // 0020ffd0 ignores the generic header's target and invokes the
             // atmosphere preset immediately; the worker retains its host gate.
             for(const auto& a:lan_net->take_atmospheres()){
@@ -15060,49 +15347,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 const bool applied=accepted&&mission_host->receive_atmosphere_effect(a.kind);
                 std::cout<<"LAN: cAtmosphericEffectMsg kind "<<int(a.kind)
                          <<" accepted "<<accepted<<" local effect "<<applied<<" frame "<<frame<<"\n";
-            }
-            // 00199190: resolve the live human; missing objects do nothing. Silent application prevents echo.
-            for(const auto& flag:lan_net->take_human_flags()){
-                const auto actor=lan_actor_of_key(flag.target_key,false);
-                if(!actor)continue;
-                actors.actor(*actor).set_human_flag(flag.selector,flag.value,true);
-                if(flag.selector==1)for(auto& n:npcs)if(n.actor==*actor&&n.ai)n.ai->set_not_gasable(flag.value!=0);
-                std::cout<<"LAN: cNetSetFlagMsg key 0x"<<std::hex<<flag.target_key<<std::dec
-                         <<" selector "<<int(flag.selector)<<" value "<<int(flag.value)<<" at frame "<<frame<<"\n";
-            }
-            // 00470b20 applies the actor's +3528 item list with silent=1.
-            // The header key names a human GOBJ: local player, remote human,
-            // or an authored/generated NPC. An absent object consumes only.
-            for(const auto& item:lan_net->take_item_inventory()){
-                const auto actor=lan_actor_of_key(item.target_key,false);
-                if(!actor||!mission_host)continue;
-                std::optional<Word> owner;
-                if(*actor==0)owner=mission_host->objects().player;
-                else if(mission_host->remote_player(item.target_key))owner=item.target_key;
-                else for(const auto& n:npcs)if(n.actor==*actor){owner=static_cast<Word>(n.actor_id);break;}
-                if(!owner)throw std::runtime_error("00470b20: live inventory target has no script actor identity");
-                mission_host->receive_net_item(*owner,item.item,item.count,item.added);
-                std::cout<<"LAN: cNetInventoryMsg key 0x"<<std::hex<<item.target_key<<std::dec
-                         <<(item.added?" add ":" remove ")<<int(item.count)<<" item "<<item.item
-                         <<" held "<<mission_host->item_list(*owner).count(item.item)
-                         <<" quietly at frame "<<frame<<"\n";
-            }
-            // 004768e0 queues an immediate local event; cHuman 001b3b60
-            // forwards it only for controller State other than 2/4. A local
-            // cPlayer stores +188, an active AI ignores the event downstream,
-            // and cNetPlayer/cNetNPC replicas do not take it.
-            for(const auto& toss:lan_net->take_body_tosses()){
-                const auto actor=lan_actor_of_key(toss.target_key,false);
-                if(!actor)continue;
-                if(*actor==0)actors.actor(0).receive_player_body_toss(toss.active);
-                else if(mission_host&&mission_host->remote_player(toss.target_key))continue;
-                else for(const auto& n:npcs)if(n.actor==*actor&&n.ai){
-                    if(!n.ai->port_is_remote_controlled()&&script_npcs_host&&script_npcs_host->has_npc(n.actor_id))
-                        script_npcs_host->activate_body_toss(n.actor_id,toss.active);
-                    break;
-                }
-                std::cout<<"LAN: cActivateBodyTossMsg key 0x"<<std::hex<<toss.target_key<<std::dec
-                         <<" flag "<<toss.active<<" at frame "<<frame<<"\n";
             }
             // 134on3: NetLabelMsg 002d2650 / NetCalloutMsg 002c50e0 from the other consoles: 003fdae0 turns the
             // indices back into keys (-1: null), then the quiet / silent HUD call (no message back).
@@ -15170,30 +15414,11 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 std::cout<<": Global_Shatter(glass, actor "<<*destroyer<<", 1) at frame "<<frame<<"\n";
                 script_world->shatter_fn(static_cast<Word>(sh.glass),actors.actor(*destroyer).position_e4());
             }
-            // AIMsgs.c receives reconstruct their script message, resolve both IDs, and queue on the receiver.
-            // Missing subjects remain null, as in 0026f850/0026f610/0026f400; they are not dropped or made player.
-            for(const auto& an:lan_net->take_ai_notices()){
-                const auto receiver=lan_actor_of_key(an.receiver,false);
-                if(!receiver)continue;   // 0040c540 returned null: the original does not queue.
-                ActorAiNotification n;
-                n.key=an.key;n.network_received=true;
-                if(an.who){
-                    if(const auto subject=lan_actor_of_key(an.who,false))n.object=actors.actor(*subject).handle();
-                    else if(combat_session)n.object=combat_session->object_by_key(static_cast<std::int32_t>(an.who));
-                }
-                n.node=an.node;n.node2=an.node2;
-                if(an.key==npc_script_new_awareness)n.value=static_cast<std::int8_t>(an.flag);
-                else if(an.key==actor_body_moved_message_key)n.value=an.flag;
-                else if(an.key==npc_script_death)n.value=0;   // the original callback's unwritten damage byte
-                if((an.key==npc_script_waypoint_reached&&an.node2>=0)||an.key==npc_script_destination_reached)
-                    for(auto& figure:npcs)if(figure.actor==*receiver&&figure.ai)
-                        figure.ai->remote_node_210_0026fa90(an.key==npc_script_waypoint_reached?an.node2:-1);
-                actors.actor(*receiver).queue_ai_notification(n,true);   // 003c9350, next actor pump, no network echo
-            }
-            // 00316d10 queues a networked human inventory operation; the network-driven inventory path is silent.
+            // 00316d10: received inventory operations do not echo.
             for(const auto& w:lan_net->take_weapon_messages()){
-                const auto actor=lan_actor_of_key(w.key,false);
-                if(!actor||!combat_session)continue;
+                const auto actor=lan_actor_of_key(w.key,false,true);
+                if(!actor||!combat_session||actors.destroyed(*actor)||
+                   !lan_net->queued_actor_target_current(w,actors.incarnation(*actor)))continue;
                 std::cout<<"LAN: cNetWeaponMsg key 0x"<<std::hex<<w.key<<std::dec<<" operation "<<int(w.op)
                          <<" -> "<<combat_session->net_weapon_message(*actor,w.op,w.slot,w.value)
                          <<" at frame "<<frame<<"\n";
@@ -15204,245 +15429,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             // active path/awareness 0x01/02/03/04/06, state flags 0x18/21/2e/39 and skill 0x37 (both),
             // waypoint 0x2d / follow 0x32 (remote), hear 0x3b (owner). Native no-case selectors are ignored;
             // other native effects remain explicit.
-            for(const auto& nm:lan_net->take_remote_npc_messages()){
-                std::cout<<"LAN (134lt6): cNetNPCMsgs type 0x"<<std::hex<<int(nm.type)<<" for +c 0x"<<nm.key<<" (a 0x"<<nm.a
-                    <<", b 0x"<<nm.b<<")"<<std::dec;
-                const auto target=lan_actor_of_key(nm.key,false);
-                NpcFigure* npc=nullptr;
-                if(target)for(auto& n:npcs)if(n.actor==*target)npc=&n;
-                if(!npc||!npc->ai){std::cout<<": no controller here (002d63e0 does nothing) at frame "<<frame<<"\n";continue;}
-                const bool owner=npc->ai->damage_predicates().virtual_58;
-                const auto method=npc_network_method_status(owner?NpcNetworkControllerRole::Active:NpcNetworkControllerRole::Remote,nm.type);
-                if(method==NpcNetworkMethodStatus::NoOp){
-                    std::cout<<": original controller switch does nothing at frame "<<frame<<"\n";
-                    continue;
-                }
-                // 0040c540 maps a raw GOBJ +c identity to a live object. A
-                // missing/deleted object is null; declared live classes whose
-                // perception handle this port does not host remain explicit.
-                const auto npc_method_gobj=[&](std::uint32_t id)->std::optional<std::uint64_t>{
-                    // A role-3 cHuman's +c is the received create key
-                    // (002c6b70), while its port-only roster figure can have
-                    // a different derived actor_id. Resolve the live key first.
-                    if(const auto a=lan_actor_of_key(id,false);a&&*a<actors.size()&&
-                       !actors.destroyed(*a)&&actors.traversed(*a))
-                        return actors.actor(*a).handle();
-                    bool known_actor=false;
-                    for(std::size_t a=0;a<combat_ids.size();++a){
-                        if(static_cast<std::uint32_t>(combat_ids[a])!=id)continue;
-                        known_actor=true;
-                        // Neither player has the figure's derived ID as its
-                        // runtime GOBJ +c in a network game.
-                        if(a==0||std::any_of(lan_remotes.begin(),lan_remotes.end(),
-                            [a](const auto& r){return r.figure&&r.figure->actor==a;}))continue;
-                        if(a<actors.size()&&!actors.destroyed(a)&&actors.traversed(a))return actors.actor(a).handle();
-                    }
-                    if(!known_actor)for(const auto& record:population.npcs)
-                        if(record.id==id){known_actor=true;break;}
-                    if(known_actor)return std::nullopt;
-                    for(std::size_t k=0;k<population.nodes.size();++k)
-                        if(population.nodes[k].id==id)return npc_node_object(static_cast<std::int32_t>(k));
-                    for(std::size_t k=0;k<population.objects.size();++k)if(population.objects[k].id==id){
-                        if(!npc_hotbox_gobj_view||!npc_hotbox_gobj_view(id))
-                            throw std::runtime_error("002d63e0: live population GOBJ has no hosted perception view");
-                        return gob_host_handle(k);
-                    }
-                    const bool live_nie=ni_events&&ni_events->contains(id);
-                    const bool live_sound=sound_world&&sound_world->contains(id);
-                    const auto box=sim.hotboxes().find(id);
-                    const bool live_box=box.has_value();
-                    if(live_nie||live_sound||live_box){
-                        if(!npc_hotbox_gobj_view||!npc_hotbox_gobj_view(id))
-                            throw std::runtime_error("002d63e0: live GOBJ has no hosted +e4 perception view");
-                        if(live_nie)for(std::size_t k=0;k<population.event_objects.size();++k)
-                            if(population.event_objects[k].id==id)return 0xa0000000ULL+k;
-                        if(live_sound)for(std::size_t k=0;k<population.sound_objects.size();++k)
-                            if(population.sound_objects[k].id==id)return sound_host_handle(k);
-                        if(box)return hotbox_host_handle(*box);
-                        throw std::runtime_error("002d63e0: hosted GOBJ has no population handle");
-                    }
-                    bool stale_record=false;
-                    if(!live_nie)for(const auto& r:population.event_objects)if(r.id==id){stale_record=true;break;}
-                    if(!live_sound)for(const auto& r:population.sound_objects)if(r.id==id){stale_record=true;break;}
-                    if(!live_box)for(const auto& b:sim.hotboxes().boxes)if(b.record.id==id){stale_record=true;break;}
-                    if(!stale_record&&mission_host&&mission_host->has_receiver(id))
-                        throw std::runtime_error("002d63e0: live GOBJ class without a received-method lookup host");
-                    return std::nullopt;
-                };
-                if(owner&&nm.type>=0x08&&nm.type<=0x0d){
-                    if(!npc->ai->receive_active_owner_method_002d63e0(nm.type,nm.a,nm.b))
-                        throw std::runtime_error("002d63e0: active NPC owner method lost its controller role");
-                    std::cout<<": active aim/fire state applied without echo at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(owner&&(nm.type==0x10||nm.type==0x11||nm.type==0x12||nm.type==0x14||nm.type==0x15||nm.type==0x16||nm.type==0x1a)){
-                    if(!script_npcs_host||!script_npcs_host->receive_npc_motion_method_002d63e0(
-                        npc->actor,nm.type,nm.a,nm.b))
-                        throw std::runtime_error("002d63e0: active NPC motion method target missing from the script actor host");
-                    std::cout<<": active NPC look/travel/action/movement method applied without owner echo at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(owner&&(nm.type==0x27||nm.type==0x28)){
-                    const auto object=nm.type==0x28?npc_method_gobj(nm.a):std::optional<std::uint64_t>{};
-                    if(!script_npcs_host||!script_npcs_host->receive_npc_deactivate_002d63e0(
-                        npc->actor,nm.type,nm.a,object))
-                        throw std::runtime_error("002d63e0: active deactivation target has no script actor host");
-                    std::cout<<": NPC deactivation method handled at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(owner&&nm.type==0x1e){
-                    const auto object=npc_method_gobj(nm.a);
-                    if(!script_npcs_host||!script_npcs_host->receive_npc_grenade_method_002d63e0(
-                        npc->actor,nm.a,nm.b,nm.c,object))
-                        throw std::runtime_error("002d63e0: active grenade target has no script actor host");
-                    std::cout<<": NPC grenade target "<<(object?"applied":"lookup missing, skipped")
-                        <<" at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(owner&&(nm.type==0x0e||nm.type==0x0f)){
-                    const auto object=npc_method_gobj(nm.a);
-                    if(!object){
-                        std::cout<<": 0040c540 of look GOBJ +c finds nothing at frame "<<frame<<"\n";
-                        continue;
-                    }
-                    if(!script_npcs_host||!script_npcs_host->receive_npc_look_method_002d63e0(
-                        npc->actor,nm.type,nm.a,nm.b,nm.c,object))
-                        throw std::runtime_error("002d63e0: active NPC look target missing from the script actor host");
-                    std::cout<<": active NPC look/facial method applied without owner echo at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(owner&&(nm.type==0x01||nm.type==0x02||nm.type==0x03||nm.type==0x04||nm.type==0x06||
-                           nm.type==0x25||nm.type==0x29||nm.type==0x2c||nm.type==0x35||nm.type==0x36||nm.type==0x2f||nm.type==0x30||nm.type==0x31)){
-                    // 002d63e0's active switch uses raw path-table node IDs
-                    // (+78) for 01/06. 03/29 lookup misses skip the virtual;
-                    // 35 passes null through (including its a=-1 sentinel);
-                    // 25/2c also pass null, whose base virtuals dereference it.
-                    std::optional<std::uint64_t> object;
-                    if(nm.type==0x03||nm.type==0x25||nm.type==0x29||nm.type==0x2c||(nm.type==0x35&&nm.a!=0xffffffffU)){
-                        object=npc_method_gobj(nm.a);
-                        if(!object&&nm.type!=0x35&&nm.type!=0x2c&&nm.type!=0x25){
-                            std::cout<<": 0040c540 of awareness GOBJ +c finds nothing at frame "<<frame<<"\n";
-                            continue;
-                        }
-                    }
-                    if(!script_npcs_host||!script_npcs_host->receive_npc_path_method_002d63e0(
-                        npc->actor,nm.type,nm.a,nm.b,object))
-                        throw std::runtime_error("002d63e0: active NPC path method target missing from the script actor host");
-                    std::cout<<": active NPC path/awareness method applied without cNetNPC owner echo at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(!owner&&nm.type==0x0e){
-                    if(!combat_session)throw std::runtime_error("002d63e0: head-look receipt requires the actor action pump");
-                    const auto action=npc_remote_look_action_002d63e0(nm.a,nm.b,nm.c,
-                        [&](std::int32_t id){return npc_method_gobj(static_cast<std::uint32_t>(id)).has_value();});
-                    if(action)combat_session->queue_network_actor_action(npc->actor,*action);
-                    std::cout<<(action?": remote head-look action queued":": missing look GOBJ, no action")
-                        <<" at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(nm.type==0x2a){
-                    // NetNPCMsgs.c 002d63e0 looks up payload a with 0040c540
-                    // on both controller roles. It does not require that a
-                    // equal the message's outer NPC key.
-                    std::optional<NpcInteractableBounds> bounds;
-                    bool found=false;
-                    const auto source_actor=script_npcs_host?script_npcs_host->lookup_actor_gobj(nm.a):std::nullopt;
-                    if(source_actor){
-                        if(!script_npcs_host->has_actor_box_trigger_receiver(*source_actor))
-                            throw std::runtime_error("00172598: received type-3 hotbox target is a human without a hosted trigger receiver");
-                        const auto& source=actors.actor(*source_actor);
-                        const auto b=human_context_bounds(source.skeleton_node_matrices());
-                        bounds=npc_interactable_bounds(source.component(),
-                            RootVector{b.minimum[0],b.minimum[1],b.minimum[2],b.minimum[3]},
-                            RootVector{b.maximum[0],b.maximum[1],b.maximum[2],b.maximum[3]},true);
-                        found=true;
-                    }
-                    if(!found&&npc_hotbox_gobj_view)if(const auto g=npc_hotbox_gobj_view(nm.a)){
-                        found=true;
-                        if(!g->bounds_88)throw std::runtime_error("001710a0: received NPC hotbox source has no hosted GetBBox");
-                        if(std::find(config.hotbox_trigger_gobs.begin(),config.hotbox_trigger_gobs.end(),nm.a)==config.hotbox_trigger_gobs.end())
-                            throw std::runtime_error("00172598: received type-3 hotbox target has no hosted GOBJTriggerEventMsg receiver");
-                        bounds=npc_interactable_bounds(g->position,(*g->bounds_88)[0],(*g->bounds_88)[1],true);
-                    }
-                    if(!found){
-                        if(mission_host&&mission_host->has_receiver(nm.a))
-                            throw std::runtime_error("00170360: a live GOBJ payload without hosted transform/GetBBox");
-                        std::cout<<": payload a GOBJ missing (0040c540), nothing at frame "<<frame<<"\n";
-                        continue;
-                    }
-                    if(!mission_host||!bounds)throw std::runtime_error("00170360: received NPC hotbox needs script ID and bounds hosts");
-                    // 00170e20 consumes an F4 construction ID, then 00170360
-                    // replaces +c/+10 with wire b and registers a system NetObj.
-                    mission_host->register_received_npc_hotbox(nm.b);
-                    sim.add_network_npc_hotbox(nm.b,nm.a,*bounds);
-                    lan_net->register_network_npc_hotbox(nm.b);
-                    std::cout<<": network type-3 hotbox 0x"<<std::hex<<nm.b<<std::dec<<" linked to GOBJ 0x"
-                        <<std::hex<<nm.a<<std::dec<<" at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(nm.type==0x18||nm.type==0x21||nm.type==0x2e||nm.type==0x39){
-                    auto& actor=actors.actor(npc->actor);
-                    npc->ai->receive_npc_state_effect_002d63e0(actor,nm.type,nm.a);
-                    std::cout<<": quiet state effect; pickupable "<<int(actor.pickupable_3468())
-                        <<", disguise "<<int(actor.disguise_3469())<<", invulnerable "<<actor.health().invulnerable_33a4
-                        <<", flags141 0x"<<std::hex<<int(npc->ai->component().flags_141)<<std::dec
-                        <<" at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(nm.type==0x07||nm.type==0x33||nm.type==0x34){
-                    // Owner receipt invokes the active method, including its
-                    // original broadcast. Remote teleport only defers the move;
-                    // radius on either role still uses the session-host gate.
-                    if(!script_npcs_host||!script_npcs_host->receive_npc_method_002d63e0(npc->actor,nm.type,nm.a))
-                        throw std::runtime_error("002d63e0: NPC method target missing from the script actor host");
-                    std::cout<<": "<<(owner?"active":"remote")<<" NPC method applied; radius squared "
-                        <<npc->ai->component().radius_squared_98<<" at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(owner&&(nm.type==0x19||nm.type==0x1f||nm.type==0x20||nm.type==0x24||nm.type==0x38)){
-                    // 002d63e0 active +168/+1a8/+1ac/+a0/+174. Remote SetTeam is an
-                    // explicit no-op; Kill/weapon/HP have no case. Apply the base method
-                    // without another cNetNPCMsgs send.
-                    if(!script_npcs_host||!script_npcs_host->receive_npc_method_002d63e0(npc->actor,nm.type,nm.a))
-                        throw std::runtime_error("002d63e0: active Kill/weapon/SetTeam/SetHitPoints target has no script actor host");
-                    std::cout<<": active NPC Kill/weapon/SetTeam/SetHitPoints applied at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(nm.type==0x37){
-                    // Both original switches call 0022f2d0: raw float bits, no clamp. The session authority
-                    // broadcasts even on receipt; joiners apply without sending, so it does not echo forever.
-                    set_npc_skill(npc->ai->component(),std::bit_cast<float>(nm.a));
-                    if(lan_net->host_console())lan_net->send_npc_message(nm.key,0x37,4,nm.a,0,0);
-                    std::cout<<": skill "<<npc->ai->component().skill_38<<" at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(nm.type==0x2d){   // 134lt18: the owner's 00151d30 node reached (path ids 5 / 6)
-                    // The second switch: cNetNPC_NodeReachedByLocalNpc 002d3ff0(npc, a): +208 = a, +1e8 = GetNode(a).
-                    npc->ai->remote_node_reached_002d3ff0(static_cast<std::int32_t>(nm.a));
-                    std::cout<<": cNetNPC_NodeReachedByLocalNpc 002d3ff0 node "<<static_cast<std::int32_t>(nm.a)<<" at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(nm.type==0x32){   // 134lt7: the follow (the owner's 001488f0 broadcast, a remote controller's 002d2d50)
-                    // The second switch: 0040c540(a), cNetNPC_NetFollow 002d2ca0(npc, it, (float)b, (float)c).
-                    std::optional<std::int32_t> id;
-                    if(npc_method_gobj(nm.a))id=std::bit_cast<std::int32_t>(nm.a); // original target GOBJ +c
-                    npc->ai->remote_follow_002d2ca0(actors.actor(npc->actor),id,std::bit_cast<float>(nm.b),std::bit_cast<float>(nm.c));
-                    std::cout<<": cNetNPC_NetFollow 002d2ca0 "<<(id?"follows actor id "+std::to_string(*id):std::string("stops (no target)"))
-                        <<" at frame "<<frame<<"\n";
-                    continue;
-                }
-                if(nm.type!=0x3b){
-                    char text[128];std::snprintf(text,sizeof text,"unhosted(0x002d63e0): cNetNPCMsgs type 0x%02x (%s switch) is not ported",
-                        int(nm.type),owner?"the owner's":"the remote controller's");
-                    throw std::runtime_error(text);
-                }
-                if(nm.b==0xffffffffU){std::cout<<": b -1, nothing at frame "<<frame<<"\n";continue;}
-                const auto source=npc_method_gobj(nm.b);
-                if(!source){std::cout<<": 0040c540 of b finds nothing at frame "<<frame<<"\n";continue;}
-                npc->ai->hear(actors.actor(npc->actor),static_cast<std::uint8_t>(nm.a&0xffU),*source,0.0F);
-                std::cout<<": the owner's AI heard cause "<<(nm.a&0xffU)<<" from GOBJ handle "<<*source<<" (Hear +d0) at frame "<<frame<<"\n";
-
-            }
+            for(const auto& nm:lan_net->take_remote_npc_messages())lan_dispatch_npc_method(nm,frame);
             // 134lt7: cDeactivateMsg from another console's DeactivateGlobal (00429190 -> cHuman_NetDeactivate 001b4970): the
             // NPC info part ran on the block; the play's part (cMan_UnDead, cTargetManager_RemoveGobj, cSKM_GOBJ_NetDeactivate,
             // the collision routine's release) is the actor's deactivation without the effect slots, as the generator
@@ -15501,26 +15488,14 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 std::cout<<line.str()<<": 004081e0 -> the virtual +100 of actor "<<*victim<<" (health now "
                     <<actors.actor(*victim).health().health_40<<") at frame "<<frame<<"\n";
             }
-            // The death actions the other consoles sent (003e4f70 -> 003c9350 transport 0): the actor's 001a92a0 runs
-            // 0018a950(code) at its next pump.
-            for(const auto& d:lan_net->take_remote_deaths()){
-                const auto actor=d.local_player?std::nullopt:lan_actor_of_key(d.key,false);
-                std::cout<<"LAN (132ln5h14c): death action 0x42 code "<<d.code<<" received for +c 0x"<<std::hex<<d.key<<std::dec;
-                if(!actor){
-                    std::cout<<": no actor of the key here (PORT-ONLY: dropped) at frame "<<frame<<"\n";
-                    continue;
-                }
-                actors.actor(*actor).queue_network_death(d.code);
-                lan_deaths_queued.push_back(*actor);
-                std::cout<<": queued to actor "<<*actor<<" (life state "<<int(actors.actor(*actor).life_state())<<") at frame "<<frame<<"\n";
-            }
             for(const auto key:lan_net->take_dropped_deaths())
                 std::cout<<"LAN (134lt15): death action 0x42 received for +c 0x"<<std::hex<<key<<std::dec
                          <<": 003fbb10 finds no NetMap object of the key (003e4f70 drops it) at frame "<<frame<<"\n";
         };
         const auto lan_path_message=[&](const lan::LanNetCore::RemoteNetPath& p,unsigned frame){
                 auto actor=lan_actor_of_key(p.object_key,false);
-                if(actor&&!lan_net->net_path_target_still_current(p,actors.incarnation(*actor)))actor.reset();
+                // The queue resolved the raw target's current ID after filtering;
+                // cHuman dispatches to its current controller, not a receipt epoch.
                 NpcFigure* figure=nullptr;
                 if(actor)for(auto& f:npcs)if(f.actor==*actor&&f.ai){figure=&f;break;}
                 bool taken=false;
@@ -15740,6 +15715,23 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 <<m.read(0x5721d0,1)<<", state 005724b0 = 0x"<<std::hex<<m.read(0x5724b0,1)<<std::dec<<"), "
                 <<(m.read(0x5721c0,1)?"0016a970 (team data 004ee620 = 0x":"00185840 / 003fa5d0 (team data 004ee620 = 0x")
                 <<std::hex<<m.read(0x4ee620)<<std::dec<<"), 00429d30; in the level\n";
+        }
+        struct NpcMethodBinding {
+            lan::LanNetCore* net=nullptr;
+            ~NpcMethodBinding(){if(net)net->set_npc_method_receiver({});}
+        } npc_method_binding;
+        if(lan_net){
+            // Load pump has joined. Replay its pending projection before accepting new foreground methods.
+            for(const auto& nm:lan_net->take_remote_npc_messages())
+                lan_dispatch_npc_method(nm,actors.frame_counter());
+            lan_net->set_npc_method_receiver([&](const lan::LanNetCore::RemoteNpcMessage& nm){
+                const auto actor=lan_actor_of_key(nm.key,false,true,nm.receiver_object);
+                if(!actor||std::none_of(npcs.begin(),npcs.end(),[&](const auto& n){return n.actor==*actor&&n.ai;}))
+                    return false; // new actor placement still happens in the existing frame projection
+                lan_dispatch_npc_method(nm,actors.frame_counter());
+                return true;
+            });
+            npc_method_binding.net=lan_net;
         }
         Sandbox state;state.vertex_light=textured;
         // Checkpoint 132win (port-only): the play draws into the session's game window (host_window.hpp). A run
@@ -17035,6 +17027,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             }
             return out;
         };
+        ScriptFrameClock native_callback_clock;
         while(running){
             MSG message{};
             while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){if(message.message==WM_QUIT){running=false;break;}
@@ -17077,6 +17070,16 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 std::cout<<"PORT-ONLY --test-level-end: 0012fa60(G, "<<int(kind)<<") at gameplay frame "<<frame<<"\n";
                 sim.request_level_end(kind);
                 test_level_end.reset();
+            }
+            // 00167da0: native callbacks precede network/world message dequeue.
+            // Sample once per network frame, including a paused game clock.
+            if(lan_net){
+                const auto delta=native_callback_clock.sample(gui_elapsed,
+                    gui_overlay_draw&&gui_overlay_draw->rt.g.b_bb7!=0);
+                lan_load_transaction([&]{
+                    lan_net->call(lan_net->memory(),0x3e9e30,
+                        {static_cast<std::uint32_t>(delta.real_ms),static_cast<std::uint32_t>(delta.game_ms)});
+                });
             }
             // PORT-ONLY LAN acceptance drivers (133lt1): the first present remote human is the target; their frames
             // count from the frame that human first appeared here (the joiner arrives whenever its front end does).
@@ -17145,9 +17148,9 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             // this thread (the PS2 interrupts it anywhere; the port's DME thread runs between frames).
             if(lan_net&&lan_net->level_loaded()){
                 try{
-                    // g_GameState / G+50: receive guards such as 002d7190 must see
-                    // the live game state before either timer-driven or frame-driven delivery.
+                    // Update receive guards and selection gates before network callbacks.
                     lan_net->memory().write(0x4ffba0,1,sim.game_end().state_50);
+                    play::sync_network_inventory_gates(*lan_net,actors,lan_remotes,lan_remote_play_tokens,combat_session.get());
                     const auto now=std::chrono::steady_clock::now();
                     if(lan_timer_at!=std::chrono::steady_clock::time_point{})
                         lan_net->advance_timer(std::chrono::duration<double,std::milli>(now-lan_timer_at).count());
@@ -17174,7 +17177,58 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         if(now!=sent){sent=now;
                             std::cout<<"LAN (134lt5): PathedGOBJ "<<id<<" NetPathedGobj +8 = "<<now<<" at frame "<<frame<<"\n";}
                     }
-                    lan_net->net_frame();
+                    lan_net->poll_network_frame();
+                    lan_place_remotes(frame);
+                    lan_backpacks(frame);
+                    lan_ai_notices(frame);
+                    // 00168fc4: dequeue before MSGLIB_NEXTFRAME reaches world/character updates.
+                    // Player and world entries now share insertion order and one active snapshot.
+                    if(sim.game_end().state_50==0xf||sim.game_end().state_50==0x13)lan_load_transaction([&]{
+                        std::function<bool(std::uint32_t)> filter;
+                        if(mission_host)filter=[&](std::uint32_t key){
+                            const auto block=lan_net->npc_block_address(key);
+                            return mission_host->deliver_actor_message_resolved("Message",[&,block]{
+                                auto& memory=lan_net->memory();
+                                const bool component=lan_net->call(memory,memory.read(memory.read(block)+0x14),{block})!=block;
+                                return std::pair{memory.read(block+0xc),component};
+                            });
+                        };
+                        const auto generator_delivery=[&](const lan::LanNetCore::GeneratorNotice& notice){
+                            if(!generator_world)throw std::runtime_error("Generator notice without generator world");
+                            const auto target=lan_net->generator_notice_target(notice);if(!target)return;
+                            play::deliver_queued_message(lan_net,[&]{
+                                if(!mission_host)return false;
+                                if(notice.data)return mission_host->deliver_generator_data_message(*target);
+                                return mission_host->deliver_generator_notice_resolved(*target,notice.kind,[&,notice]()->std::optional<std::uint32_t>{
+                                const auto subject=lan_net->generator_notice_subject(notice);if(!subject)return std::nullopt;
+                                std::optional<std::uint32_t> npc;
+                                if(*subject){
+                                    const auto found=std::find_if(spawned_npcs.begin(),spawned_npcs.end(),
+                                        [&](const auto& item){return item.second.c==*subject;});
+                                    if(found!=spawned_npcs.end())npc=found->second.id;
+                                    else {
+                                        for(const auto& [actor,figure]:lan_named_npcs)
+                                            if(npcs.at(figure).actor_id==*subject)npc=*subject;
+                                        if(!npc&&lan_net->has_npc(*subject))
+                                            throw std::runtime_error("GeneratorBase GetNPC: registered NPC lacks a script projection");
+                                    }
+                                }
+                                return npc;
+                                });
+                            },[&]{
+                                const auto native_target=lan_net->generator_native_target(notice);if(!native_target)return;
+                                if(notice.native_release)lan_net->generator_net_host().geninfo_43b190();
+                                if(notice.data){
+                                    auto* g=generator_world->find(*native_target);
+                                    if(!g)throw std::runtime_error("GeneratorData to a missing generator");
+                                    lan_net->apply_generator_data(*g,notice.kind,notice.value,sim.frame_counter());
+                                }
+                            });
+                        };
+                        lan_net->pump_world_messages([&](const auto& path){lan_path_message(path,frame);},filter,generator_delivery);
+                    });
+                    play::sync_network_frame_state(*lan_net,actors,lan_remotes,lan_remote_play_tokens,combat_session.get());
+                    lan_net->update_network_characters();
                     lan_print_log();
                     lan_place_remotes(frame);
                     // 133lt1 (port-only log): the record block byte +0 (the aim point flag: 00249490 sets it, 00249460 and
@@ -18569,6 +18623,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             }
                             o.zeus=&frontend_app->zeus_images();
                             if(lan_net)lan_load_transaction([&]{lan_net->clear_actor_messages();}); // 003c8c70
+                            if(ni_events)ni_events->clear_pending();
+                            local_generator_notices.clear();
                             unsigned popped=0;
                             while(gui::Widget* t=rt.top()){rt.pop(t);++popped;}   // 4147a0()+0x28: the canvas children, vt +68
                             unsigned closed=0;
@@ -19013,15 +19069,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         return s?std::optional<std::string>(std::string(*s)):std::nullopt;},false);
                     std::cout<<"Harness AddPDAQuip(\""<<q.name<<"\", \""<<q.text<<"\") at frame "<<frame<<" (--pda-quip, not a script call)\n";
                 }
-                const std::size_t ni_pending=ni_events?ni_events->take_pending():0;
-                // 0023f9a0 queues to the scene object's next message pump (transport 0).
-                // Drain after this frame's snapshot so neither roots nor children execute inline.
-                if(lan_net)for(const auto& shuttle:lan_net->take_ni_shuttles()){
-                    if(!ni_events)throw std::runtime_error("0023f9a0: NI shuttle without the scene event world");
-                    const bool queued=ni_events->receive_net_shuttle(shuttle.key,shuttle.mode);
-                    std::cout<<"LAN: NI shuttle 0023f9a0 object "<<shuttle.key<<" mode "<<shuttle.mode
-                             <<(queued?" queued":" absent (ignored)")<<" at frame "<<frame<<"\n";
-                }
                 for(const auto& [at,name]:debug_script_calls)if(at==frame){
                     if(!mission_host)throw std::runtime_error("--debug-script-call needs --mission-scripts");
                     std::cout<<"Harness call of "<<name<<" at frame "<<frame<<" (--debug-script-call, a port test entry)\n";
@@ -19120,24 +19167,11 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 // objects (003c9420 transport 0) are delivered by this frame's message pump (003c8de0).
                 OMEGA_ZONE_LAP(step_laps,"sim.sound");
                 const auto script_messages_begin=std::chrono::steady_clock::now();   // --profile: the message pump (003c8de0)
-                if(lan_net)lan_load_transaction([&]{
-                    std::function<bool(std::uint32_t)> filter;
-                    if(mission_host)filter=[&](std::uint32_t key){
-                        const auto block=lan_net->npc_block_address(key);
-                        const auto token=lan_net->shock_target_token(key);
-                        return mission_host->deliver_actor_base_message(key,[&]{
-                            if(lan_net->npc_block_address(key)!=block||lan_net->shock_target_token(key)!=token)
-                                throw std::runtime_error("Actor replaced during script-message filtering");
-                            auto& memory=lan_net->memory();
-                            return lan_net->call(memory,memory.read(memory.read(block)+0x14),{block})!=block;
-                        });
-                    };
-                    lan_net->pump_actor_messages([&](const auto& path){lan_path_message(path,frame);},filter);
-                });
+                const std::size_t ni_pending=ni_events?ni_events->take_pending():0;
                 const auto object_damage=blast_objects?blast_objects->take_object_damage():std::vector<BlastObjectDamageRecord>{};
-                if(ni_events&&ni_pending){
+                if(ni_events){
                     // The event objects' queued Play/Stop/Reset and NINotice messages (003c8de0) in this frame's pump.
-                    ni_events->deliver();
+                    if(ni_pending)ni_events->deliver();
                     for(const auto& n:ni_events->take_notices())
                         std::cout<<"NINotice "<<n.value_24<<" -> event object "<<n.object<<" at frame "<<frame
                             <<(n.handled?": script handler":": no script handler")<<"\n";
@@ -19545,6 +19579,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             +std::to_string(r.lift)+", not a lift: its receive is not hosted");
                         auto& lift=lift_world.at(r.lift);
                         std::cout<<"MSGGAME_MENU_CHOICE "<<r.row<<" -> lift "<<r.lift<<" at frame "<<frame<<" (00214aa0)\n";
+                        if(mission_host&&play::filter_queued_message(lan_net,[&]{
+                            return mission_host->deliver_menu_choice(r.lift,r.row,static_cast<Word>(r.actor));}))continue;
                         lift.receive_menu_choice(r.row,r.actor!=0);
                         drain_lift(r.lift,lift,false);
                     }
@@ -19553,7 +19589,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     const auto notices=std::move(lift_notices);lift_notices.clear();
                     const auto triggers=std::move(lift_triggers);lift_triggers.clear();
                     for(const auto& n:notices){
-                        const bool handled=mission_host->deliver_lift_notice(n.lift,n.elevator,n.action,n.data);
+                        const bool handled=play::filter_queued_message(lan_net,[&]{return mission_host->deliver_lift_notice(n.lift,n.elevator,n.action,n.data);});
                         auto& lift=lift_world.at(n.lift);
                         if(!handled){lift.receive_other();drain_lift(n.lift,lift,true);}
                         std::cout<<(n.elevator?"ElevatorNotice ":"PathedNotice ")<<n.action<<" ("<<n.data<<") -> lift "<<n.lift<<" at frame "<<frame
@@ -19562,7 +19598,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     for(const auto& t:triggers){
                         std::optional<Word> who;
                         if(t.clone.actor!=lift_player_key)who=static_cast<Word>(t.clone.actor);
-                        const bool handled=!t.filtered&&mission_host->deliver_trigger(t.lift,static_cast<Word>(t.clone.action),who);
+                        const bool handled=!t.filtered&&play::filter_queued_message(lan_net,[&]{return mission_host->deliver_trigger(t.lift,static_cast<Word>(t.clone.action),who);});
                         auto& lift=lift_world.at(t.lift);
                         std::cout<<"GOBJTriggerEventMsg "<<t.clone.action<<" (+28 "<<t.clone.word_28<<") -> lift "<<t.lift<<" at frame "<<frame;
                         if(handled){std::cout<<": script handler\n";continue;}
@@ -19607,7 +19643,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     for(const auto& [generator,enable,occupant]:queued){
                         const bool load_time=generator_load_links_left>0;
                         if(load_time)--generator_load_links_left;
-                        const bool handled=mission_host->deliver_generator_link_message(generator,enable);
+                        const bool handled=play::filter_queued_message(lan_net,[&]{return mission_host->deliver_generator_link_message(generator,enable);});
                         auto& s=*generator_world->find(generator);const int before=s.enabled_2c;
                         // 132ln5h11: 00221610 takes the message's +24: the load loop's
                         // DisableMsg carries -1 (001731d4). 132ln5h12: a box event's carries 003fb340 of the occupant's +c
@@ -19633,12 +19669,13 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                              +std::to_string(int(s.enabled_2c))+(generator_world->network_host?", +cc 0x"+hex_word(s.interest_cc):std::string()))<<"\n";
                     }
                 }
-                // Checkpoint 132vo2: the boxes' EnableMsg / DisableMsg to the SND: objects (no script: 00212ee0 binds none
-                // here), pumped in the same order: 00212c80's enable / disable branches play / stop the sound.
+                // The boxes' EnableMsg / DisableMsg to SND: objects. An empty per-object script name
+                // still permits generic handlers; 00210a30 filters before 00212c80 native play / stop.
                 // Checkpoint 132sx12: 00219070's triggers queued in the last pump go first (they were posted before this
                 // frame's box messages); 00212c80's trigger branch 00212cb4..00212d44.
                 if(sound_world)for(const auto key:std::exchange(sound_triggers,{})){
                     std::cout<<"GOBJTriggerEventMsg -> sound object "<<key<<" "<<sound_world->record(key).name<<" at frame "<<frame<<": 00212c80 trigger\n";
+                    if(mission_host&&play::filter_queued_message(lan_net,[&]{return mission_host->deliver_sound_message(key,std::nullopt);}))continue;
                     sound_world->message(key,SoundGobjWorld::Message::trigger_4f5440);
                 }
                 sound_triggers=std::exchange(sound_triggers_next,{});
@@ -19648,6 +19685,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         const auto& r=sound_world->record(key);
                         std::cout<<(enable?"EnableMsg":"DisableMsg")<<" -> sound object "<<key<<" "<<r.name<<" at frame "<<frame
                                  <<": 00212c80 "<<(enable?"play":"stop")<<"\n";
+                        if(mission_host&&play::filter_queued_message(lan_net,[&]{return mission_host->deliver_sound_message(key,enable);}))continue;
                         sound_world->message(key,enable?SoundGobjWorld::Message::enable_55d4b8:SoundGobjWorld::Message::disable_55d498);
                     }
                 }
@@ -19664,7 +19702,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         const bool load_time=gob_load_links_left>0;
                         if(load_time)--gob_load_links_left;
                         if(load_time&&enable)throw std::runtime_error("InteractGOBJ "+std::to_string(key)+": a load-time EnableMsg (00172ae0 sends only DisableMsgs)");
-                        const bool handled=mission_host->deliver_object_link_message(key,enable);
+                        const bool handled=play::filter_queued_message(lan_net,[&]{return mission_host->deliver_object_link_message(key,enable);});
                         const bool before_2c=mission_host->object_enabled_2c(key);
                         const bool before_2d=zone_tracker&&zone_tracker->present(key);
                         if(!handled)play::apply_unhandled_gob_link(key,enable,load_time,population,*mission_host,
@@ -19679,22 +19717,15 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 // Checkpoint 132bp: the CrateInteractMsgs the pickup menu sent last frame. The script handler is selected
                 // first (003c8de0); unhandled, the backpack receiver 00254600 passes it to 003cea10, whose 003caca0 walks
                 // the crate's +20 child list (empty: 00257f30 leaves +20 = 0, +24 = +28 = bp + 24).
-                if(mission_host&&combat_session&&!received_backpack_notices.empty()){
-                    const auto queued=std::move(received_backpack_notices);received_backpack_notices.clear();
-                    for(const auto& [index,n]:queued){
-                        const auto who=play::backpack_notice_who_id(n.who_key,lan_net->local_player_key(),
-                            mission_host->objects().player,lan_actor_of_key,spawned_npcs,lan_remotes,npcs);
-                        play::deliver_received_backpack_notice(*mission_host,*combat_session,*lan_net,index,n,who,frame,std::cout);
-                    }
-                }
                 if(mission_host&&combat_session&&!crate_msgs.empty()){
                     const auto queued=std::move(crate_msgs);crate_msgs.clear();
                     for(const auto& m:queued){
                         const auto& b=combat_session->backpacks().at(m.backpack);
+                        if(!play::backpack_notice_target_live(b))continue;
                         const auto id=b.object.word(0xc);
-                        const bool handled=mission_host->deliver_crate_interact(id,m.taken,m.given,
-                            m.who?std::optional<Word>(static_cast<Word>(combat_ids.at(*m.who))):std::nullopt);   // 132pw1: Who = the partner
-                        if(!handled&&(b.object.word(0x20)!=0||b.object.word(0x24)!=m.address+0x24))
+                        const bool handled=play::filter_queued_message(lan_net,[&]{return mission_host->deliver_crate_interact(id,m.taken,m.given,
+                            m.who?std::optional<Word>(static_cast<Word>(combat_ids.at(*m.who))):std::nullopt);});   // 132pw1: Who = the partner
+                        if(!handled&&play::backpack_notice_has_children(b))
                             throw std::runtime_error("CrateInteractMsg: 003caca0 over a non-empty +20 child list is not ported");
                         std::cout<<"CrateInteractMsg (flags "<<int(m.flags_20)<<") taken "<<m.taken<<" given "<<m.given<<" -> crate "<<id<<" at frame "
                             <<frame<<(handled?": script handler":": no script handler (00254600 -> 003cea10 -> 003caca0: empty +20 child list)")<<"\n";
@@ -19707,48 +19738,23 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     const auto queued=std::move(inventory_msgs);inventory_msgs.clear();
                     for(const auto& m:queued){
                         const auto& b=combat_session->backpacks().at(m.backpack);
-                        if(b.destroyed)
-                            throw std::runtime_error("InventoryMsg: 003c8de0 to a backpack destroyed after the send (the queue keeps the raw receiver pointer)");
+                        if(!play::backpack_notice_target_live(b))continue;
                         const auto id=b.object.word(0xc);
-                        const bool handled=mission_host->deliver_inventory(id,m.item,m.count);
-                        if(!handled&&(b.object.word(0x20)!=0||b.object.word(0x24)!=m.address+0x24))
+                        const bool handled=play::filter_queued_message(lan_net,[&]{return mission_host->deliver_inventory(id,m.item,m.count);});
+                        if(!handled&&play::backpack_notice_has_children(b))
                             throw std::runtime_error("InventoryMsg: 003caca0 over a non-empty +20 child list is not ported");
                         std::cout<<"InventoryMsg item "<<m.item<<" count "<<m.count<<" -> backpack "<<id<<" at frame "<<frame
                             <<(handled?": script handler":": no script handler (00254600 -> 003cea10 -> 003caca0: empty +20 child list)")<<"\n";
                     }
                 }
-                // The SpawnedNPCMsg copies the generators' prelogic queued last frame (after the pathed objects'
-                // notices in the queue 005435c0). GetNPC 0021d060 (spawned_npc_msg.hpp) over the copy: +24 the
-                // actor, its +58 the AI component (00144dc0) whose vtable 004d9380 has +0x54 = 0012f370 (v0 = 0,
-                // not a player), so the component; GetNPC reads only, so its answer is taken at delivery.
-                if(mission_host&&!spawned_npc_msgs.empty()){
-                    const auto queued=std::move(spawned_npc_msgs);spawned_npc_msgs.clear();
-                    for(const auto& [generator,actor]:queued){
-                        constexpr std::uint32_t arguments=0x100000,message=0x100100,actor_block=0x200000,component=0x300000,
-                            ai_vtable=0x004d9380,is_player=0x0012f370;
-                        SpawnedActorMemory memory;
-                        memory.write(arguments,4,message);memory.write(message+0x24,4,actor_block);
-                        memory.write(actor_block+0x58,4,component);memory.write(component,4,ai_vtable);memory.write(ai_vtable+0x54,4,is_player);
-                        const auto got=spawned_npc_msg_get_npc(memory,arguments,
-                            [](SpawnedActorMemory&,std::uint32_t target,std::uint32_t)->std::uint64_t{
-                                if(target!=is_player)throw std::runtime_error("GetNPC: an AI component virtual +0x54 other than 0012f370");
-                                return 0;   // 0012f370: jr ra / move v0, zero
-                            });
-                        if(got!=component)throw std::runtime_error("GetNPC: the spawned NPC's component was not answered");
-                        const auto& spawned=spawned_npcs.at(actor);
-                        const bool handled=mission_host->deliver_spawned_npc(generator,spawned.id);
-                        std::cout<<"SpawnedNPCMsg -> "<<generator<<" (GetNPC: NPC 0x"<<std::hex<<spawned.id<<std::dec<<") at frame "<<frame
-                            <<(handled?": script handler":": no script handler (the generator's receiver 00221610 has no effect)")<<"\n";
-                    }
-                }
-                if(mission_host&&!despawned_npc_msgs.empty()){
-                    // Checkpoint 132fx1: 00220bb0's DespawnedNPCMsgs (00221610 ignores the key 004a4a88: scripts only).
-                    const auto queued=std::move(despawned_npc_msgs);despawned_npc_msgs.clear();
-                    for(const auto& [generator,actor]:queued){
-                        const auto& spawned=spawned_npcs.at(actor);
-                        const bool handled=mission_host->deliver_despawned_npc(generator,spawned.id);
-                        std::cout<<"DespawnedNPCMsg -> "<<generator<<" (NPC 0x"<<std::hex<<spawned.id<<std::dec<<") at frame "<<frame
-                            <<(handled?": script handler":": no script handler")<<"\n";
+                // SP local generator notices retain lazy GetNPC; network notices use the shared pump above.
+                if(!local_generator_notices.empty()){
+                    const auto queued=std::move(local_generator_notices);local_generator_notices.clear();
+                    for(const auto& notice:queued){
+                        const bool handled=mission_host&&mission_host->deliver_generator_notice_resolved(notice.generator,notice.kind,
+                            [&,actor=notice.actor]()->std::optional<std::uint32_t>{return spawned_npcs.at(actor).id;});
+                        std::cout<<(notice.kind==1?"SpawnedNPCMsg":"DespawnedNPCMsg")<<" -> "<<notice.generator
+                            <<" (actor slot "<<notice.actor<<") at frame "<<frame<<(handled?": script handler":": no script handler")<<"\n";
                     }
                 }
                 if(prof)prof->add(FrameProfile::script,std::chrono::duration<double>(std::chrono::steady_clock::now()-script_messages_begin).count());
@@ -22848,7 +22854,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         if(found==spawned_npcs.end()||found->second.c!=n.id)
                             throw std::runtime_error("00220c14: Generator "+std::to_string(g.id)+"'s +90 handle no longer resolves (the original calls virtual +60 through null)");
                         actors.deactivate(n.actor);
-                        despawned_npc_msgs.emplace_back(g.id,n.actor);
+                        if(lan_net)lan_net->send_generator_despawn_notice(g.id,found->second.c);
+                        else local_generator_notices.push_back({g.id,n.actor,2});
                         std::cout<<"Generator "<<g.id<<" deactivated immediately (00220bb0) at frame "<<frame<<": NPC 0x"<<std::hex<<found->second.id<<std::dec
                                  <<" (actor "<<n.actor<<") +60(1), DespawnedNPCMsg queued\n";
                     });

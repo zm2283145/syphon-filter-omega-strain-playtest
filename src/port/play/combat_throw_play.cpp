@@ -642,8 +642,8 @@ struct CombatThrows::Impl final:AreaWorld {
         h.key_of=[this](std::uint64_t o){return static_cast<std::uint32_t>(actor_gobj_id(index(o)));};
         h.start_sound=[this,a](std::string_view name){frame.effect_calls.push_back({a,"fire_sound:"+std::string(name)});};
         h.stop_sound=[this,a](std::string_view name){frame.effect_calls.push_back({a,"fire_sound_stop:"+std::string(name)});};
-        h.networked=[]{return false;};
-        h.replicate=[](std::uint32_t,std::uint32_t){fail("the ignition's replication 004e0180 (*005721c8) is not hosted");};
+        h.networked=[this]{return bool(c.net_ignition);};
+        h.replicate=[this,a,source](std::uint32_t,std::uint32_t burning){c.net_ignition(a,source,burning);};
         ignite_actor(st,on,source,a3,t0,f12,h);
         actor.set_burning_326a(st.burning_326a!=0);
         frame.ignitions.push_back({a,st});
@@ -997,6 +997,7 @@ struct CombatThrows::Impl final:AreaWorld {
     }
     void receive_taser(std::size_t a,std::uint8_t mode,std::uint64_t target,bool aim_view,
                        std::int32_t subtarget,const RootVector& point){
+        if(mode>2)return; // 0027bb70 consumes unknown modes without touching the held object.
         auto& obj=taser_object(a);
         const auto ctx=taser_context(a,obj);
         auto h=taser_host(a);
@@ -1169,6 +1170,7 @@ struct CombatThrows::Impl final:AreaWorld {
         };
         // 00141d94..00141de0: cOutOfAmmoMsg (004ea150, +24 the thrown item)
         // to the player controller, transport 0: the actor's queue.
+        h.inventory_multiplayer=[this]{return s.combat->multiplayer();};
         h.enqueue_inventory_empty=[this,a](std::uint64_t,std::int32_t item,const ActorAnimationReceiverState&){
             aw().actor(a).queue_out_of_ammo(item);};
         // 00142d08..00142d78: MSGGAME_PLAYSND from descriptor 004f1950 at the
@@ -1434,6 +1436,9 @@ void CombatThrows::receive_shock(std::size_t actor,std::uint8_t lethal,float dur
     if(actor>=m.stuns.size())fail("cNetShockMsg 00184f90: target actor outside the human world");
     start_actor_stun(m.stuns[actor],lethal,0,duration,value,m.stun_host(actor));
 }
+void CombatThrows::receive_ignition(std::size_t actor,std::uint64_t source,std::uint32_t burning){
+    impl_->ignite(actor,burning!=0,source,0,1,-1.0F);
+}
 void CombatThrows::add_level_fire_zone(const FireZone& zone){
     auto& m=*impl_;
     const auto key=zone.key_0c;
@@ -1477,6 +1482,12 @@ bool CombatThrows::actor_fire_zone(std::uint64_t key) const{
 CombatThrowFrame CombatThrows::take_frame(){auto out=std::move(impl_->frame);impl_->frame=CombatThrowFrame{};return out;}
 const ThrowWorld& CombatThrows::world() const{return *impl_->world;}
 const SecondaryPlayback& CombatThrows::playback(std::size_t actor) const{return impl_->playbacks.at(actor);}
+void CombatThrows::receive_sensory_action(std::size_t actor,std::uint32_t action,float amount){
+    const auto object=impl_->aw().actor(actor).handle();
+    if(action==0x45)impl_->blind(object,amount);
+    else if(action==0x46)impl_->flash(object,amount);
+    else fail("unsupported received sensory action");
+}
 const ActorSenses& CombatThrows::senses(std::size_t actor) const{return impl_->senses.at(actor);}
 const ActorStunState& CombatThrows::stun(std::size_t actor) const{return impl_->stuns.at(actor);}
 const ActorEffectSlotState& CombatThrows::effect_slots(std::size_t actor) const{return impl_->effects.at(actor);}

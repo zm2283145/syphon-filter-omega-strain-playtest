@@ -64,9 +64,12 @@ struct ActorDeathActor {
     std::uint64_t receiver{};            // token receiver (the actor)
 };
 struct ActorDeathHost {
+    std::function<void(std::uint8_t)> physical_shape;
+    std::function<void(std::uint8_t)> physical_reset;
     std::function<std::uint32_t()> random;                      // 00127dd0
     std::function<void(std::int32_t line)> voice;               // 0018c770(actor, line): the player's voice line 8/9
     std::function<void(std::int32_t action)> self_action;       // action 0x24 kind 0, transport 1
+    std::function<void(std::int32_t)> network_death;              // 0018aaf0: multiplayer +3590 and quiet SetHitpoints
     std::function<void()> pop_world_object;                     // 00131240(004ffb50), player +326b
     std::function<ActorLandingPoseInput()> landing_pose_input;  // read when 0019e9a0 runs
     std::function<void(std::size_t channel,float value)> set_channel;                      // 0018d0f0

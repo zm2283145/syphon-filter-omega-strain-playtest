@@ -26,8 +26,8 @@ struct ObjectEffect {
     MotionEvent event;
 };
 
-// Solo deferred-delivery adapter. Caller supplies script interception explicitly;
-// this does not discover live bindings, simulate multiplayer, or move linked actors.
+// Deferred-delivery adapter. Caller supplies script interception and session
+// authority explicitly; this does not discover bindings or move linked actors.
 class PathWorld {
 public:
     using Filter = std::function<bool(std::uint32_t, const ObjectMessage&)>;
@@ -37,6 +37,8 @@ public:
     const PathMotion& motion(std::uint32_t id) const;
     PathMotion* find_motion(std::uint32_t id);
     void set_filter(Filter filter);
+    // 003c8de0: unset means single player; query returns false on a network joiner.
+    void set_filter_authority(std::function<bool()> authority);
     void send(std::uint32_t id, ObjectMessage message);
     void script_trigger(std::uint32_t id);
     // 00219070 taking a trigger its script filter declined, delivered by the caller (a type-8 box's Triangle
@@ -63,6 +65,7 @@ private:
     std::vector<Envelope> pending_;
     std::vector<ObjectEffect> effects_;
     Filter filter_;
+    std::function<bool()> filter_authority_;
     std::size_t queue_limit_;
     std::uint64_t next_generation_{1};
     bool pumping_{}, failed_{};

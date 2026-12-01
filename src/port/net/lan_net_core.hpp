@@ -82,6 +82,8 @@
 #include <thread>
 #include <vector>
 
+namespace omega { struct WeaponInventory; }
+
 namespace omega::lan {
 
 class LanNetCore final : public LevelLoadHost {
@@ -115,6 +117,11 @@ public:
     // frame in every state but the level load: 00472080 and the DME update 00429d30 on this thread, then the lobby
     // keep-alive 002ca580), then 003fbec0 (states 0xf / 0x13 with 005721c8 set).
     void net_frame();
+    // Explicit phases for the play's original receive -> message pump -> character
+    // traversal ordering. Polling never synthesizes character/controller updates.
+    // net_frame remains the combined adapter for callers without a gameplay pump.
+    void poll_network_frame();
+    void update_network_characters();
     // Retail 00134640 stops its cleanup update thread at teardown tail;
     // frontend InitGui starts the lobby's DME thread again with MP off.
     // Call once per GUI
@@ -226,11 +233,16 @@ public:
         std::array<float, 16> matrix{};
         std::int32_t health = 0;
         std::optional<AgentPacking> packing;
+        std::array<std::int16_t,6> items{-1,-1,-1,-1,-1,-1}; // immutable creation packet order
     };
     std::vector<RemoteHuman> take_remote_humans();
     std::uint32_t remote_humans_created() const { return remote_created_; }
     // 132ln5h6: the level's part cache 0055dda0 (the static registrations of the level load: COMMON MORPH.HOG,
     // the mission's NPCTEX.HOG and NPCSKM.HOG), which 004073c0 / 00406ec0 index; it must outlive this LanNetCore.
+    void set_weapon_slot_resolver(std::function<std::uint8_t(std::int32_t)> resolve) { weapon_slot_resolver_=std::move(resolve); }
+    struct WeaponAmmoGrant { std::int32_t clip{},spare{}; };
+    void set_weapon_ammo_resolver(std::function<WeaponAmmoGrant(std::int32_t,std::optional<std::uint8_t>)> resolve){weapon_ammo_resolver_=std::move(resolve);}
+
     void set_part_cache(const AgentPartCache* cache) { part_cache_ = cache; }
     // 132ln5h6: the play's player's appearance block (the human's +0xa0, which 00185a30 gives 002c72a0).
     void set_local_packing(const AgentPacking& packing);
@@ -259,6 +271,10 @@ public:
         std::uint32_t ground = 0;              // +0x58's object id (003e4520: a ground-relative record), else 0
     };
     std::vector<RemoteMove> take_remote_moves();
+    // 00188d80 virtual +c0, selector -1; provider must verify the native incarnation.
+    void set_remote_target_position(std::function<std::optional<std::array<float,4>>(std::uint32_t,std::uint64_t)> f) {
+        remote_target_position_=std::move(f);
+    }
     std::uint32_t moves_sent() const { return moves_sent_; }
     std::uint32_t moves_received() const { return moves_received_; }
     // 132ln5g: a remote human 001b2e90 removed after its client left (00429920 set 0x00572418[client]): the human's
@@ -274,6 +290,12 @@ public:
         bool backpacks_00257040 = false;
     };
     std::vector<RemoteLeft> take_remote_left();
+    // Native DeleteNow boundary for synthetic remote figures. The host owns
+    // actor/script destruction; the original callback list owns timer lifetime.
+    void set_remote_delete_host(std::function<void(std::uint32_t,std::uint64_t)> host);
+    // Scene unwind: cancel its pending native timer records before dropping captures.
+    void detach_remote_delete_host();
+
     // 132ln5h: an actor action 002d83c0 / 002d7ed0 / 002d7d10 sent a remote human (003c9420(msg, human, transport)):
     // the message's +0x24 action, byte +0x28 kind, +0x2c, +0x30 (an object: a LAN id), +0x34, byte +0x38, the point
     // (kind 4: +0x30..+0x3c; kind 0xb: +0x40..+0x4c) and +0x50.
@@ -287,14 +309,23 @@ public:
         std::uint8_t byte_38 = 0;
         std::array<float, 4> point{};
         float power_50 = 0;
+        std::uint64_t target_token{};
     };
     std::vector<RemoteAction> take_remote_actions();
     // 003ff140: category-2 ID 41, the base cCharActionMsg. Queued locally
     // (003c9350 transport 0), even when its received header specifies otherwise.
+    struct QueuedActorTarget {
+        std::uint64_t target_token{};
+        std::uint64_t target_generation{},actor_incarnation{};
+        std::uint32_t target_object{},packet_key{};
+        std::uint32_t key = 0;
+    };
     struct RemoteBasicAction {
         std::uint32_t key = 0;
         std::uint16_t origin = 0;
         std::uint8_t action = 0, kind = 0;
+        std::uint64_t target_token = 0;
+        QueuedActorTarget recipient;
     };
     std::vector<RemoteBasicAction> take_basic_actions();
 
@@ -302,29 +333,42 @@ public:
     // callbacks queue these to the NetMap object's actor at transport 0.
     struct RemoteTypedAction {
         std::uint32_t key = 0;
+        std::uint32_t stamp = 0;
+        std::uint64_t target_token = 0;
         std::uint16_t origin = 0;
         std::uint32_t vtable = 0;
         std::uint8_t action = 0, kind = 0;
         // Native message words +2c..+5c. Keep the bits so payload floats,
         // object IDs, and nested InteractParams survive the receive boundary.
         std::array<std::uint32_t, 13> words{};
+        QueuedActorTarget recipient;
     };
     std::vector<RemoteTypedAction> take_typed_actions();
+    void send_ignition(std::uint32_t target_key, std::uint32_t source_key, std::uint32_t burning);
     // 003e67c0 / 003e6690: category-2 character actions, sent to every client.
     // The caller performs the local action separately.
     void send_object_action(std::uint32_t target_key, std::uint32_t action, std::uint32_t object_id,
                             std::int32_t anchor, float scalar, bool flag);
     // True for a remote-owned or unmapped target; the caller skips local delivery.
     bool send_cancel_action(std::uint32_t target_key, std::int32_t count);
-    struct RemoteWeaponMessage {
+    struct RemoteWeaponMessage : QueuedActorTarget {
         std::uint16_t origin = 0;
-        std::uint32_t key = 0;
         std::int8_t op = 0;
         std::uint32_t word_30 = 0;
         std::uint8_t slot = 0;
         std::int32_t value = 0;
     };
+    void set_queued_actor_binding(std::function<std::uint64_t(std::uint32_t)> bind){queued_actor_binding_=std::move(bind);}
+    bool queued_actor_admitted(const QueuedActorTarget& message) const;
+    std::optional<bool> queued_actor_script_component(const QueuedActorTarget& message);
+    std::pair<std::uint32_t,bool> queued_actor_script_projection(const QueuedActorTarget& message);
+    std::optional<std::uint32_t> queued_actor_native_key(const QueuedActorTarget& message) const;
+    bool set_queued_respawn_state(const QueuedActorTarget& target,std::uint32_t stamp,float health,bool killed,std::uint8_t gate);
+    bool set_inventory_delivery_snapshot(const RemoteWeaponMessage& message,const WeaponInventory& inventory);
+    bool queued_actor_target_current(const QueuedActorTarget& message,std::uint64_t actor_incarnation);
     void send_weapon_message(std::uint32_t key, std::uint8_t op, std::uint8_t slot, std::int32_t value);
+    // Legacy consumption applies raw inventory copies here. Ordered lifecycle
+    // consumers publish their gameplay snapshot after delivery instead.
     std::vector<RemoteWeaponMessage> take_weapon_messages();
     std::uint32_t weapon_messages_sent() const { return weapon_messages_sent_; }
     std::uint32_t weapon_messages_received() const { return weapon_messages_received_; }
@@ -332,18 +376,32 @@ public:
     // 132ln5h: the aim update 002d83c0 gave the remote human's controller (virtual +0x60 = 0022f5b0(this, target,
     // item, -1); the controller's skill +0x38 is 1.0 (00230240)): the target as a LAN id.
     struct RemoteAim {
+        std::uint64_t target_token{};
         std::uint32_t key = 0;
         std::uint32_t human = 0;
         std::uint32_t target = 0;
         std::int32_t item = -1;
         std::int32_t subtarget = -1;
     };
+    // One controller update, replayed after earlier incarnation-bound gameplay events.
+    // Original raw execution still consumes the shot counter exactly once.
+    struct RemoteControllerUpdate {
+        std::uint64_t target_token{};
+        std::uint32_t key{},target{0xffffffffU};
+        bool has_block{},has_counters{},point_mode{},lock{},fire{};
+        std::int32_t subtarget{-1};
+        std::uint8_t lower_invalid{},lower_unlocked{};
+        std::array<float,4> point{};
+    };
     std::vector<RemoteAim> take_remote_aims();
     // 132ln5h: 001439b0(inventory, item) from 002c6b70 or 002d83c0: the remote human holds `item` (-1: nothing).
+    // Selection attempt: the live handler decides success at ordered delivery.
     struct RemoteWeapon {
+        std::uint64_t target_token{};
         std::uint32_t key = 0;
         std::uint32_t human = 0;
         std::int32_t item = -1;
+        bool compare_at_delivery = false; // 001b2d20 / 002d83c0 skip when already held
     };
     std::vector<RemoteWeapon> take_remote_weapons();
     // 132ln5h4 (research/NET_INLEVEL.md 4.15): the animation fields of a remote human after its network section
@@ -366,6 +424,8 @@ public:
     // 132ln5h4: the play's view of a remote human's figure before net_frame(): its health (the human's +0x40, which
     // the section compares with the block's +0x38) and the killed byte +0x33a5. Unknown keys are ignored.
     void set_remote_state(std::uint32_t key, float health_40, bool killed_33a5);
+    // Native actor mirror after message delivery, before 001b1710; does not modify received record blocks.
+    bool set_remote_actor_state(std::uint32_t key, std::uint64_t token, float health, bool killed, std::uint8_t gate);
     // 132ln5h4: the local player's animation fields before net_frame(): +0x3248, +0x3204 (bit 0x10: 0019a6b0's
     // pending crouch), +0x31b3 / +0x31b4 / +0x31b5, the physical +0x12 (0: block +0x50 bit 0x40), the flashlight
     // (+0x33ec's byte) and +0x33a5. PORT-ONLY: their writers into the network block (block +0x50 / +0x51; the
@@ -377,6 +437,18 @@ public:
     // 132ln5h: the local player's inventory (00185a30 sends its items; 002493c0 the held one): the six slots' items
     // (-1: empty) and the held slot (6: nothing).
     void set_local_inventory(const std::array<std::int32_t, 6>& items, std::uint8_t held_slot);
+    struct InventorySwitchState {
+        std::uint8_t busy{};
+        bool reloading{},taser_active{};
+        std::array<std::int32_t,2> burst{};
+    };
+    // Refresh only live selection gates before pumping packets. Never overwrite pending slot/ammo changes.
+    // Frame-boundary refresh; false while receive effects await consumption.
+    bool set_local_inventory_snapshot(const WeaponInventory& inventory);
+    bool set_remote_inventory_snapshot(std::uint32_t key,std::uint64_t token,const WeaponInventory& inventory);
+    void set_local_inventory_switch_state(const InventorySwitchState& state);
+    bool set_remote_inventory_switch_state(std::uint32_t key,std::uint64_t token,const InventorySwitchState& state);
+
     // 132ln5h: the local player's record writes (the play's PlayerTargetingHost::record, the shot, the switch), on
     // the local player's network block (+0x3584) with the native writers: a lock 002494e0 + 00249420(1) (the locked
     // object as a LAN id), the lowered aim 00249420(0), an aim point 00249490, a shot 00249530, the held weapon
@@ -429,6 +501,7 @@ public:
     };
     using NamedNpcReceiver = std::function<bool(const RemoteNamedNpc&)>;
     void mirror_named_npc(const NamedNpcSnapshot& npc);
+    void queue_named_npc_death_setup(std::uint32_t key,std::uint8_t code);
     void set_named_npc_receiver(NamedNpcReceiver receiver) { named_npc_receiver_ = std::move(receiver); }
     std::uint32_t named_npcs_sent() const { return named_npcs_sent_; }
     std::uint32_t named_npcs_received() const { return named_npcs_received_; }
@@ -447,8 +520,11 @@ public:
     struct RemoteBackpackScriptNotice {
         std::uint16_t origin{};
         std::uint32_t timestamp{}, target_key{}, who_key{};
+        std::uint32_t target_object{}; // combat-owned address captured at receipt, not a core memory pointer
+        std::uint64_t queue_order{}; // reserved at receipt for the shared transport-0 pump
         std::uint64_t target_token{};
         std::uint64_t who_token{}, who_gobj_generation{};
+        std::uint32_t who_remote_object{}; // remote human pointer captured before queueing
         std::int32_t a{}, b{};
         std::uint8_t inner_id{}; // 17 crate, 18 inventory
         bool target_present{};   // 002822f0 resolved the target at receipt
@@ -596,8 +672,10 @@ public:
         std::uint16_t origin{};
         std::uint32_t timestamp{}, target_key{};
         std::uint8_t value{};
+        std::uint32_t target_object{};
     };
     void send_goggles(std::uint32_t target_key, std::uint8_t value);
+    void send_goggles_target(std::uint32_t target_object, std::uint8_t value);
     std::vector<RemoteGoggles> take_goggles();
     // 002100c0 / 0020ffd0: generic ID 12 carries a 32-bit atmospheric preset
     // enum. Its receiver ignores the envelope's target GOBJ.
@@ -648,8 +726,10 @@ public:
     struct RemoteHumanFlag {
         std::uint32_t target_key{};
         std::uint8_t selector{}, value{};
+        std::uint32_t target_object{};
     };
     void send_human_flag(std::uint32_t target_key, std::uint8_t selector, std::uint8_t value);
+    void send_human_flag_target(std::uint32_t target_object, std::uint8_t selector, std::uint8_t value);
     std::vector<RemoteHumanFlag> take_human_flags();
     // 00184f90 / 001ba980: cNetShockMsg, generic ID 8. The header names
     // the shocked human, the body is lethal byte, duration and value floats.
@@ -662,11 +742,14 @@ public:
         // plus the play actor when one already exists at callback time.
         std::uint64_t target_token{}, actor_incarnation{};
         bool remote_human{};  // receipt-time type; survives later removal
+        std::uint32_t target_object{};
     };
     void send_shock(std::uint32_t target_key,std::uint8_t lethal,float duration,float value);
+    void send_shock_target(std::uint32_t target_object,std::uint8_t lethal,float duration,float value);
     std::vector<RemoteShock> take_shocks();
     std::uint64_t shock_target_token(std::uint32_t key) const;
     std::uint64_t remote_human_token(std::uint32_t key) const;
+    std::optional<bool> remote_human_script_component(std::uint32_t key,std::uint64_t token) const;
     bool human_target_still_current(std::uint32_t key,std::uint64_t token,
                                     std::uint64_t receipt_actor,std::uint64_t current_actor) const;
     bool shock_target_still_current(const RemoteShock& message,std::uint64_t actor_incarnation) const;
@@ -682,8 +765,11 @@ public:
         std::array<float,3> point{};
         std::uint64_t owner_token{}, owner_actor_incarnation{};
         bool remote_human{};
+        std::uint32_t owner_object{};
     };
     void send_star_throw(std::uint32_t owner_key,std::uint32_t target_id,
+                         const std::array<float,3>& point);
+    void send_star_throw_target(std::uint32_t owner_object,std::uint32_t target_id,
                          const std::array<float,3>& point);
     std::vector<RemoteStarThrow> take_star_throws();
     struct RemoteMeleeAttack {
@@ -693,8 +779,10 @@ public:
         std::uint64_t owner_token{}, owner_actor_incarnation{};
         std::uint64_t target_human_token{}, target_actor_incarnation{}, target_gobj_generation{};
         bool remote_human{}, target_remote_human{};
+        std::uint32_t owner_object{}, target_object{};
     };
     void send_melee_attack(std::uint32_t owner_key,std::uint32_t target_key,bool takedown);
+    void send_melee_attack_target(std::uint32_t owner_object,std::uint32_t target_key,bool takedown);
     std::vector<RemoteMeleeAttack> take_melee_attacks();
     // 00185410 / 00185630: kind-8 owner-directed generic ID 7. The single
     // packed byte is undefined by the native sender and ignored on receipt.
@@ -703,8 +791,10 @@ public:
         std::uint32_t timestamp{}, target_key{};
         std::uint64_t target_token{}, actor_incarnation{};
         bool remote_human{};
+        std::uint32_t target_object{};
     };
     void send_force_holster(std::uint32_t target_key);
+    void send_force_holster_target(std::uint32_t target_object);
     std::vector<RemoteForceHolster> take_force_holsters();
     // 00175980 / 002101d0: remote Player controller's signed +1b8 value.
     // The native kind-8 send is owner-directed with ctor flags zero; only a
@@ -714,11 +804,13 @@ public:
         std::uint32_t timestamp{}, target_key{};
         std::int32_t count{};
         std::uint64_t target_token{}, actor_incarnation{};
+        QueuedActorTarget recipient;
     };
     void send_player_max_active_npc_count(std::uint32_t target_key,std::int32_t count);
+    void send_player_max_active_npc_count_target(std::uint32_t target_object,std::int32_t count);
     std::vector<RemotePlayerMaxActiveNpcCount> take_player_max_active_npc_counts();
     // 0022f210: the generic envelope's GOBJ is resolved before the one-byte
-    // TimerExpiredMsg is queued. The binding is rechecked before script delivery.
+    // TimerExpiredMsg is queued. Delivery reprojects the captured raw object.
     struct TimerExpiredBinding {
         std::uint32_t script_id{};
         std::uint64_t generation{}, actor_incarnation{};
@@ -727,10 +819,13 @@ public:
     struct RemoteTimerExpired {
         std::uint16_t origin{};
         std::uint32_t timestamp{}, target_key{};
-        std::uint8_t value{};
+        std::int32_t value{};
         TimerExpiredBinding target{};
         std::uint64_t remote_human_token{};
+        QueuedActorTarget recipient{};
+        std::uint32_t receipt_clock{};
     };
+    void deliver_timer_expired_native(const RemoteTimerExpired& expiry);
     void set_timer_expired_binding(std::function<std::optional<TimerExpiredBinding>(std::uint32_t)> bind) {
         timer_expired_binding_ = std::move(bind);
     }
@@ -744,8 +839,10 @@ public:
         std::uint32_t timestamp{}, target_key{};
         bool enabled{};
         std::uint64_t target_token{}, actor_incarnation{}, remote_human_token{};
+        std::uint32_t target_object{};
     };
     void send_super_jump(std::uint32_t target_key,bool enabled);
+    void send_super_jump_target(std::uint32_t target_object,bool enabled);
     std::vector<RemoteSuperJump> take_super_jumps();
     // 00283da0/002838b0: ordered generic IDs 24/25. ID24 envelope targets
     // a body NIE; ID25 envelope targets the tank's own +c NetMap ID.
@@ -783,6 +880,7 @@ public:
         std::uint64_t owner_token{},owner_actor_incarnation{};
         std::uint64_t target_human_token{},target_actor_incarnation{},target_gobj_generation{};
         bool remote_human{},target_remote_human{};
+        std::uint32_t owner_object{}, target_object{};
     };
     // 0027c070 resolves the envelope human now, but keeps the inner throw
     // target as a raw ID for the later animation trigger.
@@ -793,15 +891,63 @@ public:
         float arc{};
         std::uint64_t owner_token{},owner_actor_incarnation{};
         bool remote_human{};
+        std::uint32_t owner_object{};
     };
     // Native DME callbacks create/leave humans and apply generic IDs 4, 5,
     // 8, 13, 14, 15, 20, 21 and 28 in packet order. The play consumes this stream before later
     // actor work; other message families have separate queues.
+    struct RemotePlayerMessage {
+        std::uint16_t origin{};
+        bool respawn{};               // false: NotifyCheckpoint
+        std::uint32_t target_key{};
+        std::uint32_t value{};        // respawn: +8
+        std::uint32_t stamp{};        // NEW cMessage +c from receiver clock; respawn freshness watermark
+        std::uint64_t target_token{}; // captured remote human incarnation; zero for non-remote targets
+        QueuedActorTarget recipient;
+    };
+    struct RemoteDeath {
+        std::uint32_t key = 0;
+        bool local_player = false;
+        std::int32_t code = 0;
+        std::uint64_t target_token{};
+        QueuedActorTarget recipient;
+    };
+    struct RemoteItemInventory {
+        std::uint16_t origin{};
+        std::uint32_t timestamp{}, target_key{};
+        std::int16_t item{};
+        std::int8_t count{}; // R8_00470B20 sign-extends the packed byte.
+        bool added{};
+        std::uint32_t target_object{}; // cNetObj_GetNetSystem resolved at receipt, never a later ID lookup.
+    };
+    struct RemoteBodyToss {
+        std::uint16_t origin{};
+        std::uint32_t timestamp{}, target_key{};
+        bool active{};
+        std::uint32_t target_object{};
+    };
     struct RemoteHumanLifecycle {
-        enum class Kind { created, left, move, shock, star, melee, taser, grenade, force_holster, timer_expired, spec_fx, super_jump } kind{};
+        // Port-side queue insertion ordinal, never serialized on the wire.
+        // Immediate lifecycle effects also reserve a position but stay immediate.
+        std::optional<std::uint64_t> queue_order;
+        enum class Kind { created, left, move, shock, star, melee, taser, grenade, force_holster, timer_expired, spec_fx, super_jump, respawn, typed_action, basic_action, death, combat_action, controller_aim, controller_update, weapon_selection, inventory_message, item_inventory, body_toss, human_flag, max_npc_count, goggles } kind{};
         RemoteHuman created;
         RemoteLeft left;
         RemoteMove move;
+        RemotePlayerMessage respawn;
+        RemoteTypedAction typed_action;
+        RemoteBasicAction basic_action;
+        RemoteDeath death;
+        RemoteAction combat_action;
+        RemoteAim controller_aim;
+        RemoteControllerUpdate controller_update;
+        RemoteWeapon weapon_selection;
+        RemoteWeaponMessage inventory_message;
+        RemoteItemInventory item_inventory;
+        RemoteBodyToss body_toss;
+        RemoteHumanFlag human_flag;
+        RemoteGoggles goggles;
+        RemotePlayerMaxActiveNpcCount max_npc_count;
         RemoteShock shock;
         RemoteStarThrow star;
         RemoteMeleeAttack melee;
@@ -849,34 +995,34 @@ public:
     // the taser owner's human, while target_key names the hit GOBJ.
     void send_taser(std::uint32_t owner_key, std::uint8_t mode, std::uint32_t target_key,
                     const std::array<float,3>& point, std::int8_t a, bool aim_view, std::int8_t c);
+    void send_taser_target(std::uint32_t owner_object, std::uint8_t mode, std::uint32_t target_key,
+                    const std::array<float,3>& point, std::int8_t a, bool aim_view, std::int8_t c);
     std::vector<RemoteTaser> take_taser();
     bool taser_target_still_current(const RemoteTaser& message,
                                     std::uint64_t current_actor_incarnation) const;
     // 0027c070 / 0027c1a0: generic ID 21. ID is the throw target's raw +c.
     void send_grenade(std::uint32_t owner_key, std::uint32_t target_key,
                       const std::array<float,3>& point, float arc);
+    void send_grenade_target(std::uint32_t owner_object, std::uint32_t target_key,
+                      const std::array<float,3>& point, float arc);
     std::vector<RemoteGrenade> take_grenades();
     // 00470c40/00470b20: generic ID 32, an actor's +3528 mission-item list.
     // The receiver applies Add/Remove with silent=1. This is separate from
     // weapon inventory and the backpack protocol.
-    struct RemoteItemInventory {
-        std::uint16_t origin{};
-        std::uint32_t timestamp{}, target_key{};
-        std::int16_t item{};
-        std::int8_t count{}; // R8_00470B20 sign-extends the packed byte.
-        bool added{};
-    };
     void send_item_inventory(std::uint32_t target_key, std::int16_t item,
                              std::uint8_t count, bool added);
+    // 003c9420 flag4: use the retained owner directly, its IsNetworked
+    // virtual and +10 NetID; no fresh lookup through its +c logical ID.
+    void send_item_inventory_target(std::uint32_t target_object, std::int16_t item,
+                                    std::uint8_t count, bool added);
     std::vector<RemoteItemInventory> take_item_inventory();
+    // 00470b20 mutates the resolved human synchronously in 002822f0.
+    // When installed, no duplicate event is left in the legacy drain.
+    void set_item_inventory_receiver(std::function<void(const RemoteItemInventory&)> receiver);
     // 00476970/004768e0: generic ID 33, one Boolean byte. The receiving
     // actor queues the local event; its effect must not send another packet.
-    struct RemoteBodyToss {
-        std::uint16_t origin{};
-        std::uint32_t timestamp{}, target_key{};
-        bool active{};
-    };
     void send_body_toss(std::uint32_t target_key, bool active);
+    void send_body_toss_target(std::uint32_t target_object, bool active);
     std::vector<RemoteBodyToss> take_body_tosses();
     std::uint32_t goggles_sent() const { return goggles_sent_; }
     std::uint32_t goggles_received() const { return goggles_received_; }
@@ -969,9 +1115,14 @@ public:
     std::uint32_t player_sounds_received() const { return player_sounds_received_; }
 
     // cNIShuttle::NIShuttleCallback (0023f9a0): +4 the object ID, +8 the mode.
-    // The play resolves the ID and queues the scene message with transport 0.
+    // Play resolves and queues synchronously at receipt. Without a scene receiver,
+    // take_ni_shuttles is a headless diagnostic capture, not a gameplay queue.
     struct RemoteNiShuttle { std::uint32_t key{}; std::int32_t mode{}; };
     std::vector<RemoteNiShuttle> take_ni_shuttles();
+    void send_ni_shuttle(std::uint32_t object, std::int32_t mode);
+    void set_ni_shuttle_receiver(std::function<void(std::uint32_t, std::int32_t)> receive) {
+        ni_shuttle_receiver_ = std::move(receive);
+    }
     // 0023f680 cNICameraMsg is applied synchronously: its NI registry lookup,
     // camera stack action and host rebroadcast happen in the DME callback.
     // The play callback calls NiEventWorld::camera_action(id, remove, true).
@@ -1135,12 +1286,6 @@ public:
     //    cRespawnMsg (0022e2c0, 12 bytes, type 0x004f7958; receive 0022e320: +8 the RespawnMsg's +24). Both keep the
     //    cMessage constructor's event byte 5: every client. 0022e2c0's body writes nothing at +8 (the original's
     //    buffer byte there is whatever it held); the port sends the message's +24 (0 from 0022e1d0).
-    struct RemotePlayerMessage {
-        std::uint16_t origin{};
-        bool respawn{};               // false: NotifyCheckpoint
-        std::uint32_t target_key{};
-        std::uint32_t value{};        // respawn: +8
-    };
     void send_notify_checkpoint(std::uint32_t target_key);
     void send_respawn(std::uint32_t target_key, std::uint32_t value);
     std::vector<RemotePlayerMessage> take_remote_player_messages();
@@ -1158,7 +1303,8 @@ public:
         std::int32_t last_2c{-1}, first_30{-1};
         bool point_34{};
         std::array<float, 3> point{};
-        // PORT-ONLY identity for the object resolved at receipt, not a later lookup of target_key.
+        // Raw target resolved at receipt. Production delivery refreshes object_key
+        // from that target after script filtering; tokens are diagnostic only.
         std::uint32_t target_object{}, object_key{};
         std::uint64_t target_token{}, actor_incarnation{};
     };
@@ -1414,6 +1560,10 @@ public:
     void npc_net_write_position(std::uint32_t c, const std::array<float, 3>& position);
     // 002d6030's copies: the AI controller's +0x150 (0021e548: the receiving generator's +c; 0 otherwise).
     std::uint32_t npc_controller_150(std::uint32_t c) const;
+    // Named creation always constructs a new remote controller. Call after
+    // destroying the old native controller and before health/activation.
+    void recreate_named_npc_controller_002d6030(std::uint32_t c);
+
     // 132ln5h13: 0040c540(&word) non-null with +4 == 0xbebaafde, for the remote controller's +150 tests (002d4554,
     // 00157c3c): a generator the port registered answers at once; other words are looked up in the NetMap's memory.
     bool npc_object_live(std::uint32_t word);
@@ -1455,8 +1605,9 @@ public:
     // An absent filter denotes a transport-only/disabled script interpreter.
     void pump_actor_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
                              const std::function<bool(std::uint32_t)>& script_filter = {});
-    // Live 003c8c70 counterpart for retained path/notice queues only.
-    // Pending clones are released in receipt order; active pump copies survive.
+    // Live 003c8c70 counterpart for retained path/NPC and generator queues.
+    // Pending path/NPC clones are released in receipt order; generator value
+    // adapters are discarded. Active pump copies and extracted snapshots survive.
     // This is not the raw mixed-kind message list in message_clear_003c8c70.
     void clear_actor_messages();
     void clear_npc_notices();
@@ -1467,7 +1618,7 @@ public:
     // the clone 00222410, 003fb020 (the serialiser 0021d370; the other console's receive 0021d6c0 delivers its
     // "GeneratorBase Message" to the generator, whose receiver 00221610 handles none of its keys) and the queue
     // 003ca0e0, whose PORT-ONLY stand-in queues the generator's receiver 00221610 for the play here: +0x28 == 1, the
-    // GenInfo 0043b190 (take_generator_releases).
+    // GenInfo 0043b190 after script filtering (take_generator_notices).
     void send_generator_release(std::uint32_t c, std::uint32_t word_150);
     // 134lt6: 002d4460's release for a remote controller without +150 on the console whose virtual +44 answers: the NPC
     // info object (00436c00), GetOwner 00434440(&c) (its answer unused), 0042d910(the NPC block) when `terrain`, 00436ba0.
@@ -1606,14 +1757,19 @@ public:
     // 134lt6: the cNetNPCMsgs channel. send_npc_message is 002d7290(target, type, len, a, b, c, 0) for the NPC of key c:
     // 003c9e30(msg, 0x0051f0a8), vtable 0x004de4d0, +2c type, +1c 0x40, +30 / +34 / +38 a / b / c, +20 len (8: to the
     // object's owner), 003c9420(msg, the NPC block, 0), 003c9d60. The receive 002d7190 (registered by 002d7020 as
-    // *0x0051f0a0) finds the object (003fbb10) and queues {key, type, a, b, c}; the play runs DoNPCMethod 002d63e0 on it.
+    // *0x0051f0a0) finds the object (003fbb10). A bound foreground receiver runs DoNPCMethod during receipt;
+    // load/unplaced actors remain explicitly pending with their receipt object.
     void send_npc_message(std::uint32_t c, std::uint8_t type, std::uint8_t len, std::uint32_t a, std::uint32_t b,
                           std::uint32_t cc);
     struct RemoteNpcMessage {
         std::uint32_t key = 0;
         std::uint8_t type = 0;
         std::uint32_t a = 0, b = 0, c = 0;
+        std::uint32_t receiver_object = 0; // 003fbb10 entry's *object at receipt
     };
+    // true = applied synchronously; false = actor placement is not ready. Same-key pending requests stay ordered.
+    // Binding and background load pumping are mutually exclusive; caller must unbind before captured state dies.
+    void set_npc_method_receiver(std::function<bool(const RemoteNpcMessage&)> receiver);
     std::vector<RemoteNpcMessage> take_remote_npc_messages();
     // 134lt18: cNetShatterMsg (NetShatterMsg.c; DME message *0052acb8 registered by 00316860 on channel 2 with the
     // receive 003167c0). send_shatter is Global_Shatter 00230de0's tail for a shatter that did not come from the network
@@ -1647,9 +1803,10 @@ public:
     // and queue it on the receiver (003c9350(msg, obj, 0, 0)) when it exists; the node receives first set the
     // receiver's controller +210 (its virtual +5c: the cNetNPC 002d2b20 answers 1) to 0 (cAIDestinationReachedMsg) or
     // to the second node (cAIWaypointReachedMsg, an id >= 0). 005723c8 is cleared; they return the record size.
-    // PORT-ONLY boundary: 0040c540, GetNode and 003c9350 are the play's (take_ai_notices: it looks the IDs up, sets the
-    // remote controller's +210 and queues the notice on the actor); cAIDeadMsg's +28 (the damage type) is the receive's
-    // unwritten stack byte: 0 here.
+    // GOBJ pointers are captured at receipt through the hosted lookup. The
+    // play still projects node IDs, applies controller +210 and queues on the
+    // actor; shared dispatch and full retained NPC lifetime remain incomplete.
+    // cAIDeadMsg's unwritten receive damage byte is still represented as zero.
     struct AiNotice {
         std::uint16_t origin = 0;    // the sender's client (received notices)
         std::uint32_t key = 0;       // the script message key (g_ScriptAI*MsgKey: 0x004ff268 ...)
@@ -1657,6 +1814,9 @@ public:
         std::uint32_t who = 0;       // the subject's +c (cAIGOBJMsg's +24; cAIDeadMsg's killer); 0: none
         std::uint8_t flag = 0;       // +28: cAINewAwarenessMsg's cause, cAIBodyMovedMsg's PickedUp
         std::int32_t node = -1, node2 = -1;   // cAINodeMsg's +24 / +28 node ids (+78), -1 for none
+        std::uint32_t receiver_object{},who_object{}; // receipt-time GOBJ pointers
+        std::uint64_t receiver_token{},who_token{};   // synthetic block reuse boundary
+        std::uint64_t queue_order{};
     };
     // The scripts' key of a category-2 notice receive (00270030 ...), 0 when the address is none of them.
     static std::uint32_t ai_notice_key(std::uint32_t receive);
@@ -1670,17 +1830,41 @@ public:
     bool host_or_solo() const;
     std::uint32_t npc_messages_sent() const { return npc_messages_sent_; }
     std::uint32_t npc_messages_received() const { return npc_messages_received_; }    std::uint32_t npc_remote_releases() const { return npc_remote_releases_; }
-    struct GeneratorRelease {
-        std::uint32_t generator = 0, c = 0;
+    // One insertion-ordered queue for GeneratorBase notices, local releases and GeneratorData.
+    // data selects Message script class; otherwise kind selects the GeneratorBase class family.
+    struct GeneratorNotice {
+        std::uint32_t generator=0, subject=0;
+        std::uint8_t kind=0;
+        bool native_release=false, data=false;
+        std::int32_t value=0;
+        std::uint32_t subject_pointer=0;
+        std::uint32_t target=0;  // queued cSystem pointer; identity is read at delivery
+        std::uint64_t order=0;
     };
-    std::vector<GeneratorRelease> take_generator_releases();
+    std::vector<GeneratorNotice> take_generator_notices();
+    // Scene-owned message adapters join the same pending/active FIFO. Owner is
+    // only a pending-clear/lifetime tag; it is not a target-generation filter.
+    // Called by the current network executor, or with its load pump paused.
+    void queue_world_message(const void* owner, std::function<void()> deliver,
+                             std::optional<std::uint64_t> reserved_order = {});
+    void clear_world_messages(const void* owner);
+    void pump_world_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
+        const std::function<bool(std::uint32_t)>& script_filter,
+        const std::function<void(const GeneratorNotice&)>& deliver_generator);
+    std::optional<std::uint32_t> generator_notice_subject(const GeneratorNotice& notice);
+    std::optional<std::uint32_t> generator_notice_target(const GeneratorNotice& notice) const;
+    // After an unhandled filter: current native virtual and ID; no second magic check.
+    std::optional<std::uint32_t> generator_native_target(const GeneratorNotice& notice) const;
+    void send_generator_spawn_notice(std::uint32_t generator, std::uint32_t subject);
+    void send_generator_despawn_notice(std::uint32_t generator, std::uint32_t subject);
     // 134x3c: nMSGGAME::cGeneratorDataMessage (003c9e30 type 0x004a4a78, vtable 0x004db5e0; +0x24 the value, byte
     // +0x28 the kind, byte +0x20 4: every peer). send_generator_data is the network part of the natives Pause
     // 0021cb90 / Unpause 0021caf0 (kind 0, the new +d1), SetMinSpawnDistance 0021ca30 (kind 1, cvt.w.s of +b8) and
     // ResetPulse 0021c9a0 (kind 2): 003c9420(msg, the generator's block, 0), the serialiser 0021d110 through 003fb020.
     // The other console's receive 0021d240 delivers it (003c9350) to the generator of the key; the queue stand-in
-    // 003ca0e0 hands the play the receiver 00221610's GeneratorData branch (take_generator_data:
-    // generator_receive_data).
+    // 003ca0e0 queues it with the other generator notices. The play filters Message before
+    // generator_receive_data. take_generator_data is a selective drain for transport tests;
+    // production uses take_generator_notices to retain ordering across message kinds.
     struct GeneratorData {
         std::uint32_t generator = 0;
         std::uint8_t kind = 0;
@@ -1688,6 +1872,7 @@ public:
     };
     void send_generator_data(std::uint32_t id, std::uint8_t kind, std::int32_t value);
     std::vector<GeneratorData> take_generator_data();
+    bool apply_generator_data(GeneratorState& state, std::uint8_t kind, std::int32_t value, std::uint32_t frame);
     std::uint32_t generator_data_sent() const { return generator_data_sent_; }
     std::uint32_t generator_data_received() const { return generator_data_received_; }
     std::uint32_t generator_releases_sent() const { return generator_releases_sent_; }
@@ -1723,6 +1908,7 @@ public:
         std::uint32_t flags_3248 = 0, current_3204 = 0;
         bool turn_correction_31b3 = false, accumulate_31b4 = false, byte_31b5 = false;
         std::uint8_t physical_12 = 1;
+        const WeaponInventory* inventory = nullptr; // borrowed for this synchronous section only
     };
     struct NpcSectionOut {
         bool owner = false;                       // +0x14 after the section
@@ -1787,11 +1973,6 @@ public:
     // delivers it (003c9350, transport 0) to the object of the key: the play's actor runs 0018a950 a frame later.
     // PORT-ONLY: the message is sent with flags 4 (the play already ran the death action here, bit 1's delivery).
     void send_death_action(std::uint32_t key, std::int32_t code);
-    struct RemoteDeath {
-        std::uint32_t key = 0;
-        bool local_player = false;
-        std::int32_t code = 0;
-    };
     std::vector<RemoteDeath> take_remote_deaths();
     std::uint32_t deaths_sent() const { return deaths_sent_; }
     std::uint32_t deaths_received() const { return deaths_received_; }
@@ -1869,7 +2050,7 @@ private:
     // 132ln5h: the record writers' player input (+0x13c / +0x140, the block caches), the local inventory, a scratch
     // word, and the NPC proxy 0040c540 answers with (its vtable kProxyVtable).
     static constexpr std::uint32_t kLocalInput = kLocalPlayer + 0x3a00, kLocalInventory = kLocalPlayer + 0x3c00;
-    static constexpr std::uint32_t kScratch = kLocalPlayer + 0x3d00, kNpcProxy = kFakes + 0x700, kProxyVtable = kFakes + 0x800;
+    static constexpr std::uint32_t kScratch = kLocalPlayer + 0x3d00, kProxyVtable = kFakes + 0x800;
     static constexpr std::uint32_t kHumanVtable = kFakes, kComponentVtable = kFakes + 0x100;
     static constexpr std::uint32_t kRemoteControllerVtable = kFakes + 0x200, kPlayerControllerVtable = kFakes + 0x300;
     static constexpr std::uint32_t kRemoteComponent = kFakes + 0x400, kCharacters = kFakes + 0x500;
@@ -1908,8 +2089,16 @@ private:
     std::deque<QueuedNpcNotice> pending_npc_notices_;
     void release_queued_message(std::uint32_t clone, std::uint32_t line = 0x132);
     void pump_actor_messages(const std::function<void(const RemoteNetPath&)>& deliver_path, bool paths, bool notices,
-                             const std::function<bool(std::uint32_t)>& script_filter = {});
+                             const std::function<bool(std::uint32_t)>& script_filter = {},
+                             const std::function<void(const GeneratorNotice&)>& deliver_generator = {});
     std::uint64_t next_actor_message_order_{};
+    void append_human_lifecycle(RemoteHumanLifecycle event);
+    struct QueuedWorldMessage {
+        const void* owner;
+        std::uint64_t order;
+        std::function<void()> deliver;
+    };
+    std::vector<QueuedWorldMessage> pending_world_messages_;
     bool actor_message_pump_running_{};
     std::vector<RemoteMove> remote_moves_;
     std::vector<RemoteLeft> remote_left_;
@@ -1919,6 +2108,7 @@ private:
     std::vector<RemoteTypedAction> typed_actions_;
     std::uint32_t receive_typed_action(std::uint32_t callback, std::uint32_t origin, std::uint32_t data);
     std::vector<RemoteAim> remote_aims_;
+    bool controller_projection_{};
     std::vector<RemoteWeapon> remote_weapons_;
     std::vector<RemoteAnimation> remote_animations_;
     // 132ln5h4: the section's results for the human it runs on (003cc990's health, the action 0x43's byte).
@@ -1941,12 +2131,19 @@ private:
     std::string hud_line_;
     std::uint32_t moves_sent_ = 0, moves_received_ = 0;
     bool local_set_ = false;
+    void write_inventory_switch_state(std::uint32_t human,const InventorySwitchState& state);
+    void write_inventory_snapshot(std::uint32_t human,const WeaponInventory& inventory);
+    std::uint32_t select_inventory_item(LevelLoadMemory& memory,std::uint32_t inventory,std::uint32_t item,bool projection_only);
+    void capture_weapon_comparison(LevelLoadMemory& memory,std::uint32_t inventory,std::uint32_t wanted);
+    bool inventory_snapshot_pending() const;
+    std::function<std::uint8_t(std::int32_t)> weapon_slot_resolver_;
+    std::function<WeaponAmmoGrant(std::int32_t,std::optional<std::uint8_t>)> weapon_ammo_resolver_;
     const AgentPartCache* part_cache_ = nullptr;
     std::optional<std::array<float, 4>> local_floor_plane_;
     std::uint32_t local_links_ = 0;
     // 132ln5h11: the generators' blocks (register_generator; kFakes + 0x1000 up, 0x60 bytes each), their vtable and
     // virtual functions, the position virtual +0xc0 of the players (003ce850: the local player's component +0x40, a
-    // remote human's last position: its creation matrix row 3, then each RemoteMove's), the key word the GenInfo
+    // remote human's live actor position or its creation matrix row 3 before materialization), the key word the GenInfo
     // calls point at and the NPC info pass's stack object.
     static constexpr std::uint32_t kGeneratorVtable = kFakes + 0xa00, kGenerators = kFakes + 0x1000;
     static constexpr std::uint32_t kGeneratorStride = 0x60;  // 003fb340 reads +0x58 before checking class +0x49.
@@ -1977,6 +2174,7 @@ private:
     std::uint32_t receive_terrain_activation_00431d60(std::uint32_t buf);
     static constexpr std::uint32_t kFnNpcNodeActive = 0x1d38f2c;
     std::vector<RemoteNpcMessage> remote_npc_messages_;
+    std::function<bool(const RemoteNpcMessage&)> npc_method_receiver_;
     std::vector<RemoteHumanFlag> human_flags_;
     std::vector<RemoteTaser> tasers_;
     std::vector<RemoteStarThrow> star_throws_;
@@ -1995,10 +2193,13 @@ private:
     std::vector<RemoteShock> shocks_;
     std::vector<RemoteHumanLifecycle> remote_human_lifecycle_;
     std::map<std::uint32_t,std::uint64_t> remote_human_tokens_by_address_;
+    std::map<std::uint32_t,std::pair<std::uint32_t,std::uint64_t>> scheduled_remote_deletes_;
+    std::function<void(std::uint32_t,std::uint64_t)> remote_delete_host_;
     std::function<bool(std::uint32_t,std::uint64_t)> spawned_npc_visibility_;
     std::map<std::uint32_t,std::uint64_t> shock_target_tokens_;
     std::uint64_t next_shock_target_token_ = 1;
     std::function<std::uint64_t(std::uint32_t)> shock_actor_binding_;
+    std::function<std::uint64_t(std::uint32_t)> queued_actor_binding_;
     std::vector<RemoteGrenade> grenades_;
     std::uint32_t npc_messages_sent_ = 0, npc_messages_received_ = 0;
     std::uint32_t receive_npc_message_002d7190(std::uint32_t buf);
@@ -2010,13 +2211,17 @@ private:
     std::uint32_t receive_ai_notice(std::uint32_t callback, std::uint32_t origin, std::uint32_t buf);
     std::vector<RemoteWeaponMessage> weapon_messages_;
     std::uint32_t weapon_messages_sent_ = 0, weapon_messages_received_ = 0, scores_received_ = 0;
+    QueuedActorTarget capture_queued_actor(std::uint32_t packet_key,std::uint32_t object);
+    void apply_inventory_replica(const RemoteWeaponMessage& message);
     std::uint32_t receive_weapon_message_00316d10(std::uint32_t origin, std::uint32_t buf);
     std::uint32_t receive_score_00316480(std::uint32_t origin, std::uint32_t buf);
-    std::map<std::uint32_t, std::array<float, 3>> remote_positions_;  // human -> its last position
+    std::function<std::optional<std::array<float,4>>(std::uint32_t,std::uint64_t)> remote_target_position_;
+    std::map<std::uint32_t, std::array<float, 3>> remote_positions_;  // human -> constructor position until live pose is available
     std::uint32_t generator_block(std::uint32_t id) const;
     std::uint32_t client_player_003fb8d0(std::int32_t client);
     void send_generator_message(std::uint32_t id, std::int32_t a1, bool enable);
     void send_generator_created(std::uint32_t id, std::int32_t peer);
+    void send_generator_script_notice(std::uint32_t generator, std::uint32_t subject, bool spawned);
     void send_generator_data_to(std::uint32_t id, std::uint8_t kind, std::int32_t value, std::int32_t peer);
     void send_npc_spawn_to(const NpcSpawn& spawn, std::int32_t peer);
     void send_npc_spawn_impl(const NpcSpawn& spawn, std::int32_t peer);
@@ -2069,8 +2274,7 @@ private:
         else npc_controls_.push_back(control);
     }
     std::uint32_t spawns_sent_ = 0, spawns_received_ = 0;
-    std::vector<GeneratorRelease> generator_releases_;
-    std::vector<GeneratorData> generator_data_;
+    std::vector<GeneratorNotice> generator_notices_;
     std::uint32_t generator_data_sent_ = 0, generator_data_received_ = 0;
     std::uint32_t generator_releases_sent_ = 0, generator_releases_received_ = 0;
     std::vector<RemoteDespawn> remote_despawns_;
@@ -2095,7 +2299,7 @@ private:
     std::uint32_t objective_active_sent_ = 0, objective_active_received_ = 0;
     std::uint32_t receive_system_active(std::uint32_t data, bool active);
     std::uint32_t receive_system_enabled(std::uint32_t data, bool enabled);
-    std::uint32_t lookup_gobj(std::uint32_t id, bool allow_proxy);
+    std::uint32_t lookup_gobj(std::uint32_t id, bool allow_transform);
     std::vector<RemoteAgentUpdate> agent_updates_;
     std::uint32_t agent_updates_sent_ = 0, agent_updates_received_ = 0;
     std::vector<RemoteGlobalTimer> global_timers_;
@@ -2112,6 +2316,7 @@ private:
     std::function<std::uint64_t(std::uint32_t)> beam_target_generation_;
     std::function<std::uint64_t(std::uint32_t)> beam_who_generation_;
     std::vector<RemoteItemInventory> item_inventory_;
+    std::function<void(const RemoteItemInventory&)> item_inventory_receiver_;
     std::vector<RemoteBodyToss> body_tosses_;
     std::uint32_t goggles_sent_ = 0, goggles_received_ = 0;
     std::uint32_t atmospheres_sent_ = 0, atmospheres_received_ = 0;
@@ -2136,6 +2341,7 @@ private:
                               std::uint8_t button);
     std::vector<RemotePlayerSound> player_sounds_;
     std::vector<RemoteNiShuttle> ni_shuttles_;
+    std::function<void(std::uint32_t, std::int32_t)> ni_shuttle_receiver_;
     std::function<void(std::uint32_t, bool)> ni_camera_receiver_;
     std::uint32_t player_sounds_sent_ = 0, player_sounds_received_ = 0;
     std::uint32_t receive_player_sound(std::uint32_t origin, std::uint32_t data, bool stop);

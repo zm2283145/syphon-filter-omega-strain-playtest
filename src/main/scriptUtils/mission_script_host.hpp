@@ -70,6 +70,10 @@ struct PopulationObjects {
     // its AI or player component, other records their object), with a census
     // label. Throws for an ID outside the population.
     std::pair<std::string, ScriptContext::Receiver> receiver(Word id) const;
+    // Projection for a retained native actor: its section belongs to this
+    // lifetime, not to a potentially replaced entry in sections[id].
+    ScriptContext::Receiver actor_receiver(RuntimeObjectHandle owner,
+        bool remote_player, bool component) const;
     // 003de8f0 / 0040c1f0: the ID word a live world object's vt+10 returns. An
     // actor GOBJ (vtable 004da690) and a path node (004d95b0) share the base
     // GetID 0012ece0 (&object+c, the population ID; a spawned actor's +c also
@@ -269,6 +273,10 @@ public:
     // The AI component (actor +58) of an NPC record; nullptr when the world
     // does not host that record.
     virtual NpcAiComponent* component(Word npc) = 0;
+    // cNetNPC virtual node queries: +208 current, +210 captured next pointer
+    // (projected as its loaded node index), +20c destination. No value for local AI.
+    virtual std::optional<std::array<std::int32_t, 3>> remote_node_queries(Word) { return std::nullopt; }
+
     // Actor virtual +5c(1) (001b53d0): what 00157800 does in single player
     // for ActivateAnon (0014a2c0, gobj null) and Activate(npc, gobj)
     // (0014a280; the gobj, 003cc820, is not used in solo).
@@ -1014,6 +1022,8 @@ public:
     // are bound by the constructor (the population load 0013579c precedes
     // 003e20a0); a generator's spawn when it is created.
     void bind_entity_script(Word npc, const std::string& name);
+    // 003cce30 -> 002300d0: a new NPC controller gets fresh script variables.
+    void reattach_npc_script(Word npc);
     bool init_run() const { return init_run_; }
     // A HotboxMsg for the box with this population ID (Action = the tracker
     // payload: Enter 0, Occupy 1, Exit 2; Who = the player actor; WhoPlayer =
@@ -1026,6 +1036,23 @@ public:
     // The retained network actor classes inherit the base Message script type.
     // `component` re-reads 0015c060 for each script pass; a missing controller projects to the GOBJ.
     bool deliver_actor_base_message(Word network_key, const std::function<bool()>& component);
+    bool deliver_actor_message(Word network_key, std::string type, const std::function<bool()>& component);
+    // Resolve current target identity and controller projection on each script pass.
+    bool deliver_actor_message_resolved(std::string type,
+        const std::function<std::pair<Word,bool>()>& projection, std::optional<std::int32_t> timer_value = std::nullopt);
+    // Controller-targeted CAS events inherit Message. Unlike actor projection,
+    // 0012ecf0 returns this exact controller on both interpreter passes.
+    // A destroyed/replaced target is discarded by the queue lifetime gate.
+    bool deliver_controller_base_message(RuntimeObjectHandle controller, bool remote_player);
+    struct RetainedActorReceiver {
+        RuntimeObjectHandle owner;
+        bool remote_player{};
+        bool component{};
+    };
+    // The resolver follows the retained native address on every script pass.
+    // Its owner and class metadata must refer to that address's current lifetime.
+    bool deliver_actor_message_retained(std::string type,
+        const std::function<RetainedActorReceiver()>& projection);
     // 133lt4 (PORT-ONLY identity): another console's player as a script object, keyed by its LAN key (the NetMap
     // key 003fb650 gives the human 002c6b70 builds): an object with a player controller in the root scope, so
     // Who / WhoPlayer / SetCheckpoint can name it. unregister when its client leaves (001b2e90).
@@ -1034,6 +1061,11 @@ public:
     // receiver of a CAS action queued to that player (game::PerformAction[_WithObject], transport 0: the local copy).
     void set_remote_player_figure(Word key, Word npc);
     void unregister_remote_player(Word key);
+    // Remove current lookup membership but preserve the departing human's
+    // script handles until the native delayed destructor. Shared population
+    // placeholders are restored as a separate lifetime.
+    RuntimeObjectHandle retain_remote_player(Word key);
+    void destroy_retained_remote_player(RuntimeObjectHandle owner);
     bool remote_player(Word key) const { return remote_players_.contains(key); }
     // 134lt6: a remote player that left (unregistered and not back): native calls given it are skipped (003de464).
     bool departed_player(Word key) const { return departed_players_.contains(key); }
@@ -1108,9 +1140,9 @@ public:
     // has_target is false, else an NPC record's actor or the local player's
     // actor for nullopt. IsThrownWeapon (0026ee50: lbu +30; 132sx10, CHECHNYA)
     // answers `thrown`: the ctor writes +30 = (001437a0(firer +3524) & 0xff)
-    // == 1 with a firer, 0 without. The other getters (+28 WeaponId, +2c) are
-    // not read by a ported handler and are absent (a read throws).
-    bool deliver_ai_weapon_fired(Word npc, bool has_target, std::optional<Word> target, bool thrown = false);
+    // == 1 with a firer, 0 without. WeaponId (+28) and Count (+2c) preserve
+    // the words captured by the constructor before the component queue drains.
+    bool deliver_ai_weapon_fired(Word npc, bool has_target, std::optional<Word> target, bool thrown = false, std::int32_t weapon_id = -1, std::int32_t count = 0);
     // 132fx2: AITimeElapsedMsg (004ff280, vtable 004dcc10: no fields past the header) to the NPC's AI component.
     bool deliver_ai_time_elapsed(Word npc);
     // AIDeadMsg (key 004ff278, vtable 004dccf0; the AI death notice 0014f680):
@@ -1125,8 +1157,8 @@ public:
     bool deliver_ai_dead_by_unnamed(Word npc, std::uint8_t damage_type);
     // AIUnconsciousMsg (key 004ff2c0, vtable 004dcc30; type-7 damage
     // 00187cd8): Who (0026ecf0 -> 003cc800, the identity of +24, the damage
-    // source: null without one, an NPC record's actor, or the local player's
-    // actor for nullopt). Through 003e1aa0 with the NPC projected to its AI
+    // source: null without one, a hosted GOBJ record, or the local player's
+    // actor for nullopt). No actor-class gate. Through 003e1aa0 with the NPC projected to its AI
     // component; true when a handler was selected.
     bool deliver_ai_unconscious(Word npc, bool has_who, std::optional<Word> who);
     // AIPickupableAwarenessMsg (key 004ff2a8, vtable 004dcbd0; the
@@ -1143,7 +1175,7 @@ public:
     // actor, or the local player's actor for nullopt); PickedUp (473, 0026ed90)
     // the byte +28. Through 003e1aa0 with the NPC projected to its AI
     // component; true when a handler was selected.
-    bool deliver_ai_body_moved(Word npc, std::optional<Word> who, bool picked_up, bool has_who=true);
+    bool deliver_ai_body_moved(Word npc, std::optional<Word> who, std::uint8_t picked_up, bool has_who=true);
     // AIDisguiseTakenMsg (key 004ff2b8 "Script AI Disguise Taken Message",
     // vtable 004dcc50; the pickup menu's kind-4 take 00252298 queues it to the
     // backpack's owner, transport 0, checkpoint 132sx10): Who (AIGOBJMsg,
@@ -1175,6 +1207,9 @@ public:
     // (00210b10, lw +28). Untaken, the receiver 00214640 forwards it to
     // 00219070, which drops it (see deliver_pathed_notice).
     bool deliver_lift_notice(Word object, bool elevator_notice, std::int32_t action, std::int32_t data);
+    bool deliver_menu_choice(Word object, std::int32_t choice, Word who);
+    // nullopt: zero-payload trigger; otherwise EnableMsg/DisableMsg.
+    bool deliver_sound_message(Word object, std::optional<bool> enable);
     // MSGGAME_NI_EVENT_NOTICE (key 004f7c30) offered to an NIE: object's
     // script filter (003c8de0) as NINotice; true when a handler took it.
     // Checkpoint 132uk3: its getter Action(NINotice) 00237500 (registered at
@@ -1182,6 +1217,7 @@ public:
     // answers the byte +24: 0 at a sequence's end, an event type 3's value
     // (NINotice_ActionTypes 004f7d38: member[0] 0, member[1] 1).
     bool deliver_ni_notice(Word object, std::int32_t value_24);
+    bool deliver_ni_message(Word object);
     // Checkpoint 132sx11: the kind-6 beam's BeamMsg (key 00506210, vtable
     // 004dcf30; +24 the player's actor, +20 = 1) offered to the NIE: object's
     // script filter (003c8de0); Who answers the player. True when handled.
@@ -1199,6 +1235,9 @@ public:
     // to its generator, offered to the script filter first (the generator's
     // native receiver 00221610 takes it with no effect). GetNPC (0021d060,
     // spawned_npc_msg.hpp) answers the AI component of `npc`, or null.
+    bool deliver_generator_data_message(Word generator);
+    bool deliver_generator_notice_resolved(Word generator, std::uint8_t kind, std::function<std::optional<Word>()> npc);
+    bool deliver_generator_notice(Word generator, std::uint8_t kind, std::optional<Word> npc);
     bool deliver_spawned_npc(Word generator, std::optional<Word> npc);
     // Checkpoint 132fx1: DespawnedNPCMsg (key 004a4a88, vtable 004db620; +24 the actor) from 00220bb0, as above.
     bool deliver_despawned_npc(Word generator, Word npc);
@@ -1247,19 +1286,19 @@ public:
     // handler was selected.
     bool deliver_timer_expired(std::int32_t value);
     // Generic ID13's cTimerExpiredMsg targets the envelope's live GOBJ.
-    bool deliver_net_timer_expired(Word target, std::uint8_t value);
+    bool deliver_net_timer_expired(Word target, std::int32_t value);
     // cOutOfAmmoMsg (key 004ea150, vtable 004d91e0; +24 the item) the
     // discharge 0013ff40 or the throw release 00141cd0 queued to the player
     // controller (transport 0), offered at its pump to the controller's script
-    // filter (00175fd0 -> 003e1aa0) as OutOfAmmoMsg; no script native reads
-    // the item. true when a handler was selected (ITALY's Player handler).
-    bool deliver_out_of_ammo();
+    // filter (00175fd0 -> 003e1aa0) as OutOfAmmoMsg; Weapon (00145050)
+    // reads the item at +24. true when a handler was selected.
+    bool deliver_out_of_ammo(std::int32_t item);
     // cWeaponVisChangeMsg (00583968, vtable 004e1140) the inventory update
     // 00144080 queued to the player controller (transport 0) when 00142e80's
     // value changed, offered at its pump to the controller's script filter as
     // WeaponVisChangeMsg; its getter Visibility (0043fb40) reads word +24, the
     // value. true when a handler was selected (MINSK / YEMEN1 / YEMEN2).
-    bool deliver_weapon_vis_change(std::int32_t value);
+    bool deliver_weapon_vis_change(std::int32_t value, std::optional<Word> remote_player = std::nullopt);
     // The DamageMsg the base damage 003ccb00 queued to a damaged actor
     // (003ccc90; key 005716f0, vtable 004e08a0) through 003e1aa0 with the
     // actor projected to its controller: the player without an argument,
@@ -1308,6 +1347,12 @@ public:
     // +218 = 0014a730 -> 00470a70), the empty list 001b6a60 builds until an
     // add. Another record throws.
     ItemInventory& item_list(Word id);
+    ItemInventory& item_list(RuntimeObjectHandle actor);
+    using RetainedItemNetworkSend = std::function<void(RuntimeObjectHandle owner,
+        std::int16_t item,std::uint8_t count,bool added)>;
+    void set_retained_item_network_send(RetainedItemNetworkSend send) {
+        retained_item_network_send_=std::move(send);
+    }
     // The networked cInventory methods send only newly appended pairs and
     // removals of present pairs. Receive applies the same mutation silently.
     using ItemNetworkSend = std::function<void(Word actor, std::int16_t item,
@@ -1590,6 +1635,7 @@ private:
     std::map<Word, Word> remote_backpacks_;   // full network ID -> local script object ID
     std::map<Word, PopulationNode> nodes_;
     std::vector<Word> node_ids_;                                                       // node list index -> ID
+    std::vector<RuntimeObjectHandle> node_objects_; // path-table pointers, independent of current ID lookup
     std::map<Word, std::vector<std::array<std::uint32_t, 2>>> interact_references_;   // OBJ kind 5
     std::map<Word, bool> enabled_2c_;   // population ID -> +2c written by Enable / Disable(GameGOBJ)
     MissionScriptWorld& world_;
@@ -1598,6 +1644,8 @@ private:
     ItemTable items_;
     ItemInventory player_items_;
     std::map<Word, ItemInventory> npc_items_;
+    std::map<std::uint64_t, ItemInventory> retained_remote_items_;
+    RetainedItemNetworkSend retained_item_network_send_;
     ItemNetworkSend item_network_send_;
     BodyTossNetworkSend body_toss_network_send_;
     SuperJumpNetworkSend super_jump_network_send_;
@@ -1613,6 +1661,7 @@ private:
     class EntityStorage final : public AddressSpace {
     public:
         struct Holder {
+            std::string source_name; // actor +3264 survives controller replacement
             std::string type;
             std::vector<Value> words;
         };
@@ -1651,6 +1700,7 @@ private:
     bool network_host_{};
     std::function<void(std::uint8_t)> atmosphere_network_send_;
     std::function<bool()> atmosphere_host_query_;
+    RuntimeObjectHandle unregister_remote_player_impl(Word key, bool retain);
     std::set<Word> remote_players_;   // 133lt4: register_remote_player
     std::set<Word> departed_players_;   // 134lt6: unregistered remote players
     std::map<Word, Word> remote_player_figures_;   // 134lt5: set_remote_player_figure
@@ -1680,6 +1730,8 @@ bool partner_objective_multiplayer_site(const std::string& module, const std::st
 // and return zero; callers must still pump already-due events.
 class ScriptFrameClock {
 public:
+    struct Deltas { std::int32_t real_ms{}, game_ms{}; };
+    Deltas sample(double elapsed_seconds, bool paused = false);
     std::int32_t delta(double elapsed_seconds, bool paused = false);
 private:
     std::optional<std::int64_t> last_;

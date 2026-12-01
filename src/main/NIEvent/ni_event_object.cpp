@@ -418,6 +418,7 @@ std::string hex(std::uint32_t v){
 }
 
 NiEventWorld::NiEventWorld(const Population& pop,NiEventWorldHost host):host_(std::move(host)){
+    if(bool(host_.queue_message)!=bool(host_.clear_messages))fail("NI shared queue requires pending-clear callback");
     const auto add_node=[&](Node&& n){
         if(index_.count(n.id))fail("duplicate object id "+hex(n.id));
         index_[n.id]=static_cast<int>(nodes_.size());
@@ -513,15 +514,24 @@ int NiEventWorld::need(std::uint32_t id,const char* what) const{
     return n;
 }
 
-void NiEventWorld::queue_shuttle(int node,int mode,bool byte_20){queue_.push_back({node,false,mode,byte_20,0});}
-void NiEventWorld::queue_notice(int node,std::int32_t value){queue_.push_back({node,true,0,false,value});}
+void NiEventWorld::queue_message(const Message& message){
+    if(host_.queue_message)host_.queue_message([this,message]{receive(message);});
+    else queue_.push_back(message);
+}
+
+void NiEventWorld::queue_shuttle(int node,int mode,bool byte_20,bool received){
+    queue_message({node,false,mode,byte_20,0});
+    if(host_.multiplayer&&!byte_20&&!received&&host_.shuttle_broadcast)
+        host_.shuttle_broadcast(nodes_[static_cast<std::size_t>(node)].id,mode);
+}
+void NiEventWorld::queue_notice(int node,std::int32_t value){queue_message({node,true,0,false,value});}
 
 void NiEventWorld::play(std::uint32_t id){queue_shuttle(need(id,"Play 00237960"),0,false);}
 void NiEventWorld::stop(std::uint32_t id){queue_shuttle(need(id,"Stop 00237930"),1,false);}
 void NiEventWorld::reset(std::uint32_t id){queue_shuttle(need(id,"00237900"),2,false);}
 bool NiEventWorld::receive_net_shuttle(std::uint32_t id,std::int32_t mode){
     if(!contains(id))return false;
-    queue_shuttle(need(id,"0023f9a0"),mode,false);
+    queue_shuttle(need(id,"0023f9a0"),mode,false,true);
     return true;
 }
 bool NiEventWorld::camera_action(std::uint32_t id,bool remove,bool received){
@@ -605,6 +615,11 @@ void NiEventWorld::end_state_node(int n){
     for(const int c:children)end_state_node(c);                          // 0023b770..0023b7a0: vt +128
 }
 
+void NiEventWorld::clear_pending(){
+    queue_.clear();
+    if(host_.clear_messages)host_.clear_messages();
+}
+
 std::size_t NiEventWorld::take_pending(){
     if(!delivering_.empty())fail("take_pending() before the previous snapshot was delivered");
     delivering_.swap(queue_);
@@ -620,25 +635,27 @@ void NiEventWorld::deliver(){
 
 void NiEventWorld::receive(const Message& m){
     auto& o=nodes_[static_cast<std::size_t>(m.node)];
+    const bool script_authority=!host_.multiplayer || (host_.message_is_host?host_.message_is_host():host_.session_host);
     if(m.human_seen){                                                    // 0023b7d0 -> 0023e890 -> 003cea10
-        const bool handled=m.received_human_seen
+        const bool handled=script_authority && (m.received_human_seen
             ? (host_.received_human_seen?host_.received_human_seen(o.id,m.target_generation,m.who,m.who_generation):false)
-            : (host_.human_seen?host_.human_seen(o.id,m.actor):false);
+            : (host_.human_seen?host_.human_seen(o.id,m.actor):false));
         human_seen_.push_back({o.id,m.actor,handled});
         return;
     }
     if(m.beam){                                                          // 0023b7d0 -> 0023e890 -> 003cea10
-        const bool handled=m.received_beam
+        const bool handled=script_authority && (m.received_beam
             ? (host_.received_beam?host_.received_beam(o.id,m.target_generation,m.who,m.who_generation):false)
-            : (host_.beam?host_.beam(o.id,m.actor):false);
+            : (host_.beam?host_.beam(o.id,m.actor):false));
         beams_.push_back({o.id,m.actor,m.flags,handled});
         return;
     }
     if(m.notice){
-        const bool handled=host_.notice?host_.notice(o.id,m.value_24):false;
+        const bool handled=script_authority && (host_.notice?host_.notice(o.id,m.value_24):false);
         notices_.push_back({o.id,m.value_24,handled});
         return;
     }
+    if(script_authority&&host_.shuttle_message&&host_.shuttle_message(o.id))return;
     if(o.light){                                                         // 00237eb0
         if(m.mode==0){
             o.rotation[0].active=true;                                   // +18c
@@ -905,7 +922,7 @@ void NiEventWorld::update_beam(int n){
         if(host_.multiplayer&&!(host_.beam_is_host?host_.beam_is_host():host_.session_host)){
             if(!host_.beam_to_host)fail("0023af4c: multiplayer joiner beam needs 003c9420 host route");
             host_.beam_to_host(id,player->actor);
-        }else queue_.push_back(m);                                      // 003c9420(msg, nie, 0)
+        }else queue_message(m);                                      // 003c9420(msg, nie, 0)
     }
 }
 
@@ -938,7 +955,7 @@ void NiEventWorld::update_camera(int n){
         m.human_seen=true;
         m.actor=player->actor;                                           // +24
         m.byte_20=!host_.multiplayer;                                    // *005721c8 == 0
-        if(!host_.multiplayer)queue_.push_back(m);                      // 003c9420: kind zero is discarded in MP
+        if(!host_.multiplayer)queue_message(m);                      // 003c9420: kind zero is discarded in MP
         nodes_[static_cast<std::size_t>(n)].camera_ce0=15;               // 0017e390
     }
 }
@@ -1053,7 +1070,7 @@ void NiEventWorld::queue_received_human_seen(std::uint32_t object,std::uint64_t 
     m.who=who;
     m.who_generation=generation;
     m.target_generation=target_generation;
-    queue_.push_back(m);
+    queue_message(m);
 }
 void NiEventWorld::queue_received_beam(std::uint32_t object,std::uint64_t target_generation,
                                        std::optional<std::uint32_t> who,std::uint64_t generation){
@@ -1062,7 +1079,7 @@ void NiEventWorld::queue_received_beam(std::uint32_t object,std::uint64_t target
     Message m{};
     m.node=node;m.beam=true;m.received_beam=true;
     m.who=who;m.who_generation=generation;m.target_generation=target_generation;
-    queue_.push_back(m);
+    queue_message(m);
 }
 bool NiEventWorld::playing(std::uint32_t id) const{return nodes_[static_cast<std::size_t>(need(id,"playing"))].playing_130;}
 bool NiEventWorld::present(std::uint32_t id) const{return nodes_[static_cast<std::size_t>(need(id,"present"))].present_2d;}

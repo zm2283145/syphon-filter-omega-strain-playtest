@@ -884,6 +884,7 @@ FrontendApp::Impl::Impl(DiscImage& disc, const FrontendOptions& o) : options(o) 
             const bool ok = lan_session->browse(on);
             std::cout << "Front end: LAN browse (port-only, 132ln4) " << (on ? (ok ? "started" : "failed to start") : "stopped")
                       << "\n";
+            if (on && !ok) throw std::runtime_error("LAN discovery could not bind its UDP socket.");
         };
         services.lan_games = [this] {
             std::vector<gui::GuiHost::LanGame> out;
@@ -1559,6 +1560,12 @@ void FrontendApp::Impl::step(std::uint16_t held) {
                           << " s), cue " << text << "\n";
             }
         }
+    } else if (auto* lobby = s.lan_lobby()) {
+        shown.recycle();
+        const auto* font = data->fonts().font(GuiDiscFonts::default_handle);
+        if (!font) throw std::runtime_error("LAN lobby: the default font is unavailable");
+        lobby->draw(shown, ie_state, s.now_ms(), *font);
+        shown_is_last = true;
     } else if (s.gui_drawn()) {
         FrontendProfileScope scope(profile, "draw_list");
         shown.recycle();   // 132vf1: keeps the batches' storage (as the Vita loop)
@@ -1633,7 +1640,8 @@ void FrontendApp::Impl::step(std::uint16_t held) {
 #endif
     // The view: the movie, else the top screen.
     std::string now;
-    if (s.movie_playing()) now = "MOVIE_" + s.movie_name();
+    if (s.lan_lobby()) now = "IALOBBYN";
+    else if (s.movie_playing()) now = "MOVIE_" + s.movie_name();
     else if (const gui::Widget* top = s.runtime().top(); top && s.gui_active()) {
         now = frontend_class_name(top->cls);
         if (top->cc && top->cc->panel != 0) now += "_PANEL" + std::to_string(top->cc->panel);

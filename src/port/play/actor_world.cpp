@@ -153,6 +153,10 @@ std::size_t ActorWorld::add(const SoloActorConfig& config,SoloActorAnimation* an
     if(!controller.ai&&!first_player_)first_player_=index;   // 003fb8d0 slot 0
     return index;
 }
+void ActorWorld::retain_step_dependency(std::shared_ptr<void> dependency){
+    if(stepping_&&dependency)retired_dependencies_.push_back(std::move(dependency));
+}
+
 void ActorWorld::rebuild_ai(std::size_t index,const SoloActorConfig& config,SoloActorAnimation* animation,ActorAnimationTuning tuning,
     const SoloActorController& controller,bool present,SoloActorControlFields initial){
     if(index>=actors_.size())throw std::runtime_error("Actor world: rebuild of an unknown actor");
@@ -223,7 +227,7 @@ std::vector<SoloActorFrame> ActorWorld::step(std::span<const SoloActorFrameInput
     for(std::size_t k=0;k<live.size();++k)traverse[k]=!removed_[live[k]];
     std::vector<SoloActorFrame> live_frames(live.size());
     step_view_={&list,&live,&live_frames,&live_inputs};
-    struct ViewEnd{ActorWorld& w;~ViewEnd(){w.step_view_={};w.retired_.clear();}} view_end{*this};
+    struct ViewEnd{ActorWorld& w;~ViewEnd(){w.step_view_={};w.retired_.clear();w.retired_dependencies_.clear();}} view_end{*this};
     std::function<void()> services;
     if(services_)services=[this]{services_(frame_counter_);};
     std::function<void()> later;

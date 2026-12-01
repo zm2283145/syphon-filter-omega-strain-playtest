@@ -1,7 +1,7 @@
 // PORT-ONLY (checkpoint 134x1): OriginalTransport; see original_transport.hpp and research/ORIGINAL_P2P_WIRE.md.
 #include "original_transport.hpp"
-
 #include <algorithm>
+#include <iterator>
 #include <cstdlib>
 
 namespace omega::lan {
@@ -373,7 +373,7 @@ void OriginalTransport::handle_datagram(const LanAddress& from, std::span<const 
             if (c.state != kStateGone) {  // rt_udp_process_reset 0x0030a300
                 c.state = kStateReset;
                 c.queue.clear();
-                c.reorder.clear();
+                c.received.clear();
             }
         } else {
             // rt_udp_process_heartbeat 0x0030a368: exactly {0, channel, 0, id, 0} in state 12.
@@ -453,11 +453,16 @@ bool OriginalTransport::is_duplicate(Conn& c, const RtHeader& h) {
     // rt_udp_is_duplicate_packet 0x0030acd8
     if (rt_is_reliable(h.flags)) {
         if (c.reliable_last != 0 && static_cast<std::int32_t>(c.reliable_last - h.sequence) >= 0) return true;
-        return c.reorder.count(h.sequence) != 0;
+        return std::any_of(c.received.begin(), c.received.end(), [&](const Conn::Received& p) {
+            return rt_is_reliable(p.flags) && p.sequence == h.sequence;
+        });
     }
     if (h.flags & rt::kSequenced) {
         if (static_cast<std::int32_t>(c.sequenced_last - h.sequence) >= 0) {
-            if (c.sequenced_last <= 0x7ffffffe && static_cast<std::int32_t>(h.sequence) < 0) return false;
+            if (c.sequenced_last <= 0x7ffffffe && static_cast<std::int32_t>(h.sequence) < 0) {
+                c.sequenced_last = h.sequence;
+                return false;
+            }
             return true;
         }
     }
@@ -474,22 +479,25 @@ void OriginalTransport::process_data(Conn& c, const RtHeader& h, std::span<const
         return;
     }
     if (rt_is_reliable(h.flags)) {
-        c.reorder.emplace(h.sequence, orig::Bytes(payload.begin(), payload.end()));
-        send_ack(c, h);
-        // rt_udp_recv 0x00307dd8: the next in order is last + 1 (after 0xffffffff the counter resumes at 1).
-        for (;;) {
-            std::uint32_t next = c.reliable_last + 1;
-            if (next == 0) next = 1;
-            auto it = c.reliable_last == 0 ? c.reorder.begin() : c.reorder.find(next);
-            if (it == c.reorder.end()) break;
-            c.ready.push_back(std::move(it->second));
-            c.reliable_last = it->first;
-            c.reorder.erase(it);
+        // 0030a5c8: only reliable entries update the insertion predecessor;
+        // unreliable entries remain in this same list, not a separate ready queue.
+        auto position = c.received.end();
+        auto after_previous = c.received.begin();
+        for (auto it = c.received.begin(); it != c.received.end(); ++it) {
+            if (!rt_is_reliable(it->flags)) continue;
+            if (static_cast<std::int32_t>(it->sequence - h.sequence) > 0 &&
+                ((it->sequence <= 0x7ffffffe) == (h.sequence <= 0x7ffffffe))) {
+                position = after_previous;
+                break;
+            }
+            after_previous = std::next(it);
         }
+        c.received.insert(position, {h.flags, h.sequence, orig::Bytes(payload.begin(), payload.end())});
+        send_ack(c, h);
         return;
     }
     if (h.flags & rt::kSequenced) c.sequenced_last = h.sequence;
-    c.ready.emplace_back(payload.begin(), payload.end());
+    c.received.push_back({h.flags, h.sequence, orig::Bytes(payload.begin(), payload.end())});
 }
 
 void OriginalTransport::process_disconnect(Conn& c, const RtHeader& h) {
@@ -950,9 +958,17 @@ void OriginalTransport::receive(std::uint64_t now) {
             Conn* c = conn_at(conn);
             // rt_udp_recv reads only a connection in state 12 (data that arrived earlier waits in its list).
             if (!c || conn < 0 || c->state != kStateConnected) continue;
-            while (c && c->state == kStateConnected && !c->ready.empty()) {
-                orig::Bytes payload = std::move(c->ready.front());
-                c->ready.pop_front();
+            while (c && c->state == kStateConnected && !c->received.empty()) {
+                // 00307dd8: scan past reliable gaps, permitting unreliable delivery.
+                // Advance the reliable watermark only when the record is consumed.
+                auto it = std::find_if(c->received.begin(), c->received.end(), [&](const Conn::Received& p) {
+                    return !rt_is_reliable(p.flags) || c->reliable_last == 0 || p.sequence == c->reliable_last + 1;
+                });
+                if (it == c->received.end()) break;
+                if (rt_is_reliable(it->flags))
+                    c->reliable_last = it->sequence == 0xffffffffu ? 0 : it->sequence;
+                orig::Bytes payload = std::move(it->payload);
+                c->received.erase(it);
                 if (classify_p2p(payload) == P2pKind::Application)
                     events_.push_back({Event::Type::Recv, static_cast<std::uint16_t>(i), 0, LanLeaveReason::Closed,
                                        std::move(payload)});

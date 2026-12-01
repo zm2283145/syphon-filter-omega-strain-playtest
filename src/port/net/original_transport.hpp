@@ -53,7 +53,6 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -142,6 +141,11 @@ private:
         std::uint64_t sent_ms = 0;
     };
     struct Conn {
+        struct Received {
+            std::uint8_t flags;
+            std::uint32_t sequence;
+            orig::Bytes payload;
+        };
         int state = 0;
         LanAddress address;
         std::uint32_t id = 0;            // +0x74
@@ -151,8 +155,7 @@ private:
         std::uint32_t reliable_last = 0;   // +0x84
         int peer = -1;                     // +0x8c (rt_udp_set_peer_id)
         std::deque<Out> queue;             // +0x1c, sent and waiting for an acknowledgement (reliable) or not sent
-        std::map<std::uint32_t, orig::Bytes> reorder;  // +0x34, reliable packets past a gap
-        std::deque<orig::Bytes> ready;
+        std::deque<Received> received;     // +0x34, shared reliable/unreliable receive list
         std::uint64_t last_recv_ms = 0;    // +0x4c
         std::uint64_t last_send_ms = 0;    // +0x54
         std::uint64_t rtt_start_ms = 0;    // +0x5c

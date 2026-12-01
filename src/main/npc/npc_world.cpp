@@ -55,7 +55,7 @@ NpcAiController::NpcAiController(NpcAiSystem& system,const NpcNodeGraph& graph,s
         NpcAiSend s;s.kind=NpcAiSend::Kind::component;s.transport=1;s.message={NpcAiMessage::Kind::path,e.event,e.value};
         s.message.word_2c=e.second_2c;                                         // +2c: a node search's second node (N5c)
         nested.send(s);
-        dispatch_npc_ai(component_,s.message,nested);                          // 00151d30
+        dispatch_native(s.message,nested);                          // 00151d30
     };
     // N5c: the request handle's AI controller (actor +58, virtual +88 = 1):
     // 0014bfb0(component, region), its path follower's +50 / +54, and the
@@ -68,7 +68,7 @@ NpcAiController::NpcAiController(NpcAiSystem& system,const NpcNodeGraph& graph,s
         auto nested=host(*route_actor_);
         NpcAiSend s;s.kind=NpcAiSend::Kind::component;s.transport=1;s.message={NpcAiMessage::Kind::los_result,0,hit};
         nested.send(s);
-        dispatch_npc_ai(component_,s.message,nested);                          // 00151d30
+        dispatch_native(s.message,nested);                          // 00151d30
     };
     construct_npc_path_follower(component_.path,100,start_node);              // 00161840(pf, actor, 100, +3548)
     // 00158bc0: +141 bits 2, 4, 5 set, 6 (with +64 = 0) and 7 clear; bits 0, 1
@@ -365,7 +365,7 @@ NpcAiHost NpcAiController::host(SoloActorSimulation& actor){
     };
     h.send=[this,p](const NpcAiSend& s){
         frame_.sends.push_back(s);
-        if(s.kind==NpcAiSend::Kind::component&&s.transport==0)queue_.push_back(s.message);
+        if(s.kind==NpcAiSend::Kind::component&&s.transport==0)enqueue(s.message);
         else if(s.kind==NpcAiSend::Kind::action&&s.transport==0){
             // The combat actions (aim, lower, fire, reload, look) go to the
             // combat host's pump (N5b); the others to the actor's queue.
@@ -390,20 +390,20 @@ NpcAiHost NpcAiController::host(SoloActorSimulation& actor){
         // component's queue with transport 0.
         else if(s.kind==NpcAiSend::Kind::script&&s.key==npc_script_weapon_fired){
             if(s.transport!=0)throw std::runtime_error("NPC AI: an immediate weapon-fired notice is not hosted");
-            NpcAiMessage m;m.kind=NpcAiMessage::Kind::weapon_fired;m.object=s.object;m.thrown_30=s.byte_38!=0;
-            queue_.push_back(m);
+            NpcAiMessage m;m.kind=NpcAiMessage::Kind::weapon_fired;m.object=s.object;m.thrown_30=s.byte_38!=0;m.value=s.word_28;m.word_2c=s.word_2c;
+            enqueue(m);
         }
         // The perception's dead-object notice (0016c9d0 -> 004ff2a8) to its +3c, the component, transport 0.
         else if(s.kind==NpcAiSend::Kind::script&&s.key==npc_script_pickupable_awareness){
             if(s.transport!=0)throw std::runtime_error("NPC AI: an immediate dead-object notice (004ff2a8) is not hosted");
             NpcAiMessage m;m.kind=NpcAiMessage::Kind::pickupable_awareness;m.object=s.object;
-            queue_.push_back(m);
+            enqueue(m);
         }
         // 0016f2d0: Event_Send(AITimeElapsedMsg, self, 0) to the component (132fx2).
         else if(s.kind==NpcAiSend::Kind::script&&s.key==npc_script_time_elapsed){
             if(s.transport!=0)throw std::runtime_error("NPC AI: an immediate TimeElapsed notice (004ff280) is not hosted");
             NpcAiMessage m;m.kind=NpcAiMessage::Kind::time_elapsed;
-            queue_.push_back(m);
+            enqueue(m);
         }
         else if(s.kind==NpcAiSend::Kind::script){
             if(s.transport!=0)throw std::runtime_error("NPC AI: an immediate script notification is not hosted");
@@ -444,6 +444,27 @@ void NpcAiController::fire_notice(std::uint64_t target,bool continuation){
     if(!h.attack)throw std::runtime_error("NPC AI: the fire notice +cc (0014f460) needs the attack stages' host (combat and perception links)");
     npc_fire_notice(component_,system_,target,continuation,h);
 }
+void NpcAiController::dispatch_native(const NpcAiMessage& message,NpcAiHost& h){
+    // cNetPlayer native receiver 002d83b0 is inert. Keep queue/filter handling
+    // in pump(), but never fall through to the backing NPC state machine.
+    if(port_remote_controlled_)return;
+    // 002d4ff0 delegates only path and CAS to 00151d30. NetPath has its
+    // separate receiver; other native notifications are accepted without AI effects.
+    if(remote_&&message.kind!=NpcAiMessage::Kind::path&&message.kind!=NpcAiMessage::Kind::controller)return;
+    dispatch_npc_ai(component_,message,h);
+}
+void NpcAiController::port_remote_controlled(bool on){
+    if(port_remote_controlled_==on)return;
+    ++component_generation_;
+    queue_.clear();pending_.clear();
+    port_remote_controlled_=on;
+}
+void NpcAiController::enqueue(NpcAiMessage message){
+    ControllerMessageTarget target;
+    if(message.kind==NpcAiMessage::Kind::controller&&controller_message_target_)
+        target=controller_message_target_();
+    queue_.push_back({std::move(message),std::move(target)});
+}
 void NpcAiController::snapshot(){pending_=std::move(queue_);queue_.clear();}
 void NpcAiController::pump(SoloActorSimulation& actor){
     if(keep_history_)history_.push_back(std::move(frame_));
@@ -453,12 +474,27 @@ void NpcAiController::pump(SoloActorSimulation& actor){
     // rebuilt by every host() call (update, always_run, nested sends), so
     // only the route actor it records is kept.
     if(pending.empty()){route_actor_=&actor;return;}
+    const auto generation=component_generation_;
     auto h=host(actor);
-    for(const auto& m:pending){
+    for(const auto& queued:pending){
+        const auto& m=queued.message;
+        // Each original queued target is the old component, not this stable wrapper.
+        if(component_generation_!=generation)break;
+        if(queued.target.alive&&!queued.target.alive())continue;
         frame_.delivered.push_back(m);
+        if(system_.network_game){
+            if(!system_.network_host)throw std::runtime_error("NPC queue: missing session authority for 003c8de0");
+            if(!system_.network_host()){dispatch_native(m,h);continue;}
+        }
+        if(m.kind==NpcAiMessage::Kind::controller&&queued.target.filter){
+            if(queued.target.filter())continue;
+            // A script may replace/destroy the receiver while returning unhandled.
+            if(component_generation_!=generation)break;
+            if(queued.target.alive&&!queued.target.alive())continue;
+        }
         if(m.kind==NpcAiMessage::Kind::weapon_fired){
             // 003c8de0: the script filter +38 (0014a6c0) first.
-            const bool handled=weapon_fired_filter_&&weapon_fired_filter_(m.object,m.thrown_30);
+            const bool handled=weapon_fired_filter_&&weapon_fired_filter_(m.object,m.thrown_30,m.value,m.word_2c);
             frame_.weapon_fired.push_back({m.object,handled});
             if(handled)continue;
         }
@@ -468,17 +504,16 @@ void NpcAiController::pump(SoloActorSimulation& actor){
             if(handled)continue;
         }
         if(m.kind==NpcAiMessage::Kind::time_elapsed){
-            // 003c8de0: the script filter +38 (0014a6c0) first; 00151d30 never loads the key and the base
-            // handler 003cb210 drops it, so nothing follows either way (132fx2).
-            (void)(time_elapsed_filter_&&time_elapsed_filter_());
-            continue;
+            // 003c8de0 filters first. Unhandled timers still enter 00151d30's
+            // current-mode preamble before the base handler drops the unknown key.
+            if(time_elapsed_filter_&&time_elapsed_filter_())continue;
         }
         if(m.kind==NpcAiMessage::Kind::mode_change){
             const bool handled=mode_change_filter_&&mode_change_filter_(m.event);
             frame_.mode_change.push_back({m.event,handled});
             if(handled)continue;
         }
-        dispatch_npc_ai(component_,m,h);                                        // 00151d30
+        dispatch_native(m,h);                                        // 00151d30
     }
 }
 void NpcAiController::always_run(SoloActorSimulation& actor,float dt){
@@ -571,6 +606,8 @@ void NpcAiController::destroy_for_delete(SoloActorSimulation& actor,const std::f
     destroy_component(actor,generator_cleanup);
 }
 void NpcAiController::activated(SoloActorSimulation& actor){
+    if(port_remote_controlled_)return; // cNetPlayer virtual +48 = 001753d0 (no-op)
+
     if(remote_){remote_activate(actor);return;}                                // 002d40a0 (132ln5h13)
     auto h=host(actor);
     NpcAiActivationHost act;act.actor_id=actor_id_;
@@ -623,6 +660,8 @@ void NpcAiController::debug_observe_startup_motion(SoloActorSimulation& actor){
 }
 #endif
 void NpcAiController::deactivated(SoloActorSimulation& actor){
+    if(port_remote_controlled_)return; // cNetPlayer virtual +4c = 001753e0 (no-op)
+
     if(remote_){remote_deactivate(actor,false);return;}                       // 002d4460 (132ln5h13)
     auto h=host(actor);
     NpcAiDeactivationHost d;
@@ -642,6 +681,8 @@ void NpcAiController::deactivate_anonymous(SoloActorSimulation& actor){
     frame_.skipped.insert(frame_.skipped.end(),skipped.begin(),skipped.end());
 }
 void NpcAiController::deactivate(SoloActorSimulation& actor){
+    if(port_remote_controlled_)return; // cNetPlayer virtual +4c = 001753e0 (no-op)
+
     if(remote_){remote_deactivate(actor,false);return;}                       // the remote's +4c, 002d4460 (132ln5h13)
     auto h=host(actor);
     NpcAiDeactivationHost d;
@@ -660,7 +701,7 @@ std::uint8_t NpcAiController::death_code_84(SoloActorSimulation& actor,std::uint
         NpcAiSend s;s.kind=NpcAiSend::Kind::component;s.transport=1;s.message={NpcAiMessage::Kind::path,e.event,e.value};
         s.message.word_2c=e.second_2c;
         h.send(s);
-        dispatch_npc_ai(component_,s.message,h);
+        dispatch_native(s.message,h);
     };
     return npc_death_code_84(component_.path,graph_,code,deliver);             // 0014f3f0 (+1b0)
 }
@@ -711,7 +752,8 @@ void NpcAiController::death_notice_7c(SoloActorSimulation& actor,const ActorDeat
     NpcDeathNoticeHost h;
     h.actor=actor.handle();
     h.actor_root={1,actor.byte_2d(),0};                                       // +2c = 1, +2e = 0 (constructor 003cf120 / 003cf130)
-    h.actor_3468=actor.pickupable_3468();h.actor_3488=0;
+    h.actor_3468=actor.pickupable_3468();
+    h.actor_3488=combat_.ignition_credit_3488?combat_.ignition_credit_3488():0;
     if(combat_.secondary)h.secondary=combat_.secondary();
     h.killer=combat_.killer;h.killer_hostile=combat_.killer_hostile;h.remote_statistics=combat_.remote_statistics;
     h.statistics=combat_.statistics;h.random=combat_.random;
@@ -787,13 +829,14 @@ void NpcAiController::script_weapon(const char* what,const std::function<void(We
     WeaponInventory* inventory=combat_.inventory();
     if(!inventory)throw std::runtime_error(std::string("NPC AI: ")+what+" for an actor without a combat inventory (+3524)");
     WeaponInventoryHost ih;ih.player=false;ih.attached=combat_.attached;ih.apply=combat_.apply;    // an AI component's +54 answers 0
+    ih.network=combat_.inventory_network;
     std::vector<WeaponInventoryEvent> inventory_events;
     WeaponInventoryOps ops(*inventory,*combat_.database,ih,inventory_events);
     body(ops);
     for(const auto& e:inventory_events){
         if(e.kind==WeaponInventoryEvent::Kind::attach&&!combat_.apply)
             throw std::runtime_error(std::string("NPC AI: ")+what+": attached weapon models (record +13c, 0038c7d0) are not hosted");
-        if(e.kind==WeaponInventoryEvent::Kind::clear_attach_24a2)
+        if(e.kind==WeaponInventoryEvent::Kind::clear_attach_24a2&&!combat_.apply)
             throw std::runtime_error(std::string("NPC AI: ")+what+": the slot-6/7 actor byte +24a2 is not hosted");
     }
     if(combat_.inventory_changed)combat_.inventory_changed();
@@ -804,24 +847,30 @@ void NpcAiController::dead_state_drop(SoloActorSimulation& actor){
     WeaponInventory* inventory=combat_.inventory();
     if(!inventory)throw std::runtime_error("NPC AI: the dead-state drop 001a3520 for an actor without a combat inventory");
     WeaponInventoryHost ih;ih.player=false;ih.apply=combat_.apply;
+    ih.network=combat_.inventory_network;
     std::vector<WeaponInventoryEvent> inventory_events;
     WeaponInventoryOps ops(*inventory,*combat_.database,ih,inventory_events);
-    if(backpack_3464_!=0&&combat_.backpack_cleared_3464&&combat_.backpack_cleared_3464(backpack_3464_))backpack_3464_=0;   // 00254770
+    if(combat_.backpack_owner_3464)if(const auto value=combat_.backpack_owner_3464())backpack_3464_=*value;
     NpcDeadDropView v;
     v.backpack_3464=backpack_3464_;v.armor_33a0=actor.health().armor_33a0;v.max_armor_339c=actor.health().max_armor_339c;
     v.root={1,actor.byte_2d(),0};v.pickupable_3468=actor.pickupable_3468();v.byte_14=actor.byte_14();
     NpcDeadDropHost h;
-    h.items_3528=combat_.items_3528;h.create_backpack=combat_.create_backpack;
+    h.items_3528=combat_.items_3528;
+    if(combat_.create_backpack)h.create_backpack=[this]{
+        // 001a35d0 publishes +3464 before inventory transfer and message callbacks.
+        backpack_3464_=combat_.create_backpack();
+        return backpack_3464_;
+    };
     h.add_weapon=combat_.add_backpack_weapon;h.add_armor=combat_.add_backpack_armor;
     h.network_send=combat_.backpack_network_created;
-    if(const auto backpack=npc_dead_inventory_drop(ops,*combat_.database,v,h))backpack_3464_=*backpack;
+    (void)npc_dead_inventory_drop(ops,*combat_.database,v,h);
     if(combat_.inventory_changed)combat_.inventory_changed();
     frame_.inventory_events.insert(frame_.inventory_events.end(),inventory_events.begin(),inventory_events.end());
 }
 void NpcAiController::controller_message(SoloActorSimulation&,std::int32_t code){
     if(port_hold_code6_&&code==6){port_code6_held_=true;return;}             // port-only (--coop-partner)
     NpcAiMessage m;m.kind=NpcAiMessage::Kind::controller;m.event=static_cast<std::uint8_t>(code);
-    queue_.push_back(m);                                                      // transport 0
+    enqueue(m);                                                      // transport 0
 }
 void NpcAiController::port_release_code6(SoloActorSimulation& actor){
     port_hold_code6_=false;
@@ -834,7 +883,14 @@ void NpcAiController::controller_message_immediate(SoloActorSimulation& actor,st
     NpcAiMessage m;m.kind=NpcAiMessage::Kind::controller;m.event=static_cast<std::uint8_t>(code);
     frame_.delivered.push_back(m);
     auto h=host(actor);
-    dispatch_npc_ai(component_,m,h);                                          // 00151d30
+    dispatch_native(m,h);                                          // 00151d30
+}
+void NpcAiController::hotbox_message_immediate(SoloActorSimulation& actor,const HotboxActorEvent& event){
+    NpcAiMessage m;m.kind=NpcAiMessage::Kind::hotbox;m.event=event.payload;
+    m.value=std::bit_cast<std::int32_t>(event.code);m.word_2c=std::bit_cast<std::int32_t>(event.word_2c);
+    frame_.delivered.push_back(m);
+    auto h=host(actor);
+    dispatch_native(m,h); // 00151d30: eligibility, state handler, base fallback
 }
 bool NpcAiController::alive_or_eligible(SoloActorSimulation& actor){
     const auto life=actor.life_state();                                       // virtual +108
@@ -1086,7 +1142,7 @@ void NpcAiController::script_activate_by_radius_off(){
 }
 void NpcAiController::script_activate_body_toss(bool flag){
     NpcAiMessage m;m.kind=NpcAiMessage::Kind::body_toss;m.value=flag?1:0;
-    queue_.push_back(m);
+    enqueue(m);
 }
 void NpcAiController::script_set_disguise(SoloActorSimulation& actor,std::uint32_t a1){
     actor.set_disguise_3469(npc_disguise_store(actor.eligible(),actor.disguise_3469(),a1));

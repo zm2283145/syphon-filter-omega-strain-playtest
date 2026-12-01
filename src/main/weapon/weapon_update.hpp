@@ -11,10 +11,13 @@
 #include "weapon_discharge.hpp"
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 namespace omega {
 
 struct WeaponUpdateHost {
+    // Original controller +54 for the visibility branch, independently of discharge hosting.
+    std::optional<bool> controller_player;
     // The burst target's weak handle (+90 object, +94 its +c) still resolves.
     std::function<bool(std::uint64_t object,std::int32_t id)> valid;
     // Muzzle smoke gates: actor +38 (0x80 after the draw pass) and the float at
@@ -37,7 +40,8 @@ std::int32_t weapon_carried_value(const WeaponInventory& inventory,const WeaponD
 void stop_weapon_loop_sound(WeaponInventory& inventory,const WeaponDatabase& database,std::uint8_t hand,
     std::vector<WeaponDischargeEvent>& events);
 // 00144080. `discharge` is the host of the burst continuation shots (its
-// player answer also selects the carried-value message).
+// player answer is the fallback for the carried-value message when no live
+// controller_player answer is supplied).
 void update_weapon_inventory(WeaponInventory& inventory,const WeaponDatabase& database,float dt,const WeaponUpdateHost& host,
     const WeaponDischargeHost& discharge,std::vector<WeaponDischargeEvent>& events);
 

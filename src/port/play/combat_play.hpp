@@ -195,6 +195,8 @@ struct CombatPlayConfig {
     // Agent-data unlocks (00332f90 0, 1 and 2) and IncreasedAmmo (5): explicit
     // (unlock 1, the dual pistols, is read by the backpack pickup 00254da0).
     std::optional<bool> agent_unlock_0,agent_unlock_1,agent_unlock_2,increased_ammo;
+    // Network player role and its own AgentData perk 5; nullopt means an NPC.
+    std::function<std::optional<bool>(std::size_t)> network_ammo_perk;
     std::vector<CombatTerrainObject> terrain;
     // The population objects (GOB) a bullet can end on (bullet_static_los: the
     // model COL's owner): their +c (nullopt: not one) and their damage virtual
@@ -645,6 +647,9 @@ public:
     // A received actor action addressed to any human, including this console's
     // player. Accepts only the hosted aim/look, fire, and reload action forms.
     void queue_network_actor_action(std::size_t actor,const NpcAiSend& action);
+    // Already at the ordered message-delivery boundary; preserve output until end_frame.
+    using NestedNetworkAction = std::function<void(std::size_t,const NpcAiSend&)>;
+    void receive_network_actor_action(std::size_t actor,const NpcAiSend& action, NestedNetworkAction nested = {});
     // The NPC perception link (NpcAiController::set_perception_link): each
     // think builds the NpcPerceptionHost from the actor world. The observer:
     // +2c/+2d/+2e, its eye +c0(-1), the head node 14 world matrix (00133ed0,
@@ -779,6 +784,9 @@ public:
     bool flashlight_on(std::size_t actor) const;
     // Promote a networked human stand-in to role 3's inventory object and
     // flashlight without changing its remote controller. No local pad path.
+    // 002c6b70: fresh role-3 inventory, six signed packet items in order,
+    // then select item zero before activation. No placeholder roster grants.
+    void initialize_remote_human_inventory(std::size_t actor,const std::array<std::int16_t,6>& items);
     void create_remote_flashlight(std::size_t actor);
     void set_remote_flashlight(std::size_t actor,bool on);
     void release_remote_flashlight(std::size_t actor);

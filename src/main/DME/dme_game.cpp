@@ -1205,6 +1205,19 @@ std::uint32_t recv_character_002c7810(LevelLoadMemory& m, LevelLoadHost& host, s
     return 0x430;
 }
 
+std::array<std::array<float,4>,4> network_character_creation_matrix(
+    const std::array<float,3>& angles,const std::array<float,3>& position){
+    const float x=angles[0],y=angles[1],z=angles[2];
+    const float cy=game_cosf(y),sy=game_sinf(y);
+    const float cx=game_cosf(x),sx=game_sinf(x);
+    const float cz=game_cosf(z),sz=game_sinf(z);
+    const float szcy=sz*cy,szsy=sz*sy,czcy=cz*cy,czsy=cz*sy;
+    return {{{czcy-szsy*sx,szcy+czsy*sx,-cx*sy,0},
+             {-sz*cx,cz*cx,sx,0},
+             {czsy+szcy*sx,szsy-czcy*sx,cx*cy,0},
+             {position[0],position[1],position[2],1}}};
+}
+
 void create_remote_human_002c6b70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t client,
                                   std::uint32_t stack) {
     const auto sp = stack - 0x620;
@@ -1219,24 +1232,12 @@ void create_remote_human_002c6b70(LevelLoadMemory& m, LevelLoadHost& host, std::
         host.call(m, 0x40b720, {r32(m, kCharacterList), old});
         host.call(m, 0x3cb230, {find(sp + 0x610), 0x3dcccccdU});  // f12 = 0.1
     }
-    const float x = rf(m, msg + 8), y = rf(m, msg + 0xc), z = rf(m, msg + 0x10);
-    const float cy = game_cosf(y), sy = game_sinf(y);  // 00140e80 / 00140e70
-    const float cx = game_cosf(x), sx = game_sinf(x);
-    const float cz = game_cosf(z), sz = game_sinf(z);
-    const float szcy = sz * cy, szsy = sz * sy, czcy = cz * cy, czsy = cz * sy;
-    // 00140e20: the rows (f12 f15 f18 0) (f13 f16 f19 0) (f14 f17 stack 0); the fourth row is the position.
-    const auto matrix = sp + 0x5a0;
-    const float rows[3][3] = {
-        {czcy - szsy * sx, szcy + czsy * sx, -cx * sy},
-        {-sz * cx, cz * cx, sx},
-        {czsy + szcy * sx, szsy - czcy * sx, cx * cy},
-    };
-    for (std::uint32_t r = 0; r < 3; ++r) {
-        for (std::uint32_t c = 0; c < 3; ++c) wf(m, matrix + r * 16 + c * 4, rows[r][c]);
-        w32(m, matrix + r * 16 + 12, 0);
-    }
-    for (std::uint32_t k = 0; k < 12; k += 4) w32(m, matrix + 0x30 + k, r32(m, msg + 0x14 + k));
-    w32(m, matrix + 0x3c, 0x3f800000);
+    const auto rows=network_character_creation_matrix(
+        {rf(m,msg+8),rf(m,msg+0xc),rf(m,msg+0x10)},
+        {rf(m,msg+0x14),rf(m,msg+0x18),rf(m,msg+0x1c)});
+    const auto matrix=sp+0x5a0;
+    for(std::uint32_t r=0;r<4;++r)for(std::uint32_t c=0;c<4;++c)
+        wf(m,matrix+r*16+c*4,rows[r][c]);
     w32(m, sp + 0x61c, r32(m, msg + 4));
     host.call(m, 0x406ec0, {sp + 0x160, msg + 0x30});
     const auto world = r32(m, r32(m, 0x4ffc0c) + 0x30);
@@ -1970,7 +1971,8 @@ void remote_actions_002d7ed0(LevelLoadMemory& m, LevelLoadHost& host, std::uint3
         remote_fire_002d7d10(m, host, self, sp);
 }
 
-void remote_controller_update_002d83c0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self, std::uint32_t stack) {
+void remote_controller_update_002d83c0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self, std::uint32_t stack,
+                                      const NetworkWeaponComparison& comparison,const std::function<void()>& before_target) {
     const auto sp = stack - 0x40;
     const auto net_block = [&] { return r32(m, r32(m, self + 0x4c) + 0x3584); };
     if (!r32(m, self + 0x44)) {
@@ -1982,8 +1984,10 @@ void remote_controller_update_002d83c0(LevelLoadMemory& m, LevelLoadHost& host, 
     if (r32(m, self + 0x44) && r32(m, self + 0x48)) {
         const auto wanted = sext16(r16(m, r32(m, self + 0x48) + 6));
         const auto inventory = r32(m, r32(m, self + 0x4c) + 0x3524);
-        if (held_item(m, inventory) != wanted) host.call(m, 0x1439b0, {inventory, wanted});
+        if(comparison)comparison(inventory,wanted);
+        else if (held_item(m, inventory) != wanted) host.call(m, 0x1439b0, {inventory, wanted});
     }
+    if(before_target)before_target();
     std::uint32_t target = 0;
     if (const auto block = r32(m, self + 0x44)) {
         w32(m, sp + 0x3c, r32(m, block + 8));
@@ -3394,6 +3398,11 @@ void net_record_init_00316a00(LevelLoadMemory& m, std::uint32_t p) {
 std::uint32_t net_record_release_00316a30(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t p, std::uint32_t mode) {
     if (p && static_cast<std::int16_t>(mode & 0xffffU) > 0) host.call(m, 0x100740, {p, mode});
     return p;
+}
+
+std::uint32_t net_map_field_001bb080(const LevelLoadMemory& m, std::uint32_t id) {
+    const auto node = rb_map_find(m, kNetMap, id);
+    return node == kNetMap + 4 ? 0U : node + 0x10;
 }
 
 std::uint32_t net_map_object_003fbb10(LevelLoadMemory& m, std::uint32_t id) {
@@ -5758,7 +5767,8 @@ void player_net_update_001770f0(LevelLoadMemory& m, LevelLoadHost& host, std::ui
 }
 
 // ---- the human's network section and the animation fields (checkpoint 132ln5h4; NET_INLEVEL.md 4.15) ----------
-void human_weapon_sync_001b2d20(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t human) {
+void human_weapon_sync_001b2d20(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t human,
+                              const NetworkWeaponComparison& comparison) {
     const auto held_weapon = [&] {
         const auto inv = r32(m, human + 0x3524);
         const auto slot = r8(m, inv + 0x84);
@@ -5774,7 +5784,8 @@ void human_weapon_sync_001b2d20(LevelLoadMemory& m, LevelLoadHost& host, std::ui
         if (!counters) return;
         const auto inv = r32(m, human + 0x3524);
         const auto want = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(m.read(counters + 6, 2))));
-        if (held_weapon() != want) host.call(m, 0x1439b0, {inv, want});
+        if(comparison)comparison(inv,want);
+        else if (held_weapon() != want) host.call(m, 0x1439b0, {inv, want});
         return;
     }
     const auto block = r32(m, human + 0x3584);
@@ -7258,6 +7269,14 @@ constexpr std::uint32_t kGeneratorReleaseMessage = 0x4db600, kGeneratorMessageBa
 constexpr std::uint32_t kGeneratorBaseType = 0x4a4a70, kGeneratorBaseSerialType = 0x4f56c8;
 }  // namespace
 
+std::uint32_t generator_base_message_destroy_00157d90(LevelLoadMemory& m, LevelLoadHost& host,
+                                                     std::uint32_t msg, std::uint32_t flag) {
+    if (!msg) return msg;
+    w32(m,msg,kGeneratorMessageBase);host.call(m,0x3c9d60,{msg,0});
+    if(static_cast<std::int16_t>(flag&0xffffU)>0)host.call(m,0x100740,{msg,0});
+    return msg;
+}
+
 std::uint32_t generator_release_message_destroy_00157d20(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
                                                          std::uint32_t flag) {
     if (!msg) return msg;
@@ -7284,6 +7303,57 @@ std::uint32_t generator_release_message_clone_00222410(LevelLoadMemory& m, Level
     return copy;
 }
 
+// Generator_22.c: the three base/notice clones have no release-code byte.
+namespace {
+std::uint32_t clone_generator_notice(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                    std::uint32_t vtable, std::uint32_t file, std::uint32_t line) {
+    heap_enter(m, host);
+    const auto copy = host.call(m, 0x36b180, {0, 0x28, file, line});
+    heap_leave(m, host);
+    if (copy) {
+        w32(m, copy, kMessageBase);
+        for (std::uint32_t o = 4; o < 0x20; o += 4) w32(m, copy + o, r32(m, msg + o));
+        w8(m, copy + 0x20, r8(m, msg + 0x20));
+        w32(m, copy, kGeneratorMessageBase);
+        w32(m, copy + 0x24, r32(m, msg + 0x24));
+        w32(m, copy, vtable);
+    }
+    return copy;
+}
+}  // namespace
+
+std::uint32_t despawned_npc_message_clone_00222530(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg) {
+    return clone_generator_notice(m, host, msg, 0x4db620, 0x4a4c98, 207);
+}
+
+std::uint32_t spawned_npc_message_clone_00222640(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg) {
+    return clone_generator_notice(m, host, msg, 0x4db640, 0x4a4ca8, 191);
+}
+
+std::uint32_t generator_base_message_clone_00222750(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg) {
+    return clone_generator_notice(m, host, msg, 0x4db660, 0x4a4cb8, 163);
+}
+
+std::uint32_t despawned_npc_message_destroy_0021d990(LevelLoadMemory& m, LevelLoadHost& host,
+                                                     std::uint32_t msg, std::uint32_t flag) {
+    if (!msg) return msg;
+    w32(m, msg, 0x4db620);
+    w32(m, msg, kGeneratorMessageBase);
+    host.call(m, 0x3c9d60, {msg, 0});
+    if (static_cast<std::int16_t>(flag & 0xffffU) > 0) host.call(m, 0x100740, {msg, 0});
+    return msg;
+}
+
+std::uint32_t spawned_npc_message_destroy_0021da00(LevelLoadMemory& m, LevelLoadHost& host,
+                                                     std::uint32_t msg, std::uint32_t flag) {
+    if (!msg) return msg;
+    w32(m, msg, 0x4db640);
+    w32(m, msg, kGeneratorMessageBase);
+    host.call(m, 0x3c9d60, {msg, 0});
+    if (static_cast<std::int16_t>(flag & 0xffffU) > 0) host.call(m, 0x100740, {msg, 0});
+    return msg;
+}
+
 std::uint32_t generator_release_message_serialise_0021d370(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
                                                            std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap,
                                                            std::uint32_t buf) {
@@ -7299,6 +7369,39 @@ std::uint32_t generator_release_message_serialise_0021d370(LevelLoadMemory& m, L
     w16(m, buf + 0x10, r8(m, msg + 0x28));
     w8(m, buf + 8, 3);
     return result;
+}
+
+namespace {
+std::uint32_t serialise_generator_notice(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+                                        std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap,
+                                        std::uint32_t buf, std::uint8_t kind) {
+    if (cap < 0x14 || !buf) return 0xffffffffU;
+    message_header_003c9ca0(m, host, msg, key, cap, buf);
+    w32(m, buf + 0xc, r32(m, r32(m, msg + 0x24) + 0xc));
+    w8(m, buf + 8, 0);
+    std::uint32_t result = 0xffffffffU;
+    if (typeptr) {
+        w32(m, typeptr, r32(m, kGeneratorBaseSerialType));
+        result = 0x14;
+    }
+    if (kind) w8(m, buf + 8, kind);  // only derived Pack writes the tag after the type output
+    return result;
+}
+}  // namespace
+
+std::uint32_t generator_base_message_serialise_0021d580(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+    std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap, std::uint32_t buf) {
+    return serialise_generator_notice(m, host, msg, key, typeptr, cap, buf, 0);
+}
+
+std::uint32_t spawned_npc_message_serialise_0021d4d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+    std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap, std::uint32_t buf) {
+    return serialise_generator_notice(m, host, msg, key, typeptr, cap, buf, 1);
+}
+
+std::uint32_t despawned_npc_message_serialise_0021d420(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg,
+    std::uint32_t key, std::uint32_t typeptr, std::uint32_t cap, std::uint32_t buf) {
+    return serialise_generator_notice(m, host, msg, key, typeptr, cap, buf, 2);
 }
 
 std::uint32_t generator_base_message_receive_0021d6c0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t buf,

@@ -57,10 +57,11 @@ struct NpcAiMessage {
     // time_elapsed (132fx2): AITimeElapsedMsg (004ff280, vtable 004dcc10, no fields past the header) that
     // cAI::NextFrame 0016f2d0 sends to the component when the script timer +58 crosses 0; the pump offers it
     // to the script filter (0014a6c0) and the base handler 003cb210 drops it unhandled.
-    enum class Kind : std::uint8_t {ai,path,mode_change,controller,los_result,weapon_fired,body_toss,pickupable_awareness,time_elapsed} kind{};
+    enum class Kind : std::uint8_t {ai,path,mode_change,controller,los_result,weapon_fired,body_toss,pickupable_awareness,time_elapsed,hotbox} kind{};
+    // hotbox: event = +24 enter/exit; value = +28 zone code; word_2c retained.
     std::uint8_t event{};
-    std::int32_t value{-1};
-    std::int32_t word_2c{};                                   // AI event 7: the cause (0016cf10); path event 0: a node search's second node (N5c); not written by other senders
+    std::int32_t value{-1}; // weapon_fired: captured weapon ID (+28)
+    std::int32_t word_2c{};                                   // AI event 7: the cause (0016cf10); path event 0: a node search's second node (N5c); weapon_fired: captured count (+2c)
     std::uint64_t object{};                                   // weapon_fired: the target (+24; 0: none); pickupable_awareness: the dead object (+24)
     bool thrown_30{};                                         // weapon_fired: +30, the held hold class (001437a0) is 1 (132sx10)
     bool operator==(const NpcAiMessage&) const=default;
@@ -359,6 +360,8 @@ struct NpcAiSystem {
     // gobj, 45, 4, node) 002d7290 (len 4: every peer; PORT-ONLY boundary: the play's LanNetCore sends it for the actor's
     // key). Unset outside a network game.
     bool network_game{};
+    // 003c8de0 reads session authority (005721c0) per queued message, not NPC ownership.
+    std::function<bool()> network_host;
     std::function<void(std::uint32_t actor_id,std::int32_t node)> network_node_reached;
     // 134lt18: 0014bff0's carried body in a network game: the first player slot i (cNetObj_GetPlayer(i), i = 0..3, the
     // client index) whose transport +3478 is this actor (nullopt: none). PORT-ONLY boundary: the play answers.

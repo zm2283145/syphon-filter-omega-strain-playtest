@@ -1,3 +1,4 @@
+#include "controller_script_target.hpp"
 #include "mission_script_npcs.hpp"
 #include "caster_bounds.hpp"
 #include "npc_alert.hpp"
@@ -48,6 +49,8 @@ void ActorWorldScriptNpcs::remove(Word npc) {
 void ActorWorldScriptNpcs::connect_one(Word npc, const Entry& e) {
     MissionScriptHost& host = *host_;
     const Word id = npc;
+    play::bind_controller_script_target(*e.controller,host,id,host.remote_player(id));
+    e.controller->set_controller_attachment([&host,id]{host.reattach_npc_script(id);});
     world_.actor(e.actor).set_ai_notification_filter([this, &host, id](const ActorAiNotification& n) {
         // An original-wire player can reuse this figure's record (002c6b70).
         // Its script projection is now cNetPlayer, not the stand-in AI. Base
@@ -74,7 +77,7 @@ void ActorWorldScriptNpcs::connect_one(Word npc, const Entry& e) {
         // AIBodyMovedMsg (004ff2b0): +24 the carrier, +28 PickedUp.
         if (n.key == actor_body_moved_message_key)
             return host.deliver_ai_body_moved(id, n.network_received && !n.object ? std::nullopt : record_of_actor(n.object),
-                                              n.value != 0, !(n.network_received && !n.object));
+                                              static_cast<std::uint8_t>(n.value), !(n.network_received && !n.object));
         // AIDisguiseTakenMsg (004ff2b8): +24 the taker.
         if (n.key == actor_disguise_taken_message_key)
             return host.deliver_ai_disguise_taken(id, n.network_received && !n.object ? std::nullopt : record_of_actor(n.object),
@@ -99,9 +102,9 @@ void ActorWorldScriptNpcs::connect_one(Word npc, const Entry& e) {
         if (interact_code_) interact_code_(id, object, code);
     });
     // AIWeaponFiredMsg (004ff2a0) to the AI component: +24 the shot's target (0: none).
-    e.controller->set_weapon_fired_filter([this, &host, id](std::uint64_t target, bool thrown) {
+    e.controller->set_weapon_fired_filter([this, &host, id](std::uint64_t target, bool thrown, std::int32_t weapon_id, std::int32_t count) {
         if (host.remote_player(id)) return false;
-        return host.deliver_ai_weapon_fired(id, target != 0, target != 0 ? record_of_actor(target) : std::nullopt, thrown);
+        return host.deliver_ai_weapon_fired(id, target != 0, target != 0 ? record_of_actor(target) : std::nullopt, thrown, weapon_id, count);
     });
     // AIPickupableAwarenessMsg (004ff2a8) to the AI component: +24 the dead pickupable object.
     e.controller->set_pickupable_awareness_filter([this, &host, id](std::uint64_t object) {
@@ -248,6 +251,12 @@ NpcAiComponent* ActorWorldScriptNpcs::component(Word npc) {
     return found == npcs_.end() ? nullptr : &found->second.controller->component();
 }
 
+std::optional<std::array<std::int32_t, 3>> ActorWorldScriptNpcs::remote_node_queries(Word npc) {
+    const auto& state = controller(npc).remote_state();
+    if (!state) return std::nullopt;
+    return std::array<std::int32_t, 3>{state->node_208, state->node_210, state->node_20c};
+}
+
 void ActorWorldScriptNpcs::activate(Word npc) {
     world_.activate(entry(npc).actor);
 }
@@ -277,14 +286,23 @@ bool ActorWorldScriptNpcs::reset_npc(Word npc) {
         // 00148600: owner's virtual +7c (00184cd0, +3598) refuses spawns.
         if (e.controller->generator_spawned()) { handled=true; return; }
         if (!reset_) return;
-        // Component +4c precedes the human destructor and reconstruction.
-        e.controller->deactivate(world_.actor(e.actor));
-        const auto rebuilt = reset_(npc, e.actor);
+        // The host snapshots constructor inputs before +4c; teardown and
+        // reconstruction follow it (00148600), within this same transaction.
+        bool deactivated=false;
+        const auto rebuilt = reset_(npc, e.actor, [&]{
+            if(deactivated)throw std::runtime_error("Script NPCs: reset deactivated twice");
+            e.controller->deactivate(world_.actor(e.actor));
+            deactivated=true;
+        });
+        if(!deactivated)throw std::runtime_error("Script NPCs: reset omitted controller deactivation");
         if (!rebuilt.controller || rebuilt.actor != e.actor || world_.actor(rebuilt.actor).player_controller())
             throw std::runtime_error("Script NPCs: the reset host of NPC " + std::to_string(npc) + " built no AI actor in place");
         auto& slot = npcs_.at(npc);
         slot = Entry{rebuilt.actor, rebuilt.controller};
-        if (host_) connect_one(npc, slot);
+        if (host_) {
+            host_->reattach_npc_script(npc); // rebuilt 001b8130 -> controller's fresh +18 holder
+            connect_one(npc, slot);
+        }
         handled=true;
     };
     if(reset_transaction_)reset_transaction_(reset);
@@ -472,13 +490,25 @@ bool ActorWorldScriptNpcs::request_look_target(Word npc,bool look,std::uint64_t 
     return true;
 }
 
+std::uint32_t ActorWorldScriptNpcs::received_actor_gobj_id(std::uint64_t object,std::uint32_t fallback) const {
+    if(actor_gobj_id_){
+        if(world_.actor(player_actor_).handle()==object){
+            if(const auto live=actor_gobj_id_(player_actor_))return live;
+        }else for(const auto& [record,e]:npcs_)if(world_.actor(e.actor).handle()==object){
+            if(const auto live=actor_gobj_id_(e.actor))return live;
+            break;
+        }
+    }
+    return fallback;
+}
+
 bool ActorWorldScriptNpcs::receive_npc_grenade_method_002d63e0(std::size_t actor,std::uint32_t id,
     std::uint32_t scatter_word,std::uint32_t flag,std::optional<std::uint64_t> object){
     const Entry* found=nullptr;
     for(const auto& [record,e]:npcs_)if(e.actor==actor){found=&e;break;}
     if(!found||!found->controller->damage_predicates().virtual_58)return false;
     if(!object)return true; // original lookup miss skips +19c entirely
-    npc_set_grenade_target(found->controller->component(),*object,std::bit_cast<std::int32_t>(id),
+    npc_set_grenade_target(found->controller->component(),*object,std::bit_cast<std::int32_t>(received_actor_gobj_id(*object,id)),
         static_cast<float>(scatter_word),flag!=0?1U:0U); // numeric unsigned b, NOT float bits
     return true;
 }
@@ -491,7 +521,7 @@ bool ActorWorldScriptNpcs::receive_npc_look_method_002d63e0(std::size_t actor,st
        (selector!=0x0e&&selector!=0x0f))return false;
     if(!object)return true; // 0040c540 miss: no +128/+12c call
     return found->controller->apply_base_look_method_002d63e0(selector,*object,
-        std::bit_cast<std::int32_t>(a),std::bit_cast<float>(b),std::bit_cast<std::int32_t>(c));
+        std::bit_cast<std::int32_t>(received_actor_gobj_id(*object,a)),std::bit_cast<float>(b),std::bit_cast<std::int32_t>(c));
 }
 
 bool ActorWorldScriptNpcs::receive_npc_path_method_002d63e0(std::size_t actor,std::uint8_t selector,
@@ -513,21 +543,26 @@ bool ActorWorldScriptNpcs::receive_npc_path_method_002d63e0(std::size_t actor,st
     case 0x04:ctl.script_add_awareness_of_players(body);return true;
     case 0x25:{
         if(!object)throw std::runtime_error("0014bd60: received CarryBodyToNode dereferences missing body");
-        const Entry* source=nullptr;
-        for(const auto& [id,e]:npcs_)if(world_.actor(e.actor).handle()==*object){source=&e;break;}
-        if(!source)throw std::runtime_error("0014bd60: received body virtual +108/+58 is not hosted as an NPC");
-        const auto life=world_.actor(source->actor).life_state();
+        std::optional<std::size_t> source;
+        if(world_.actor(player_actor_).handle()==*object)source=player_actor_;
+        else for(const auto& [id,e]:npcs_)if(world_.actor(e.actor).handle()==*object){source=e.actor;break;}
+        if(!source)throw std::runtime_error("0014bd60: received body virtual +108/+58 is not hosted as an actor");
+        const auto life=world_.actor(*source).life_state();
         const auto node=std::bit_cast<std::int32_t>(b);
         if((life==2||life==3)&&ctl.component().mode_44!=8)
             (void)ctl.script_node_gobj_id(node); // original dereferences node only in this branch
-        (void)npc_carry_body_to_node(ctl.component(),life,true,node,std::bit_cast<std::int32_t>(a));
+        auto body_id=a;
+        if(actor_gobj_id_)if(const auto live=actor_gobj_id_(*source))body_id=live;
+        (void)npc_carry_body_to_node(ctl.component(),life,true,node,std::bit_cast<std::int32_t>(body_id));
         return true;
     }
-    case 0x2c:
+    case 0x2c:{
         // Unlike Add/RemoveAwareness, 002d63e0 passes lookup failure to +104.
         // Its base 0014be20 immediately reads null +c; do not quietly drop it.
         if(!object)throw std::runtime_error("0014be20: received MoveToGobj dereferences missing GOBJ");
-        (void)ctl.move_to_object(std::bit_cast<std::int32_t>(a));return true;
+        const auto id=received_actor_gobj_id(*object,a);
+        (void)ctl.move_to_object(std::bit_cast<std::int32_t>(id));return true;
+    }
     case 0x29:if(object)ctl.script_remove_awareness(body,*object);return true;
     case 0x35:ctl.script_resend_awareness(body,object.value_or(0));return true;
     case 0x36:ctl.script_send_new_awareness_of_players();return true;
@@ -833,6 +868,11 @@ std::optional<std::uint8_t> ActorWorldScriptNpcs::move_to_object(Word npc, Word 
         id=ai_object_gobj_id(e,g); // actual runtime human ID, or original unnetworked NPC +c
     }
     const bool remote=e.controller->is_remote()&&!e.controller->port_is_remote_controlled();
+    if(host_&&object==host_->objects().player){
+        if(remote&&npc_method_multiplayer_){
+            AiObject g;g.kind=AiObject::Kind::actor;id=ai_object_gobj_id(e,g);
+        }else if(actor_gobj_id_)if(const auto live=actor_gobj_id_(player_actor_))id=live;
+    }
     if(remote&&npc_method_multiplayer_&&!npc_owner_method_send_)
         throw std::runtime_error("MoveToGobj: owner sender absent");
     // 002d3800: host base first, then mode8 send; wrapper always returns1.
@@ -986,21 +1026,26 @@ std::optional<std::uint8_t> ActorWorldScriptNpcs::carry_body_to_node(Word npc, W
     auto& c=e.controller->component();
     if(!body)throw std::runtime_error("0014bd60/002d36c0: CarryBodyToNode dereferences missing body");
     const bool remote=e.controller->is_remote()&&!e.controller->port_is_remote_controlled();
+    const bool local_player=host_&&body==host_->objects().player;
     auto id=body;
     if(npcs_.contains(body)){AiObject target;target.kind=AiObject::Kind::actor;target.actor=body;id=ai_object_gobj_id(e,target);}
+    else if(local_player){
+        if(remote&&npc_method_multiplayer_){
+            AiObject target;target.kind=AiObject::Kind::actor;id=ai_object_gobj_id(e,target);
+        }else if(actor_gobj_id_)if(const auto live=actor_gobj_id_(player_actor_))id=live;
+    }
     if(remote&&npc_method_multiplayer_&&!npc_owner_method_send_)
         throw std::runtime_error("CarryBodyToNode: owner sender absent");
     if(remote&&npc_method_multiplayer_&&!npc_method_session_host_){
         path_method_send(e,0x25,id,std::bit_cast<std::uint32_t>(node));
         return 1; // 002d36c0 always returns1, independently of body eligibility
     }
-    // 0014bd60 reads the body's virtual +108 and its +58 controller. Only an
-    // NPC actor is hosted as the body (its AI component is the +58 while the
-    // actor lives in the world); other GOBJs have their own +108.
-    if (npcs_.find(body) == npcs_.end())
+    // 0014bd60 accepts a player controller too; only +108 life and a
+    // non-null +58 are tested, not the controller's NPC predicates.
+    if (!local_player && npcs_.find(body) == npcs_.end())
         throw std::runtime_error("CarryBodyToNode (0014bd60): body " + std::to_string(body) +
-                                 " is not an NPC actor; its virtual +108 and +58 are not hosted");
-    const auto life = world_.actor(entry(body).actor).life_state();
+                                 " is not a hosted actor; its virtual +108 and +58 are unavailable");
+    const auto life = world_.actor(local_player?player_actor_:entry(body).actor).life_state();
     if((life==2||life==3)&&c.mode_44!=8)(void)e.controller->script_node_gobj_id(node);
     const auto result=npc_carry_body_to_node(c,life,true,node,std::bit_cast<std::int32_t>(id));
     if(remote){path_method_send(e,0x25,id,std::bit_cast<std::uint32_t>(node));return 1;}

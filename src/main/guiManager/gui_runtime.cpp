@@ -2917,11 +2917,12 @@ std::uint8_t GuiRuntime::oo_event(Widget* w, Widget* sender, std::uint32_t type,
         g.b_2fe8 = 0;
         g.b_23d0 = 0;  // 002cca20(app, 1)
         g.app_30 = 1;
-        g.app_32 = 0;
-        // PORT-ONLY (132ln1): LAN Play is the online branch with g.lan_mode set; the LAN-mode ONLINECN offers
-        // Host / Join instead of the PS2 network configurations (research/LAN_PLAY.md section 4).
+        g.app_32 = lan_play ? 1 : 0;
         g.lan_mode = lan_play ? 1 : 0;
-        next = factory("GuiOnlineConnect", std::string("ONLINECN"));
+        // January prototype LaunchLAN (0028b470): no login or extra Host / Join page.
+        next = lan_play ? factory("GuiCommandCenter", std::string("CMDCENTR"))
+                        : factory("GuiOnlineConnect", std::string("ONLINECN"));
+        if (lan_play && next) next->id10 = 1;
     } else if (sender->name == "offline" || sender->name == "lan") {
         if (sender->name == "offline") {
             g.b_23d0 = 0;  // 002cca20(app, 0)
@@ -3843,7 +3844,7 @@ std::uint8_t GuiRuntime::cc_event(Widget* w, Widget* sender, std::uint32_t type,
         g.level_name = cc_level_names[s2];
         if (sender->name == "play_mission") {
             if (g.app_30) {
-                if (g.app_32) unhosted(0x295d44, "the command centre's mission setup from a lobby room");
+                if (g.app_32 && !g.lan_mode) unhosted(0x295d44, "the command centre's mission setup from a lobby room");
                 // 00295d70: the navigator's op 6 (MSNSETUP); when it fails, (2, "", LOBBY_STR91, this, 0x18)
                 if (!net_navigate(w, 6)) {
                     const std::string m = lobby_string(0x5b);
@@ -3861,6 +3862,15 @@ std::uint8_t GuiRuntime::cc_event(Widget* w, Widget* sender, std::uint32_t type,
             return 1;
         }
         if (sender->name == "join_mission") {
+            if (g.lan_mode) {
+                // Prototype 00281780: the machine opens IALOBBYN, not the online mission-filtered JOINMIS.
+                g.app_32 = 1;
+                g.app_33 = 0;
+                g.app_35 = 1;
+                g.app_state_prev = g.app_state;
+                g.app_state = 3;
+                return 1;
+            }
             if (g.app_32) return 1;
             if (c.sel >= 0 && c.sel < 17 && g.app_248 >= 0) {
                 // 00295ea0: the navigator's op 2 (JOINMIS); when it fails, (2, "", LOBBY_STR91, this, 0x18)

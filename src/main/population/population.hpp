@@ -306,6 +306,8 @@ struct SpawnPose {
     bool node_override{};
 };
 SpawnPose npc_spawn_pose(const Population& population, std::size_t index = 0);
+// Expand the loader pose into the four VU rows passed to 001b5fe0.
+std::array<float,16> npc_spawn_matrix(const SpawnPose& pose);
 // Node +8c, the yaw the node loader 0015c390 derives from the record's basis:
 // row 1 (basis[3..5]) with z = 0 is normalized (vmul, the ACC sum
 // (x^2 + y^2) + 0, vrsqrt Q = 1/sqrt, a zero sum giving the interpreter's

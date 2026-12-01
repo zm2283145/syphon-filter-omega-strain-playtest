@@ -119,9 +119,12 @@ public:
                                       bool send_network=true);
     // The same host answers by value.
     WeaponInventoryHost inventory_host(std::size_t actor,bool increased_ammo,bool send_network=true);
-    // 134x3d: a network game's cNetWeaponMsg sends for this console's player (WeaponInventoryHost::network).
+    // Kind4 cNetWeaponMsg broadcasts for registered targets (registration is checked by the app).
     void set_inventory_network(std::function<void(std::size_t actor,std::uint8_t op,std::uint8_t slot,std::int32_t value)> send){
         inventory_network_=std::move(send);}
+    void send_inventory_network(std::size_t actor,std::uint8_t op,std::uint8_t slot,std::int32_t value){
+        if(inventory_network_)inventory_network_(actor,op,slot,value);
+    }
     // Refuses model attachment, which needs the model's attachment table.
     static void check_inventory_events(const std::vector<WeaponInventoryEvent>& events);
     // Checkpoint 131: with the weapon model library (set before
@@ -136,6 +139,9 @@ public:
     void set_npc_dmg_aim_thresh(std::function<float()> value){npc_dmg_aim_thresh_=std::move(value);}
     // 005721c8 (g_IsMultiplayer) for the discharge host (WeaponDischargeHost::multiplayer).
     void set_multiplayer(bool value){multiplayer_=value;}
+    bool multiplayer()const{return multiplayer_;}
+    void set_inventory_ammo_perk(std::function<std::optional<bool>(std::size_t)> query){inventory_ammo_perk_=std::move(query);}
+    void set_controller_player(std::function<bool(std::size_t)> query){controller_player_=std::move(query);}
     WeaponModelLibrary* weapon_models() const{return models_;}
     // check_inventory_events, except with the library (the events ran).
     void check_events(const std::vector<WeaponInventoryEvent>& events) const;
@@ -245,6 +251,7 @@ public:
     void set_innocent_hit_chance(std::function<float()> chance){innocent_chance_=std::move(chance);}
 private:
     WeaponDischargeHost discharge_host(std::size_t actor,std::vector<CombatEvent>& events);
+    bool controller_is_player(std::size_t actor)const{return controller_player_?controller_player_(actor):actors_.player(actor);}
     BulletPoolHost pool_host(std::vector<CombatEvent>& events);
     std::optional<std::size_t> actor_of(std::uint64_t object) const;
     std::uint8_t target_stance_c8(std::uint64_t object,const char* what);
@@ -256,6 +263,8 @@ private:
     std::vector<WeaponAimState> aims_;
     std::function<float()> npc_dmg_aim_thresh_;
     bool multiplayer_{};
+    std::function<bool(std::size_t)> controller_player_;
+    std::function<std::optional<bool>(std::size_t)> inventory_ammo_perk_;
     std::vector<WeaponInventoryHost> inventory_hosts_;
     std::function<void(std::size_t,std::uint8_t,std::uint8_t,std::int32_t)> inventory_network_;   // 134x3d
     WeaponModelLibrary* models_{};

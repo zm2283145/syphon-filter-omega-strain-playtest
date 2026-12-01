@@ -307,8 +307,9 @@ struct SoloActorSimulation::Impl {
     // navigation block +30ac..+30e0 and the inputs of 001a80e0.
     SoloActorController controller;
     bool player() const{return controller.ai==nullptr;}
+    bool controller_is_player() const{return player()||remote_human_controller;}
     ActorDamageController damage_controller() const{
-        return player()?ActorDamageController{true,false,false}:controller.ai->damage_predicates();}
+        return controller_is_player()?ActorDamageController{true,false,false}:controller.ai->damage_predicates();}
     ActorNavigationTarget navigation;
     // 001a92a0 kind 0xd stores +40 at human +3570. The remote player uses
     // an AI figure in this port, while retail's +58 IsPlayer() is true.
@@ -452,7 +453,11 @@ struct SoloActorSimulation::Impl {
     // the tracker), a hotbox event from a box to the actor and an interaction
     // trigger (0021b790) to a box link.
     struct QueuedMessage {
-        enum class Kind {component,action,box,actor_hotbox,trigger,respawn,checkpoint,object_action,object_code,ai_notification,link,notify_checkpoint,death,carry_pickup,        turn_on_weapon_pickup,out_of_ammo,weapon_vis_change,running_jump,box_trigger} kind{};
+        std::uint32_t stamp{};
+        SoloActorSimulation::ControllerMessageTarget controller_target;
+        std::function<void()> ignition;
+        SoloActorSimulation::WeaponVisChangeScriptFilter visibility_receiver;
+        enum class Kind {component,action,box,actor_hotbox,trigger,respawn,checkpoint,object_action,object_code,ai_notification,link,notify_checkpoint,death,carry_pickup,        turn_on_weapon_pickup,out_of_ammo,weapon_vis_change,running_jump,box_trigger,ignition} kind{};
                 std::int32_t code{};                               // kind out_of_ammo: the item (+24); weapon_vis_change: the value (+24)
         std::size_t box{};std::uint8_t payload{};std::uint32_t word{};
         ActorJumpZoneMessage jump_zone;
@@ -470,8 +475,16 @@ struct SoloActorSimulation::Impl {
         HotboxType3Trigger box_trigger;                    // kind box_trigger
     };
     std::vector<QueuedMessage> queue;
+    std::function<std::uint32_t()> message_clock;
+    std::uint32_t respawn_stamp_3594{};
+    std::uint8_t network_death_code_3590{};
     std::vector<QueuedMessage> pump_snapshot;              // the pump's snapshot of queue
-    void queue_component(std::int32_t code){QueuedMessage m;m.kind=QueuedMessage::Kind::component;m.code=code;queue.push_back(m);}
+    std::function<SoloActorSimulation::ControllerMessageTarget()> controller_message_target;
+    void queue_component(std::int32_t code){
+        QueuedMessage m;m.kind=QueuedMessage::Kind::component;m.code=code;
+        if(controller_message_target)m.controller_target=controller_message_target();
+        queue.push_back(std::move(m));
+    }
     void queue_action(std::int32_t code){QueuedMessage m;m.kind=QueuedMessage::Kind::action;m.code=code;queue.push_back(m);}
     // Object actions (actor_object_action.hpp) and the world's active object
     // list 004ffb50 +c4. The objects an object action targeted receive the
@@ -529,6 +542,7 @@ struct SoloActorSimulation::Impl {
     SoloActorSimulation::NotifyCheckpointScriptFilter notify_checkpoint_filter;
     SoloActorSimulation::OutOfAmmoScriptFilter out_of_ammo_filter;
     SoloActorSimulation::WeaponVisChangeScriptFilter weapon_vis_change_filter;
+    SoloActorSimulation::WeaponVisChangeScriptFilter remote_weapon_vis_change_filter;
     std::uint8_t lead_foot_31dd{};
     // Footsteps (set_footstep_hooks): the gait's +351c and the floor surface
     // byte physical +141 (001e1b70 on each floor-probe hit; 0 until the first).
@@ -573,6 +587,7 @@ struct SoloActorSimulation::Impl {
     PlayerButtonActorView button_actor() const;
     void send_pad_action(std::int32_t action,bool alternate);
     void detect_edges(ActorEdgePresetState& state);
+    void deliver_ledge_action(const ActorLedgeActionMessage& message);
     void deliver_edge_messages(const std::vector<ActorEdgeMessage>& messages);
     void receive_motion_effect(const MotionEffect& effect,const MotionDeliveryView& view);
     ActorHangMotionHost hang_host();
@@ -581,6 +596,13 @@ struct SoloActorSimulation::Impl {
     void catch_ledge(ActorJumpPhysical&);
     void jump_to_grab(const RootParentTransform& edge);
     void deliver_queued();
+    bool consume_ai_notification(const ActorAiNotification& notification);
+    void deliver_basic_message(const QueuedMessage& message);
+    void consume_respawn(std::uint32_t stamp);
+    void consume_death(std::int32_t code);
+    void deliver_object_message(const QueuedMessage& message);
+    QueuedMessage received_object_message(const TypedObjectAction& packet,ObjectActionResolver resolve);
+    void consume_cancel_request(std::uint8_t kind,std::uint32_t count);
     void store_checkpoint(const std::array<float,3>& position,float yaw,std::string label);
     void advance_respawn_poll();
     void update_air_state(float dt);
@@ -879,7 +901,8 @@ void SoloActorSimulation::Impl::build_hosts(){
     // the class word 0049d010 (001b6ab0 passes it to 00393760) and always has
     // its +58 component, whose virtual +58 / +54 answer 0 / 1 for the player
     // and 1 / 0 for the AI (0015b7e0, 0012f370; see the damage controller):
-    // every actor publishes +346d (001e5e18..001e5ea8), the only reader of
+    // +58/+54 qualifying actors publish +346d (001e5e18..001e5ea8); remote
+    // NPCs answer 0/0 and must preserve the byte. The only reader of
     // which is the fire effect's fast decay (002360c4).
     // Checkpoint 132cp11: an actor of an ActorWorld uses the world's manager (world +e4); a standalone one builds its own.
     if(!water){
@@ -888,8 +911,8 @@ void SoloActorSimulation::Impl::build_hosts(){
         water=own_water.get();water_actors=&own_water_actors;water_sink=&own_water_sink;
     }
     water_host.class_key_matches=[]{return true;};
-    water_host.controller_58=[this]{return std::optional<bool>{!player()};};
-    water_host.controller_54=[this]{return std::optional<bool>{player()};};
+    water_host.controller_58=[this]{return std::optional<bool>{damage_controller().virtual_58};};
+    water_host.controller_54=[this]{return std::optional<bool>{damage_controller().player_54};};
     water_host.set_in_water_346d=[this](bool v){in_water_346d=v;};
     frame_host.water_support=[this](float previous,float height,float normal_z){
         const auto r=notify_actor_water_support(previous,height,actor_unavailable_height,normal_z,
@@ -963,7 +986,7 @@ void SoloActorSimulation::Impl::deliver_cancel(){
 void SoloActorSimulation::Impl::deliver_carry_drop(std::int32_t action){
     const auto& p=frame_state.response.physical;
     const auto body=linked();
-    ActorCarryDropInput in;in.action=action;in.life_state=life_state();in.byte_14=true;
+    ActorCarryDropInput in;in.action=action;in.life_state=life_state();in.byte_14=actions.byte_14!=0;
     in.physical_dc=p.byte_dc!=0;in.linked=body.has_value();
     if(body)in.body_flags_324c=peer(*body).actions.flags_324c;
     in.edge_root_weight=root_weight(ActorRoot::edge);
@@ -983,11 +1006,11 @@ void SoloActorSimulation::Impl::send_pad_action(std::int32_t action,bool alterna
     const auto& p=frame_state.response.physical;
     ActorPadActionState s;
     s.flags_3248=actions.flags_3248;s.flags_3210=actions.active_actions;s.flags_324c=actions.flags_324c;
-    s.mode_320c=static_cast<std::int32_t>(mode());s.byte_14=true;      // actor +14 (003cb0e0; LADDERS.md)
-    s.component_is_player=player();                                    // +58 virtual +54: 1 player, 0 AI (0012f370)
+    s.mode_320c=static_cast<std::int32_t>(mode());s.byte_14=actions.byte_14!=0;      // live actor ownership (+14)
+    s.component_is_player=damage_controller().player_54;                // actor +58 virtual +54 includes cNetPlayer
     if(actions.attachment_byte_a0)s.attachment_a0=*actions.attachment_byte_a0!=0;   // +3524 byte +a0 (0 from 00144f08)
     s.byte_31b1=byte_31b1;s.byte_31b5=byte_31b5;s.life_state=life_state();s.linked_model_3478=linked().has_value();
-    s.physical_present=true;s.physical_dd=p.byte_dd!=0;s.physical_dc=p.byte_dc!=0;
+    s.physical_present=!deactivated;s.physical_dd=p.byte_dd!=0;s.physical_dc=p.byte_dc!=0;
     s.physical_9a5=frame_state.edges.ladder.flags_99c[9]!=0;
     s.slots=&frame_state.edges.slots;
     if(action==0x2c||action==0x2d){deliver_carry_drop(action);return;}   // 001ac360: the carried body's drop
@@ -1046,33 +1069,37 @@ void SoloActorSimulation::Impl::deliver_edge_messages(const std::vector<ActorEdg
             if(m.object)msg.object=m.object;
             msg.placement={m.orientation,m.point};
             if(m.object)if(const auto o=world().owner(m.object))msg.placement=actor_owner_local_placement(msg.placement,*o);
-            ActorLedgeActionHost h;
-            h.owner_matrix=[this](std::uint64_t o){return world().owner(o);};
-            h.place_edge_root=[this](const RootParentTransform& t){
-                roots.set_world_placement(edge_root,t,true);
-                if(model&&model->has_anchor(SoloActorSimulation::edge_key))model->set_anchor_world_placement(SoloActorSimulation::edge_key,t,true);
-            };
-            h.bind_support=[this](std::size_t i,const ActorLedgeSupportBinding& b){bind_support(i,b);};
-            h.floor_root_world_position=[this]{return roots.world_placement(floor_root).position;};
-            h.edge_root_world_position=[this]{return roots.world_placement(edge_root).position;};
-            h.resolve=[this](std::string_view n){
-                if(!model)throw std::runtime_error("Solo actor: ledge motions need an animation model");
-                return model->resolve_motion(n);};
-            h.retained=[this]{
-                if(!model)throw std::runtime_error("Solo actor: ledge motions need an animation model");
-                return model->retained_motion();};
-            h.install=[this](const MotionRequest& r,MotionInstallMode mode){model->install_motion(r,mode);};
-            h.edge_root_world_placement=[this]{return roots.world_placement(edge_root);};   // 001910a0
-            h.place_ladd_root=[this](const RootParentTransform& t){place_ladd_root(t,true);};
-            h.set_ladder_reference=[this](const RootVector& v){ladder_980=v;};
-            h.jump_to_grab=[this](const RootParentTransform& t){jump_to_grab(t);};
-            h.catch_ledge=[this]{auto jp=jump_physical();with_live(jp,[&]{catch_ledge(jp);});store_jump_physical(jp);};
-            const auto out=handle_actor_ledge_action(actions,&frame_state.history.pending,transition_2ef8,
-                handle,0,root_weight(ActorRoot::edge),msg,h);
-            if(current)current->ledge_motions.insert(current->ledge_motions.end(),out.motions.begin(),out.motions.end());
+            deliver_ledge_action(msg);
             break;}
         }
     }
+}
+
+void SoloActorSimulation::Impl::deliver_ledge_action(const ActorLedgeActionMessage& msg){
+    ActorLedgeActionHost h;
+    h.owner_matrix=[this](std::uint64_t o){return world().owner(o);};
+    h.place_edge_root=[this](const RootParentTransform& t){
+        roots.set_world_placement(edge_root,t,true);
+        if(model&&model->has_anchor(SoloActorSimulation::edge_key))model->set_anchor_world_placement(SoloActorSimulation::edge_key,t,true);
+    };
+    h.bind_support=[this](std::size_t i,const ActorLedgeSupportBinding& b){bind_support(i,b);};
+    h.floor_root_world_position=[this]{return roots.world_placement(floor_root).position;};
+    h.edge_root_world_position=[this]{return roots.world_placement(edge_root).position;};
+    h.resolve=[this](std::string_view n){
+        if(!model)throw std::runtime_error("Solo actor: ledge motions need an animation model");
+        return model->resolve_motion(n);};
+    h.retained=[this]{
+        if(!model)throw std::runtime_error("Solo actor: ledge motions need an animation model");
+        return model->retained_motion();};
+    h.install=[this](const MotionRequest& r,MotionInstallMode mode){model->install_motion(r,mode);};
+    h.edge_root_world_placement=[this]{return roots.world_placement(edge_root);};   // 001910a0
+    h.place_ladd_root=[this](const RootParentTransform& t){place_ladd_root(t,true);};
+    h.set_ladder_reference=[this](const RootVector& v){ladder_980=v;};
+    h.jump_to_grab=[this](const RootParentTransform& t){jump_to_grab(t);};
+    h.catch_ledge=[this]{auto jp=jump_physical();with_live(jp,[&]{catch_ledge(jp);});store_jump_physical(jp);};
+    const auto out=handle_actor_ledge_action(actions,&frame_state.history.pending,transition_2ef8,
+        handle,life_state(),root_weight(ActorRoot::edge),msg,h);
+    if(current)current->ledge_motions.insert(current->ledge_motions.end(),out.motions.begin(),out.motions.end());
 }
 
 // Immediate animation effects for this actor: the embedded completion message
@@ -1157,6 +1184,8 @@ void SoloActorSimulation::Impl::receive_motion_effect(const MotionEffect& effect
     receiver_host.controller_immediate=[this](const ActorAnimationControllerRequest& q,ActorAnimationReceiverState&,const MotionDeliveryView&){
         if(q.receiver!=controller_handle)throw std::runtime_error("Solo actor: controller message for an unhosted receiver");
         if(current)current->component_codes.push_back(q.code);
+        // 002d83b0: the remote player's immediate receiver is inert.
+        if(remote_human_controller||(!player()&&damage_controller().player_54))return;
         // An AI component's virtual +0c is 00151d30 (00151a90 for the
         // controller key: codes 10 / 11 fall to its default, returning 0).
         if(!player()){controller.ai->controller_message_immediate(*owner,q.code);return;}
@@ -1165,7 +1194,7 @@ void SoloActorSimulation::Impl::receive_motion_effect(const MotionEffect& effect
     // 001a3980 asks the +58 component's virtual +54 (00175330: 1).
     receiver_host.controller_is_player=[this](std::uint64_t r){
         if(r!=controller_handle)throw std::runtime_error("Solo actor: player-role query for an unhosted receiver");
-        return player();};
+        return controller_is_player();};
     receiver_host.sound_immediate=[this](const ActorAnimationSoundRequest& q,ActorAnimationReceiverState&,const MotionDeliveryView&){
         std::string name;for(auto c:q.key){if(!c)break;name.push_back(static_cast<char>(c));}
         if(q.kind==ActorAnimationSoundRequest::Kind::stop)name="stop "+name;
@@ -1214,6 +1243,7 @@ void SoloActorSimulation::Impl::receive_motion_effect(const MotionEffect& effect
         receiver_host.inventory_owner=ih.inventory_owner;receiver_host.model_slot_count=ih.model_slot_count;
         receiver_host.model_slot_present=ih.model_slot_present;receiver_host.swap_model_slots=ih.swap_model_slots;
         receiver_host.set_model_slot=ih.set_model_slot;receiver_host.enqueue_inventory_empty=ih.enqueue_inventory_empty;
+        receiver_host.inventory_multiplayer=ih.inventory_multiplayer;
         receiver_host.enqueue_inventory_selection_sound=ih.enqueue_inventory_selection_sound;
         receiver_host.launch_inventory_projectile=ih.launch_inventory_projectile;receiver_host.null_target_key=ih.null_target_key;
         // The takedown tokens 0x98 / 0x99 (Checkpoint 132ms4): 0040c540, 00236f20, 00133ed0 with the node
@@ -1244,15 +1274,17 @@ void SoloActorSimulation::Impl::receive_motion_effect(const MotionEffect& effect
     ph.modes_2c=pending.bits;ph.highest_mode_28=pending.value;ph.byte_14=p.shape_14;
     ph.byte_3d0=physical_3d0;ph.byte_3d3=frame_state.auxiliary.second_requested;ph.byte_dd=p.byte_dd;ph.value_e4=p.e4;
     ph.model=reinterpret_cast<std::uint64_t>(model);                         // physical +c: the actor's model
-    actions.physical=ph;
+    if(deactivated)actions.physical.reset();else actions.physical=ph;
     struct Reset{std::optional<ActorAnimationPhysicalState>& s;~Reset(){s.reset();}} reset{actions.physical};
     receive_actor_animation(actions,receiver_config,effect,view,receiver_host);
-    const auto& out=*actions.physical;
-    physical_3d0=out.byte_3d0;
-    if(out.byte_dd!=ph.byte_dd||out.value_e4!=ph.value_e4)throw std::runtime_error("Solo actor: receiver wrote unhosted physical fields");
-    h.pending_flags=out.flags_38;keep_9c0=out.byte_9c0;radius_374=out.value_374;
-    pending.bits=out.modes_2c;pending.value=out.highest_mode_28;p.shape_14=out.byte_14;
-    frame_state.auxiliary.second_requested=out.byte_3d3;
+    if(actions.physical){
+        const auto& out=*actions.physical;
+        physical_3d0=out.byte_3d0;
+        if(out.byte_dd!=ph.byte_dd||out.value_e4!=ph.value_e4)throw std::runtime_error("Solo actor: receiver wrote unhosted physical fields");
+        h.pending_flags=out.flags_38;keep_9c0=out.byte_9c0;radius_374=out.value_374;
+        pending.bits=out.modes_2c;pending.value=out.highest_mode_28;p.shape_14=out.byte_14;
+        frame_state.auxiliary.second_requested=out.byte_3d3;
+    }
     for(std::size_t i=0;i<4;++i)controls.desired[i]=std::bit_cast<float>(actions.history_31c0[i]);
     controls.speed=std::bit_cast<float>(actions.history_31d0);controls.turn=std::bit_cast<float>(actions.history_31d4);
     controls.turn_pose_31b7=actions.byte_31b7!=0;
@@ -1318,7 +1350,7 @@ ActorDamageResult SoloActorSimulation::Impl::damage(const ActorDamageInput& in,s
         }
         return d.code;};
     dh.adjust_death_code=[this](std::uint8_t code){
-        return player()?code:controller.ai->death_code_84(*owner,code);};   // 0016fa10 / the AI's +84
+        return (player()||remote_human_controller)?code:controller.ai->death_code_84(*owner,code);};   // 0016fa10 / the AI's +84
     std::vector<ActorDamageEvent> events;
     dh.death_action=[this](std::int32_t code){
         if(current)current->death_code=code;
@@ -1385,9 +1417,9 @@ ActorDamageResult SoloActorSimulation::Impl::damage(const ActorDamageInput& in,s
                 // 00176540: PlayerDeaths += 1 (00333f10(stats, 8, 1)), then 0024b4d0:
                 // input pending bit 11 and a rescan of bits 11..0.
                 ++player_deaths;set_pending_bit(0x800U,true);
-            }else controller.ai->death_notice_7c(*owner,ActorDeathNotice{e.value,e.object,e.category_2d,e.type_2c});
+            }else if(!remote_human_controller)controller.ai->death_notice_7c(*owner,ActorDeathNotice{e.value,e.object,e.category_2d,e.type_2c});
         }else if(e.kind==K::controller_hit){
-            if(!player())controller.ai->hit_notice_78(*owner,e.object,e.value);   // the player's +78 is 0016f9f0 (nothing)
+            if(!player()&&!remote_human_controller)controller.ai->hit_notice_78(*owner,e.object,e.value);   // the player's +78 is 0016f9f0 (nothing)
         }else if(e.kind==K::death_message&&e.immediate&&network_game){
             // 132ln5h14c: the kill's 003c9420(msg, actor, 1) of the death action (flags 5): delivered here at once
             // (death_action above) and, in a network game, sent to every console (+20 bit 4, 003fb020).
@@ -1435,19 +1467,19 @@ ActorDamageResult SoloActorSimulation::Impl::damage(const ActorDamageInput& in,s
 // Action 0x42 kind 2 delivered at once (transport 1): 001a92a0 -> 0018a950.
 void SoloActorSimulation::Impl::death_action(std::int32_t code){
     if(!model)throw std::runtime_error("Solo actor: the death action needs an animation model");
-    ActorDeathActor a;a.controller_is_player=player();a.byte_14=actions.byte_14!=0;a.byte_326b=actions.byte_326b;a.physical_present=true;
-    a.secondary_present=true;                                        // 001b5560 allocates +3314 for every activated actor
-    // Root object bytes: +2c = 1 and +2e = 0 from the constructor (003cf120,
-    // 003cf130), +2d = 1 from the activation (001b53d0 -> 00392940 -> 003ce980).
-    a.object_2c=1;a.object_2d=1;a.object_2e=0;
+    ActorDeathActor a;a.controller_is_player=controller_is_player();a.byte_14=actions.byte_14!=0;a.byte_326b=actions.byte_326b;
+    // 001b5190 destroys +3310/+3314; root eligibility can also change
+    // independently through disable/removal before a queued death arrives.
+    a.physical_present=!deactivated;a.secondary_present=!deactivated;
+    a.object_2c=byte_2c;a.object_2d=byte_2d;a.object_2e=byte_2e;
     a.inventory_mode_84=actions.inventory?actions.inventory->mode:std::uint8_t{6};
     a.receiver=handle;
     a.motion_override_34e4=death_motion_34e4;   // -1 (001b6198) unless 0018c9d0 stored one
     a.flags_3204=actions.flags_3204;
     const auto r=handle_actor_death(actions,2,code,a,death_host());
-    byte_31b2=r.byte_31b2;word_2dd0=r.word_2dd0;word_2dd4=r.word_2dd4;word_2dec=r.word_2dec;
+    // 0018a988 returns before all tail stores when already dying/dead.
+    if(r.handled){byte_31b2=r.byte_31b2;word_2dd0=r.word_2dd0;word_2dd4=r.word_2dd4;word_2dec=r.word_2dec;}
     if(r.byte_326b)actions.byte_326b=*r.byte_326b;
-    if(r.physical_14)frame_state.response.physical.shape_14=*r.physical_14;   // 0018abd0: an NPC's physical +14 = 2
     if(current){current->death=r;if(!r.motion.empty())current->ledge_motions.push_back(r.motion);}
 }
 // 0019e670(actor, 0): the dead landing after a fall while dying or dead.
@@ -1456,20 +1488,32 @@ void SoloActorSimulation::Impl::land_dead(){
 }
 // 0019e670(actor, a1): a1 = 1 (001b0a50, the AI's ground snap) skips the +dc test.
 void SoloActorSimulation::Impl::land_dead_with(bool unsupported_dc){
-    const auto r=land_dead_actor(actions,true,unsupported_dc,!player(),handle,death_host());
+    const auto r=land_dead_actor(actions,!deactivated,unsupported_dc,false,handle,death_host());
     if(current&&!r.motion.empty())current->ledge_motions.push_back(r.motion);
-    if(r.clear_ai_114)controller.ai->clear_action_114();             // 0019e978 (AI virtual +58 0015b7e0 = 1)
+    // 0019e914: query the live controller after motion installation callbacks.
+    if(r.handled){
+        const auto predicates=damage_controller();
+        if(predicates.virtual_58||predicates.virtual_5c)controller.ai->clear_action_114();
+    }
 }
 // The death action's boundaries on the simulation.
 ActorDeathHost SoloActorSimulation::Impl::death_host(){
     if(!model)throw std::runtime_error("Solo actor: the death action needs an animation model");
     ActorDeathHost dh;
+    dh.physical_shape=[this](std::uint8_t shape){frame_state.response.physical.shape_14=shape;};
+    dh.physical_reset=[this](std::uint8_t reset){frame_state.tail.reset_requested=reset;};
     dh.random=[this]{return next_game_random(*rng);};
     dh.voice=[this](std::int32_t line){if(current)current->voice_lines.push_back(line);if(voice_sink)voice_sink(line);};
     dh.self_action=[this](std::int32_t action){                       // 001a92a0 -> 001ab9a0
         if(action!=0x24)throw std::runtime_error("Solo actor: unexpected death self action");
         if(current)current->delivered_actions.push_back(action);
         cancel_ladder();};
+    dh.network_death=[this](std::int32_t code){
+        if(!network_game)return;
+        network_death_code_3590=static_cast<std::uint8_t>(code);
+        // 003cc990(actor, 0, 1) writes health without sending another message.
+        if(!health.killed_33a5)health.health_40=0;
+    };
     dh.pop_world_object=[this]{(void)pop_actor_world_object(world_objects,world_stack_host());};
     dh.landing_pose_input=[this]{
         ActorLandingPoseInput in;
@@ -1480,7 +1524,7 @@ ActorDeathHost SoloActorSimulation::Impl::death_host(){
         in.node_matrices=n;
         in.component=root_placement_matrix(published_component?*published_component:roots.world_pose(floor_root));
         in.flor_orientation=roots.world_placement(floor_root).orientation;
-        in.physical_present=true;in.velocity_z_310=frame_state.integrator.velocity[2];
+        in.physical_present=!deactivated;in.velocity_z_310=frame_state.integrator.velocity[2];
         in.fall_height_30a8=jump.fall_height_30a8;
         return in;};
     dh.set_channel=[this](std::size_t channel,float value){
@@ -1531,7 +1575,7 @@ ActorHangMotionHost SoloActorSimulation::Impl::hang_host(){
 // +310, +330, +2e4, +12, +13, +dc, +dd and +2c4.
 ActorJumpPhysical SoloActorSimulation::Impl::jump_physical() const{
     const auto& p=frame_state.response.physical;const auto& g=frame_state.integrator;
-    ActorJumpPhysical j;j.present=true;j.pending=frame_state.history.pending;
+    ActorJumpPhysical j;j.present=!deactivated;j.pending=frame_state.history.pending;
     j.keep_contact_9c0=p.keep_contact_9c0;j.radius_374=frame_state.history.target_radius;
     j.override_9d0=g.override_motion;j.velocity_310=g.velocity;j.force_330=g.force;j.inverse_mass_2e4=g.inverse_mass;
     j.enabled_12=p.enabled_12;j.keep_velocity_13=p.byte_13;j.unsupported_dc=p.byte_dc;j.supported_dd=p.byte_dd;
@@ -1542,21 +1586,23 @@ ActorJumpPhysical SoloActorSimulation::Impl::jump_physical() const{
 }
 // Only the fields these functions write.
 void SoloActorSimulation::Impl::store_jump_physical(const ActorJumpPhysical& j){
+    if(deactivated||!j.present)return; // +3310 no longer exists
     frame_state.history.pending=j.pending;frame_state.response.physical.keep_contact_9c0=j.keep_contact_9c0;
     frame_state.history.target_radius=j.radius_374;frame_state.integrator.override_motion=j.override_9d0;
 }
 // 001a1c80 (from 001a2c00 or mask bit 7 of 001930a0).
 void SoloActorSimulation::Impl::catch_ledge(ActorJumpPhysical& jp){
     const auto r=catch_actor_ledge(actions,jp,handle,hang_host());
-    if(!current)return;
-    current->ledge_caught=current->ledge_caught||r.caught;
-    for(const auto& m:r.motions)current->ledge_motions.push_back(m.name);
-    current->sounds.insert(current->sounds.end(),r.sounds.begin(),r.sounds.end());
+    if(current){
+        current->ledge_caught=current->ledge_caught||r.caught;
+        for(const auto& m:r.motions)current->ledge_motions.push_back(m.name);
+        current->sounds.insert(current->sounds.end(),r.sounds.begin(),r.sounds.end());
+        current->delayed_sounds+=r.delayed_sounds;
+    }
     for(const auto& s:r.sounds){
         if(s!="M_SHIMMY_ON")throw std::runtime_error("Solo actor: an unknown ledge-catch sound "+s);
         own_sound(1,s);                                  // 001a22e0: bank 1, transport 1
     }
-    current->delayed_sounds+=r.delayed_sounds;
     for(int i=0;i<r.delayed_sounds;++i)timed_event(ActorTimedEvent::Kind::shimmy);
 }
 // 001a236c..001a2448 / 001a12d0..001a13b0: one game RNG draw for the delay, the
@@ -1710,12 +1756,12 @@ ActorBodyCarryHost SoloActorSimulation::Impl::carry_host(std::uint64_t body){
 }
 // 001abbe8 with the body 0040c540 resolves from the message +2c key.
 void SoloActorSimulation::Impl::deliver_carry_pickup(std::uint64_t body,std::uint8_t kind){
-    ActorCarryPickupInput in;in.life_state=life_state();in.byte_14=true;in.mode_320c=static_cast<std::int32_t>(mode());
+    ActorCarryPickupInput in;in.life_state=life_state();in.byte_14=actions.byte_14!=0;in.mode_320c=static_cast<std::int32_t>(mode());
     in.linked=linked().has_value();in.kind_28=kind;in.controller_is_player=player();
     if(auto* b=find_peer(body);b&&b!=this){
         if(!carry_hooks||!carry_hooks->backpack)throw std::runtime_error("Solo actor: the body's backpack +3464 is not hosted");
         ActorCarryBody cb;cb.human=true;cb.mode_320c=b->actions.highest_action;
-        cb.active=b->byte_2c&&b->byte_2d&&!b->byte_2e;cb.byte_14=true;
+        cb.active=b->byte_2c&&b->byte_2d&&!b->byte_2e;cb.byte_14=b->actions.byte_14!=0;
         cb.backpack_3464=carry_hooks->backpack(body);cb.flags_324c=b->actions.flags_324c;
         cb.floor_position=b->roots.world_placement(b->floor_root).position;
         const auto m=root_placement_matrix(b->published_component?*b->published_component:b->roots.world_pose(b->floor_root));
@@ -1733,7 +1779,7 @@ void SoloActorSimulation::Impl::leave_carry(){
     lh.restore_inventory=[this]{restore_inventory();};
     lh.unlink=[this]{                                                               // 001a02c0
         const auto body=linked();
-        ActorCarryUnlinkInput in;in.linked=body.has_value();in.controller_is_player=player();in.byte_14=true;
+        ActorCarryUnlinkInput in;in.linked=body.has_value();in.controller_is_player=player();in.byte_14=actions.byte_14!=0;
         in.flags_3254=action_history.flags_3250[1];in.flags_325c=action_history.flags_3258[1];
         ActorCarryUnlinkHost uh;
         uh.detach_relation_roots=[this]{                                            // 001a08d0
@@ -1771,42 +1817,101 @@ void SoloActorSimulation::Impl::leave_carry(){
     leave_actor_carry(lh);
 }
 
-// 003c8de0 for this actor's queued messages, in send order: player-component
-// codes (00176660) and actor actions (001b3b60 -> 001a92a0).
+// 0018d2c0: resolve the received object at delivery, including ordered replay.
+void SoloActorSimulation::Impl::deliver_object_message(const QueuedMessage& m){
+    auto action=m.object_action;
+    if(m.received_object_id&&m.object_action.action!=0x32&&m.object_action.action!=0x36&&
+       *m.received_object_id!=0xffffffffU){
+        const auto resolved=m.object_action_resolver(*m.received_object_id);
+        if(resolved){
+            if(resolved->object_id!=*m.received_object_id)
+                throw std::runtime_error("Solo actor: typed object action resolution does not match +2c");
+            action.object=resolved->object_id;
+            action.node=resolved->node;
+            action.world_object=resolved->world_object;
+            if(!action.object||*action.object==0||*action.object==handle||
+               *action.object==controller_handle)
+                throw std::runtime_error("Solo actor: object action without a hosted interact object");
+            if(action.node){
+                if(!std::isfinite(action.node->yaw))throw std::runtime_error("Solo actor: nonfinite object node yaw");
+                for(const float v:action.node->position)
+                    if(!std::isfinite(v))throw std::runtime_error("Solo actor: nonfinite object node position");
+            }
+        }
+    }
+    deliver_object_action(action);
+}
+
+void SoloActorSimulation::Impl::consume_death(std::int32_t code){
+    if(current){current->delivered_actions.push_back(0x42);current->death_code=code;}
+    death_action(code);
+}
+
+// 001b45dc: queued local delivery and ordered remote replay share this handler.
+void SoloActorSimulation::Impl::consume_respawn(std::uint32_t stamp){
+    respawn_stamp_3594=stamp;
+    if(current)current->respawn_requested=true;
+    // Retail IsPlayer includes cNetPlayer; local pad ownership is separate.
+    // Revive with +14 clear or action 0x1f set; otherwise enter the dead state.
+    if(!controller_is_player()||actions.byte_14==0||(actions.active_actions&(1U<<0x1f)))revive();
+    else enter_dead_state();
+}
+
+bool SoloActorSimulation::Impl::consume_ai_notification(const ActorAiNotification& notification){
+    // A pre-update script callback can rebuild this actor. Copy its callable
+    // and frame sink before invocation; do not touch the old Impl afterward.
+    const auto filter=ai_notification_filter;
+    auto* const frame=current;
+    const bool handled=!joiner()&&filter&&filter(notification);
+    // Native unknown-message fallback traverses the hosted actor's empty child list.
+    if(frame)frame->ai_notifications.push_back({notification,handled});
+    return handled;
+}
+
+// 003c8de0 for this actor's queued messages, in send order.
 void SoloActorSimulation::Impl::deliver_queued(){
+    // 003c8de0: queued script filters run only in SP or on the session host.
+    // Joiners still run each message's native receiver.
     auto delivering=std::move(pump_snapshot);pump_snapshot.clear();
     for(std::size_t position=0;position<delivering.size();++position){
         const auto& m=delivering[position];
         using K=QueuedMessage::Kind;
-        if(m.kind==K::component){apply_component_code(m.code);continue;}
+        if(m.kind==K::component){
+            const auto target=m.controller_target;
+            if(target.alive&&!target.alive())continue;
+            if(!joiner()&&target.filter&&target.filter())continue;
+            if(target.alive&&!target.alive())continue;
+            apply_component_code(m.code);continue;
+        }
         if(m.kind==K::notify_checkpoint){                  // 003c8de0: filter +0x38 (00175fd0 -> 003e1aa0) first
             // Not handled: the natives (00177380 for the player) know no key
             // 004f7938 and fall through to 003cb210; no native effect.
-            const bool handled=notify_checkpoint_filter&&notify_checkpoint_filter();
+            const bool handled=!joiner()&&notify_checkpoint_filter&&notify_checkpoint_filter();
             if(current)current->notify_checkpoints.push_back({position,handled});
             continue;
         }
         if(m.kind==K::out_of_ammo){                        // 003c8de0: filter +0x38 (00175fd0 -> 003e1aa0) first
             // Not handled: no native receiver tests key 004ea150; no effect.
-            const bool handled=out_of_ammo_filter&&out_of_ammo_filter(m.code);
+            const bool handled=!joiner()&&out_of_ammo_filter&&out_of_ammo_filter(m.code);
             if(current)current->out_of_ammo.push_back({m.code,handled});
             continue;
         }
         if(m.kind==K::weapon_vis_change){                  // 003c8de0: filter +0x38 (00175fd0 -> 003e1aa0) first
             // Not handled: no native receiver tests key 00583968; no effect.
-            const bool handled=weapon_vis_change_filter&&weapon_vis_change_filter(m.code);
+            const auto& filter=m.visibility_receiver?m.visibility_receiver:weapon_vis_change_filter;
+            const bool handled=!joiner()&&filter&&filter(m.code);
             if(current)current->weapon_vis_changes.push_back({m.code,handled});
             continue;
         }
         if(m.kind==K::box){                                // 003c8de0: filter +0x38 first
-            if(m.who){
+            if(!joiner()&&m.who){
                 // 133lt4: a remote occupant's message (00170200 queued it): Who / WhoPlayer are its player.
                 if(!remote_hotbox_filter)throw std::runtime_error("unhosted(0x00170200): a remote occupant's HotboxMsg without the remote script filter");
                 if(remote_hotbox_filter(m.box,m.payload,*m.who)){
                     if(current)current->hotbox_script_events.push_back(m.tracker_event);
                     continue;
                 }
-            }else if(hotbox_filter&&hotbox_filter(m.box,m.payload)){
+            }else if(!joiner()&&hotbox_filter&&hotbox_filter(m.box,m.payload)){
                 if(current)current->hotbox_script_events.push_back(m.tracker_event);
                 continue;
             }
@@ -1876,7 +1981,7 @@ void SoloActorSimulation::Impl::deliver_queued(){
                 if(current)current->native_triggers.push_back(m.trigger);
                 continue;
             }
-            if(trigger_filter&&trigger_filter(m.trigger)){
+            if(!joiner()&&trigger_filter&&trigger_filter(m.trigger)){
                 if(current)current->trigger_script_events.push_back(m.trigger);
                 continue;
             }
@@ -1892,55 +1997,30 @@ void SoloActorSimulation::Impl::deliver_queued(){
             if(current)current->checkpoint_added=true;
             continue;
         }
-        if(m.kind==K::object_action){
-            auto action=m.object_action;
-            if(m.received_object_id&&m.object_action.action!=0x32&&m.object_action.action!=0x36&&
-               *m.received_object_id!=0xffffffffU){
-                const auto resolved=m.object_action_resolver(*m.received_object_id);
-                if(resolved){
-                    if(resolved->object_id!=*m.received_object_id)
-                        throw std::runtime_error("Solo actor: typed object action resolution does not match +2c");
-                    action.object=resolved->object_id;
-                    action.node=resolved->node;
-                    action.world_object=resolved->world_object;
-                    if(!action.object||*action.object==0||*action.object==handle||
-                       *action.object==controller_handle)
-                        throw std::runtime_error("Solo actor: object action without a hosted interact object");
-                    if(action.node){
-                        if(!std::isfinite(action.node->yaw))throw std::runtime_error("Solo actor: nonfinite object node yaw");
-                        for(const float v:action.node->position)
-                            if(!std::isfinite(v))throw std::runtime_error("Solo actor: nonfinite object node position");
-                    }
-                }
-            }
-            deliver_object_action(action);continue;
-        }
+        if(m.kind==K::object_action){deliver_object_message(m);continue;}
         if(m.kind==K::object_code){deliver_object_code(m.object,m.code);continue;}
         if(m.kind==K::link){deliver_link_message(m.enable,m.code);continue;}   // 134lt17: code = the +24 client
         if(m.kind==K::box_trigger){                        // 003c8de0: filter +0x38 (003cc850) first
-            if(player())throw std::runtime_error("Solo actor: a type-3 hotbox's GOBJTriggerEventMsg to the player actor is not hosted");
-            const bool handled=box_trigger_filter&&box_trigger_filter(m.box_trigger);
+            if(!joiner()&&player())throw std::runtime_error("Solo actor: a type-3 hotbox's GOBJTriggerEventMsg to the player actor is not hosted");
+            const bool handled=!joiner()&&box_trigger_filter&&box_trigger_filter(m.box_trigger);
             // Not handled: 001b3b60 -> 003cea10 -> 003caca0 over the empty child list +0x20 (dropped).
             if(current)current->box_triggers.push_back({m.box_trigger,handled});
             continue;
         }
         if(m.kind==K::death){                             // 001a92a0 case 0x42 -> 0018a950 (the queued type-7 death)
-            if(current){current->delivered_actions.push_back(0x42);current->death_code=m.code;}
-            death_action(m.code);
+            consume_death(m.code);
             continue;
         }
         if(m.kind==K::ai_notification){                   // 003c8de0: filter +0x38 (003cc850) first
-            const bool handled=ai_notification_filter&&ai_notification_filter(m.notification);
-            // Not handled: 001b3b60 -> 003cea10 -> 003caca0 over the empty child list +0x20 (dropped).
-            if(current)current->ai_notifications.push_back({m.notification,handled});
+            consume_ai_notification(m.notification);
+            continue;
+        }
+        if(m.ignition){
+            if(m.stamp>respawn_stamp_3594)m.ignition();  // 001a92a0 action44: strictly newer, unsigned
             continue;
         }
         if(m.kind==K::respawn){                                     // 001b45dc
-            if(current)current->respawn_requested=true;
-            // Revive for an AI controller, with +14 clear, or with action
-            // 0x1f set; a live local player re-enters the dead state.
-            if(!player()||actions.byte_14==0||(actions.active_actions&(1U<<0x1f)))revive();
-            else enter_dead_state();
+            consume_respawn(m.stamp);
             continue;
         }
         if(m.kind==K::carry_pickup){                       // 001a92a0 case 0x2b -> 001abbe8
@@ -1959,51 +2039,57 @@ void SoloActorSimulation::Impl::deliver_queued(){
             carry_hooks->turn_on_weapon_pickup(handle);
             continue;
         }
-        if(current)current->delivered_actions.push_back(m.code);
-        if(m.code==0x17){request_running_jump(m.jump_zone);continue;}
-        // Actor +14 is set for every locally owned actor (003cb0e0), the AI
-        // actors included; the +58 component decides the replica branches.
-        ActorHangActionInput in;in.life_state=life_state();in.byte_14=true;in.component_is_player=player();
-        in.receiver=handle;
-        if(m.code==0x11){                                  // 001ab1d0
-            // An AI component's controller codes 6 / 9 (00151a90) queue 0x11 on a
-            // type-4 path link (+114 == 4) and 0x13 otherwise.
-            auto jp=jump_physical();ActorPullUpResult r;
-            with_live(jp,[&]{r=handle_actor_pull_up(actions,jp,frame_state.edges.slots,in,hang_host());});
-            store_jump_physical(jp);
-            // A rejection sends code 9 to the +58 component at once (001ab5a8):
-            // 00176660 accepts it without effect (table entry 9); an AI
-            // component's 00151b40 queues 0x11 again on a type-4 link.
-            if(r.rejected&&!player())controller.ai->controller_message_immediate(*owner,9);
-            if(current)for(const auto& x:r.motions)current->ledge_motions.push_back(x.name);
-        }else if(m.code==0x13){                            // 001ab610
-            handle_actor_hang_drop(actions,in,[this]{fall();});
-        }else if(!player()&&(m.code==0x1a||m.code==1||m.code==2||m.code==9||m.code==0xa||m.code==0x0f||m.code==0x10)){
-            // From an AI component: 0x1a (0014bff0, link type 3), the crouch /
-            // stand requests 1 / 2 (0014d8f0 / npc_request_action) and the crawl
-            // start / end 9 / 0xa (npc_request_action 4 / 0xa, path-link type 8):
-            // 001a9a18 / 001a9a88 / 001a9ad0 / 001a9ae8 (actor_pad_actions; 9 / 0xa
-            // are 001ae2a0(+3248, 1, 1 / 0), independent of the sender). The climb
-            // requests 0x0f / 0x10 (001ab050 / 001ab140) are queued by the
-            // controller code 8 (00151bb0) after a failed edge request.
-            send_pad_action(m.code,false);
-        }else if(!player()&&m.code>=0x1e&&m.code<=0x23){
-            // From an AI component: 0x1e when its path link type leaves 3 (the ladder link,
-            // 0014bff0 event 7, 001521a0), kind 0: 001a92a0 -> 001ab990 -> 00472e10 type 0.
-            request_ladder_exit(m.code);
-        }else if(m.code==0x40||m.code==0x41){              // 001ad5b0 / 001ad5c0
-            deliver_flashbang_hide(m.code);
-        }else if(m.code==actor_cancel_action){             // 001ad1d0
-            deliver_cancel();
-        }else if(m.code==actor_cancel_request_action){     // 001ad0e8 (queued, game::StopPerformingAction)
-            if(actor_cancel_request_admitted(static_cast<std::int32_t>(mode()),actions.flags_324c,ActorCancelRequest{m.payload,m.word}))
-                queue_action(actor_cancel_action);
-        }else if(m.code==0x2c||m.code==0x2d){              // 001ac360 (Checkpoint 134rf1: queued by an AI carrier)
-            deliver_carry_drop(m.code);
-        }else if(m.code==8){                               // 001aa468
-            deliver_roll();
-        }else throw std::runtime_error("Solo actor: queued actor action "+std::to_string(m.code)+" is not hosted (001a92a0)");
+        deliver_basic_message(m);
     }
+}
+void SoloActorSimulation::Impl::deliver_basic_message(const QueuedMessage& m){
+    if(current)current->delivered_actions.push_back(m.code);
+    if(m.code==6){choke.requested_3539=1;return;} // 001a9bc0
+    if(m.code==0x17){request_running_jump(m.jump_zone);return;}
+    // Actor +14 is set for every locally owned actor (003cb0e0), the AI
+    // actors included; the +58 component decides the replica branches.
+    ActorHangActionInput in;in.life_state=life_state();in.byte_14=actions.byte_14!=0;in.component_is_player=damage_controller().player_54;
+    in.receiver=handle;
+    if(m.code==0x11){                                  // 001ab1d0
+        // An AI component's controller codes 6 / 9 (00151a90) queue 0x11 on a
+        // type-4 path link (+114 == 4) and 0x13 otherwise.
+        auto jp=jump_physical();ActorPullUpResult r;
+        with_live(jp,[&]{r=handle_actor_pull_up(actions,jp,frame_state.edges.slots,in,hang_host());});
+        store_jump_physical(jp);
+        // A rejection sends code 9 to the +58 component at once (001ab5a8):
+        // 00176660 accepts it without effect (table entry 9); an AI
+        // component's 00151b40 queues 0x11 again on a type-4 link.
+        // cNetPlayer_HandleMessage (002d83b0) is inert, like local player code 9.
+        if(r.rejected&&!damage_controller().player_54)controller.ai->controller_message_immediate(*owner,9);
+        if(current)for(const auto& x:r.motions)current->ledge_motions.push_back(x.name);
+    }else if(m.code==0x13){                            // 001ab610
+        handle_actor_hang_drop(actions,in,[this]{fall();});
+    }else if(m.code==0x1a||m.code==0x1b||m.code==0x1c||m.code==0x1d||m.code==1||m.code==2||m.code==9||m.code==0xa||m.code==0x0f||m.code==0x10){
+        // 001a92a0 admits these actions for every controller; individual
+        // handlers apply their own +14/virtual54 gates. Includes AI-origin
+        // 0x1a (0014bff0, link type 3), the crouch /
+        // stand requests 1 / 2 (0014d8f0 / npc_request_action) and the crawl
+        // start / end 9 / 0xa (npc_request_action 4 / 0xa, path-link type 8):
+        // 001a9a18 / 001a9a88 / 001a9ad0 / 001a9ae8 (actor_pad_actions; 9 / 0xa
+        // are 001ae2a0(+3248, 1, 1 / 0), independent of the sender). The climb
+        // requests 0x0f / 0x10 (001ab050 / 001ab140) are queued by the
+        // controller code 8 (00151bb0) after a failed edge request.
+        send_pad_action(m.code,false);
+    }else if(!player()&&m.code>=0x1e&&m.code<=0x23){
+        // From an AI component: 0x1e when its path link type leaves 3 (the ladder link,
+        // 0014bff0 event 7, 001521a0), kind 0: 001a92a0 -> 001ab990 -> 00472e10 type 0.
+        request_ladder_exit(m.code);
+    }else if(m.code==0x40||m.code==0x41){              // 001ad5b0 / 001ad5c0
+        deliver_flashbang_hide(m.code);
+    }else if(m.code==actor_cancel_action){             // 001ad1d0
+        deliver_cancel();
+    }else if(m.code==actor_cancel_request_action){     // 001ad0e8 (queued, game::StopPerformingAction)
+        consume_cancel_request(m.payload,m.word);
+    }else if(m.code==0x2c||m.code==0x2d){              // 001ac360 (Checkpoint 134rf1: queued by an AI carrier)
+        deliver_carry_drop(m.code);
+    }else if(m.code==8){                               // 001aa468
+        deliver_roll();
+    }else throw std::runtime_error("Solo actor: queued actor action "+std::to_string(m.code)+" is not hosted (001a92a0)");
 }
 // 00176660 (table 0049cb10) on the pending priority set (+0x40/+0x44): each
 // step sets or clears one bit and rescans bits 11..0 into +0x40 (-1 without
@@ -2025,13 +2111,13 @@ void SoloActorSimulation::Impl::apply_component_code(std::int32_t code){
     case 16:
         start_actor_fade(fader,2,1.0F);
         schedule_actor_respawn_poll(respawn_poll);
+        if(pad_combat.dead)pad_combat.dead();
         if(current)current->fade_out=true;
         return;                                                         // 00176d30
     case 17:                                                            // 00176e20 -> 0024b410
-        // Clears pending bit 11 (the kill notice's) and rescans +40. Input
-        // +11c/+120 are also cleared; the solo input has neither field (their
-        // meaning is not identified, ACTOR_TELEPORT.md open questions).
+        // Clear the death priority before the combat host's input timers.
         change(0x800U,false);
+        if(pad_combat.respawn)pad_combat.respawn();
         return;
     default:return;                                                     // 00176660: other codes return 0 (unhandled, no effect)
     }
@@ -2045,7 +2131,7 @@ void SoloActorSimulation::Impl::place_ladd_root(const RootParentTransform& t,boo
 // physical field). The forward row is actor +50's matrix row +20, taken as
 // the model component's (as for the launch position; HANGING.md).
 void SoloActorSimulation::Impl::fall(){
-    ActorFallInput in;in.physical_present=true;in.velocity_310=frame_state.integrator.velocity;
+    ActorFallInput in;in.physical_present=!deactivated;in.velocity_310=frame_state.integrator.velocity;
     const auto m=root_placement_matrix(published_component?*published_component:roots.world_pose(floor_root));
     in.forward_row={m[4],m[5],m[6],m[7]};in.receiver=handle;
     const auto r=fall_actor(actions,in,hang_host());
@@ -2055,10 +2141,11 @@ void SoloActorSimulation::Impl::fall(){
 void SoloActorSimulation::Impl::land(){
     ActorLandInput in;in.life_state=life_state();in.argument=1;in.airtime_30a0=jump.airtime_30a0;in.receiver=handle;
     const auto r=land_actor(actions,in,hang_host());
-    if(!current)return;
-    current->landed=true;
-    for(const auto& x:r.motions)current->ledge_motions.push_back(x.name);
-    current->landing_effects+=r.effects;current->delayed_landing_effects+=r.delayed_events;
+    if(current){
+        current->landed=true;
+        for(const auto& x:r.motions)current->ledge_motions.push_back(x.name);
+        current->landing_effects+=r.effects;current->delayed_landing_effects+=r.delayed_events;
+    }
     for(int i=0;i<r.effects;++i)landing_effect(2,true);
     for(int i=0;i<r.delayed_events;++i)timed_event(ActorTimedEvent::Kind::landing);
 }
@@ -2069,11 +2156,12 @@ void SoloActorSimulation::Impl::land_reset(){
     ActorLandInput in;in.life_state=life_state();in.argument=0;in.receiver=handle;
     if(model)in.default_duration=model->default_motion_duration();
     const auto r=land_actor(actions,in,hang_host());
-    if(r.physical_reset){frame_state.response.physical.keep_contact_9c0=0;frame_state.tail.reset_requested=1;}
-    if(!current)return;
-    current->landed=current->landed||r.handled;
-    for(const auto& x:r.motions)current->ledge_motions.push_back(x.name);
-    current->landing_effects+=r.effects;current->delayed_landing_effects+=r.delayed_events;
+    if(r.physical_reset&&!deactivated){frame_state.response.physical.keep_contact_9c0=0;frame_state.tail.reset_requested=1;}
+    if(current){
+        current->landed=current->landed||r.handled;
+        for(const auto& x:r.motions)current->ledge_motions.push_back(x.name);
+        current->landing_effects+=r.effects;current->delayed_landing_effects+=r.delayed_events;
+    }
     for(int i=0;i<r.effects;++i)landing_effect(2,true);
     for(int i=0;i<r.delayed_events;++i)timed_event(ActorTimedEvent::Kind::landing);
 }
@@ -2083,6 +2171,7 @@ void SoloActorSimulation::Impl::land_reset(){
 // probe 001e9710 (foot 1 for a1 == 1, else 2; threshold 2.25), then on a hit the
 // surface row's sound. Without a hit 00189440 has nothing to do on dry ground.
 void SoloActorSimulation::Impl::landing_effect(std::uint8_t a1,bool a2){
+    if(deactivated)return; // 00188fe0: no footstep effect without +3310
     const auto& physical=frame_state.response.physical;
     if(physical.e4!=actor_unavailable_height){
         const float depth=landing_contact_depth(physical.e4,actor_unavailable_height,roots.world_placement(floor_root).position[2]);
@@ -2193,7 +2282,13 @@ void SoloActorSimulation::Impl::deliver_ladder_exit(const ActorLadderExitMessage
         if(model->has_anchor(SoloActorSimulation::edge_key))model->set_anchor_world_placement(SoloActorSimulation::edge_key,t,true);
     };
     ih.bind_support=[this](std::size_t i,const RootParentTransform& local,std::uint64_t object){
-        ActorLedgeSupportBinding b;b.object=object;b.local=local;b.previous_owner={{0,0,0,1},{0,0,0,1}};b.enabled=true;bind_support(i,b);};
+        ActorLedgeSupportBinding b;b.object=object;b.local=local;
+        const auto owner=object?world().owner(object):std::nullopt;
+        b.previous_owner=owner?actor_support_matrix_placement(*owner):RootParentTransform{{0,0,0,1},{0,0,0,1}};
+        b.enabled=true;bind_support(i,b);};
+    ih.owner_placement=[this](std::uint64_t object)->std::optional<RootParentTransform>{
+        const auto owner=world().owner(object);
+        return owner?std::optional{actor_support_matrix_placement(*owner)}:std::nullopt;};
     ih.resolve_id=[this](std::uint32_t id){return model->resolve_motion_id(id);};
     ih.retained=[this]{return model->retained_motion();};
     ih.install=[this](const MotionRequest& r,MotionInstallMode mode){model->install_motion(r,mode);};
@@ -2328,7 +2423,7 @@ SoloActorTeleportResult SoloActorSimulation::Impl::teleport(ActorTeleportMode mo
     // is the physical frame's source for +2f0..+330).
     auto& g=frame_state.integrator;
     g.force={0,0,0,0};g.acceleration={0,0,0,0};g.previous_position=g.position;g.velocity={0,0,0,0};
-    // 7: +30a0, +30a4 = -FLT_MAX (ff7fffff), +30a8.
+    // 7: +30a0 = 0, +30a4 = -FLT_MAX (ff7fffff), +30a8 = 0.
     jump.airtime_30a0=0;jump.fall_start_30a4=-std::numeric_limits<float>::max();jump.fall_height_30a8=0;
     return result;
 }
@@ -2338,6 +2433,10 @@ SoloActorTeleportResult SoloActorSimulation::Impl::teleport(ActorTeleportMode mo
 void SoloActorSimulation::Impl::deliver_actor_hotbox(const HotboxActorEvent& e){
     if(current)current->hotbox_codes.push_back(e);
     if(!actor_forwards_hotbox_code(e.code))return;
+    // 001b3cb0 forwards to the actual controller; cNetPlayer_HandleMessage
+    // 002d83b0 returns 0 without running local player input or pickup hooks.
+    if(remote_human_controller)return;
+    if(!player()){controller.ai->hotbox_message_immediate(*owner,e);return;}
     PlayerButtonHost host;
     host.actor=[this]{return button_actor();};
     host.send=[this](std::int32_t a,bool alternate){send_pad_action(a,alternate);};
@@ -2383,7 +2482,7 @@ void SoloActorSimulation::Impl::request_running_jump(const ActorJumpZoneMessage&
         target=ActorJumpZoneTarget{b.record.minimum,b.record.maximum,b.world};
     }
     ActorJumpZoneActor a;
-    a.byte_14=true;a.component_is_player=true;                         // 003cb0e0; player component
+    a.byte_14=actions.byte_14!=0;a.component_is_player=player();                         // 003cb0e0; player component
     a.flags_3204=words.current_3204;a.mode_320c=static_cast<std::int32_t>(mode());
     a.desired_31c0=controls.desired;a.flor=roots.world_placement(floor_root);
     const auto takeoff=request_actor_running_jump(m,a,target);
@@ -2431,12 +2530,17 @@ void SoloActorSimulation::Impl::update_air_state(float dt){
     air.land=[this]{land();};
     air.floor_z=[this]{return roots.world_placement(floor_root).position[2];};
     air.component_message=[this](std::int32_t code){
-        queue_component(code);
         if(current)current->component_codes.push_back(code);
+        // 0019fcd0 sends to actor+58, including NPC and remote-player controllers.
+        if(!player())controller.ai->controller_message(*owner,code);
+        else queue_component(code);
     };
     air.component_message_immediate=[this](std::int32_t code){
         if(current)current->component_codes.push_back(code);
-        apply_component_code(code);
+        // 0019fc14 transport 1 bypasses script filters. cNetPlayer's receiver is inert.
+        if(remote_human_controller||(!player()&&damage_controller().player_54))return;
+        if(!player())controller.ai->controller_message_immediate(*owner,code);
+        else apply_component_code(code);
     };
     air.restore_inventory=[this]{restore_inventory();};               // 00143cf0
     air.leave_carry=[this]{leave_carry();};                            // 0019f8a4..0019f96c
@@ -2456,7 +2560,7 @@ void SoloActorSimulation::Impl::update_air_state(float dt){
     // NPC). 0019f450's fall damage runs only with +14; a replica's fall (its terrain absent on this console since
     // 134lt17's terrain gate) sent the owner a type-0xf kill (cNetDamage +20 8), which killed TORONTO1's host-led LAN
     // pilot at the second water sample ("Cannot pop empty original world-object list").
-    ActorAirInput in;in.elapsed=dt;in.life_state=life_state();in.byte_14=actions.byte_14!=0;in.component_is_player=player();
+    ActorAirInput in;in.elapsed=dt;in.life_state=life_state();in.byte_14=actions.byte_14!=0;in.component_is_player=damage_controller().player_54;
     in.health_40=health.health_40;in.health_3398=health.max_health_3398;in.byte_33a5=health.killed_33a5;
     with_live(jp,[&]{update_actor_air_state(actions,action_history,jump,jp,frame_state.edges.slots,in,air);});
     store_jump_physical(jp);
@@ -3125,7 +3229,8 @@ void SoloActorSimulation::Impl::frame_event(){
 
 void SoloActorSimulation::Impl::advance_respawn_poll(){
     if(!advance_actor_respawn_poll(respawn_poll,config.dt*1000.0F,fader))return;
-    QueuedMessage message;message.kind=QueuedMessage::Kind::respawn;queue.push_back(message);
+    QueuedMessage message;message.kind=QueuedMessage::Kind::respawn;
+    message.stamp=message_clock?message_clock():0;queue.push_back(message);
     // 134lt15: 00177c60 leaves the cMessage constructor's event byte +20 = 5 (it writes only +1c = 0x40 and +24 = 0)
     // and queues to the actor with transport 0, so in a network game 003c9420 also sends the message (cRespawnMsg,
     // Pack 0022e2c0) to every client when the actor is a network object (the local human, +14 set). Each other
@@ -3160,7 +3265,10 @@ void SoloActorSimulation::Impl::advance_respawn_timer(){
     if(state_15&&respawn_timer.stage==0&&health.burning_326a&&!fire.extinguish)
         throw std::runtime_error("Solo actor: extinguishing a burning actor (00186360) is not hosted");
     if(current)current->respawn_timer_stage=respawn_timer.stage;
+    const bool protection_written=state_15&&respawn_timer.stage==0;
     const auto e=fire_actor_respawn_timer(respawn_timer,state_15,true,fader,health.invulnerable_33a4,byte_3269);
+    if(network_game&&actions.byte_14&&invulnerability_link_sink&&(protection_written||e.invulnerability_ended))
+        invulnerability_link_sink(health.invulnerable_33a4,actions.byte_14);
     if(e.extinguish)extinguish();
     if(current){
         current->fade_in=current->fade_in||e.fade_in;current->screen_effect=current->screen_effect||e.screen_effect;
@@ -3209,8 +3317,9 @@ void SoloActorSimulation::Impl::revive(){
     frame_state.history.target_radius=std::bit_cast<float>(0x3fdeb852U);
     // 8. 0038cbf0(actor + 60): no attached effect handles in solo (inferred).
     // 9. The player with +14: invulnerable, RespawnTimer {1000, stage 0}, logic gate.
-    if(player()&&actions.byte_14!=0){
+    if(controller_is_player()&&actions.byte_14!=0){
         health.invulnerable_33a4=true;
+        if(network_game&&invulnerability_link_sink)invulnerability_link_sink(true,actions.byte_14);
         schedule_actor_respawn_timer(respawn_timer,1000.0F,0);
         byte_3269=1;
     }
@@ -3391,10 +3500,22 @@ SoloActorSimulation::SoloActorSimulation(SoloCollisionWorld world,const SoloActo
     :SoloActorSimulation(SoloActorWorldLink{std::make_shared<const SoloCollisionWorld>(std::move(world))},
         config,animation,std::move(tuning),initial,SoloActorController{},true){}
 
-SoloActorSimulation::SoloActorSimulation(SoloActorWorldLink link,const SoloActorConfig& config,SoloActorAnimation* animation,
+SoloActorSimulation::SoloActorSimulation(SoloActorWorldLink link,const SoloActorConfig& input_config,SoloActorAnimation* animation,
     std::optional<ActorAnimationTuning> tuning,SoloActorControlFields initial,const SoloActorController& controller,bool present)
     :impl_(std::make_unique<Impl>()){
     auto& s=*impl_;
+    auto config=input_config;
+    std::optional<ActorTeleportRotation> initial_rotation;
+    if(config.initial_matrix){
+        const auto& m=*config.initial_matrix;
+        ActorTeleportMatrix rows;
+        for(std::size_t r=0;r<4;++r)for(std::size_t c=0;c<4;++c)rows[r][c]=m[r*4+c];
+        // Pure matrix conversion, shared with teleport; no teleport messages,
+        // action resets or root-relative deltas during construction.
+        initial_rotation=actor_teleport_rotation(ActorTeleportMode::place,rows,{0,0,0,1});
+        config.start=rows[3];
+        config.yaw_degrees=initial_rotation->heading*180.0F/3.14159265F;
+    }
     if((animation==nullptr)!=!tuning.has_value())throw std::runtime_error("Animation model and tuning go together");
     if(!(config.dt>0))throw std::runtime_error("Simulation step must be positive");
     if(!link.world)throw std::runtime_error("Solo actor: no collision world");
@@ -3418,14 +3539,15 @@ SoloActorSimulation::SoloActorSimulation(SoloActorWorldLink link,const SoloActor
     s.hotbox_world=build_hotbox_world(config.hotboxes,true,config.hotbox_link_objects,config.hotbox_link_actors,config.hotbox_link_cameras,
                                       config.hotbox_link_environments,config.hotbox_link_gobs,config.hotbox_trigger_gobs);
     auto floor_state=make_initial_root_animation();const float half_yaw=config.yaw_degrees*3.14159265F/360.0F;
-    set_root_placement(floor_state,{0,0,std::sin(half_yaw),std::cos(half_yaw)},config.start);
+    set_root_placement(floor_state,initial_rotation?initial_rotation->orientation:
+        RootVector{0,0,std::sin(half_yaw),std::cos(half_yaw)},config.start);
     s.floor_root=s.roots.add(floor_state);
     s.edge_root=s.roots.add(make_initial_root_animation());
     s.ladd_root=s.roots.add(make_initial_root_animation());
     s.buttons.current_bits_3c=1;   // 002508a0: selected 0, mask 1
     s.buttons.pending_top_40=0;s.buttons.pending_bits_44=1;
     s.heading_state.curve=make_animation_rotation_curve(15.0F);   // 001b6ab0 -> 001b7930
-    s.heading_state.history={config.yaw_degrees*3.14159265F/180.0F};
+    s.heading_state.history={initial_rotation?initial_rotation->heading:config.yaw_degrees*3.14159265F/180.0F};
     s.heading_state.active={1};s.heading_state.selected=0;   // 001b7940 push byte 1; +3098 = 0 (001b6be8)
     if(s.model)s.model->set_anchor_world_placement(flor_key,s.roots.world_placement(s.floor_root),true);
     // Ordinary play runs in actor mode 0, i.e. priority action 0 is the
@@ -3449,7 +3571,8 @@ SoloActorSimulation::SoloActorSimulation(SoloActorWorldLink link,const SoloActor
     // its virtual +c0, 00188d80's non-present path, reads it; the HUD callout
     // tracker's 003e9880 does so from the callout's creation).
     s.published=config.start;
-    s.checkpoint=make_actor_checkpoint(root_placement_matrix(s.roots.world_placement(s.floor_root)),
+    s.checkpoint=make_actor_checkpoint(config.initial_matrix?*config.initial_matrix:
+        root_placement_matrix(s.roots.world_placement(s.floor_root)),
         static_cast<std::int32_t>(std::trunc(s.health.health_40)),s.health.armor_33a0);
     s.reset_physical_component();
     // A present actor stands for an activated one: 001b53d0's 001af190.
@@ -3615,6 +3738,26 @@ void apply_actor_navigation_stop(ActorNavigationTarget& n,SoloActorControlFields
     if(pose_byte==2)controls.turn_pose_31b7=latch_303c!=0&&speed==0&&!(std::fabs(turn)<=1e-4F);      // 001ae3b0
     else controls.turn_pose_31b7=pose_byte==1;                                                    // 001ae430
     n.enabled_30ac=false;n.arrived_30ad=false;
+}
+void SoloActorSimulation::receive_network_interact(std::int32_t action,std::uint32_t mask,
+    std::optional<std::uint64_t> support,const RootParentTransform& placement){
+    auto& s=*impl_;
+    if(action==0x2a){
+        ActorLedgeActionMessage message;message.kind=14;message.mask=mask;message.object=support;message.placement=placement;
+        s.deliver_ledge_action(message);
+    }else if(action==0x14){
+        auto world=placement;
+        if(support)if(const auto owner=s.world().owner(*support))
+            world=compose_actor_support_placement(placement,actor_support_matrix_placement(*owner));
+        s.jump_to_grab(world);
+    }else if(action>=0x1e&&action<=0x23){
+        ActorLadderExitMessage message;message.action=action;message.node=mask;message.object=support;message.placement=placement;
+        s.deliver_ladder_exit(message);
+    }else throw std::runtime_error("unhosted received InteractParams action");
+}
+void SoloActorSimulation::receive_network_basic_action(std::int32_t action){
+    Impl::QueuedMessage message;message.kind=Impl::QueuedMessage::Kind::action;message.code=action;
+    impl_->deliver_basic_message(message);
 }
 void SoloActorSimulation::receive_actor_action(std::int32_t action,bool immediate){
     auto& s=*impl_;
@@ -3887,6 +4030,7 @@ void SoloActorSimulation::queue_box_trigger(const HotboxType3Trigger& trigger){
     impl_->queue.push_back(std::move(m));
 }
 void SoloActorSimulation::set_box_trigger_filter(BoxTriggerScriptFilter filter){impl_->box_trigger_filter=std::move(filter);}
+void SoloActorSimulation::set_controller_message_target(std::function<ControllerMessageTarget()> capture){impl_->controller_message_target=std::move(capture);}
 void SoloActorSimulation::set_notify_checkpoint_filter(NotifyCheckpointScriptFilter filter){impl_->notify_checkpoint_filter=std::move(filter);}
 void SoloActorSimulation::queue_out_of_ammo(std::int32_t item){
     if(!player_controller())throw std::runtime_error("Solo actor: cOutOfAmmoMsg (004ea150) to an actor without a player controller");
@@ -3894,18 +4038,31 @@ void SoloActorSimulation::queue_out_of_ammo(std::int32_t item){
     impl_->queue.push_back(m);
 }
 void SoloActorSimulation::set_out_of_ammo_filter(OutOfAmmoScriptFilter filter){impl_->out_of_ammo_filter=std::move(filter);}
+void SoloActorSimulation::receive_network_death(std::int32_t code){impl_->consume_death(code);}
 void SoloActorSimulation::queue_network_death(std::int32_t code){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::death;m.code=code;
     impl_->queue.push_back(m);
 }
-void SoloActorSimulation::queue_respawn(){
+void SoloActorSimulation::queue_respawn(std::optional<std::uint32_t> stamp){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::respawn;
+    m.stamp=stamp?*stamp:(impl_->message_clock?impl_->message_clock():0);
     impl_->queue.push_back(m);
 }
+void SoloActorSimulation::receive_network_respawn(std::uint32_t stamp){impl_->consume_respawn(stamp);}
+void SoloActorSimulation::set_message_clock(std::function<std::uint32_t()> clock){impl_->message_clock=std::move(clock);}
+std::uint32_t SoloActorSimulation::respawn_stamp() const{return impl_->respawn_stamp_3594;}
+void SoloActorSimulation::queue_received_ignition(std::uint32_t stamp,std::function<void()> apply){
+    if(!apply)throw std::runtime_error("ignition receive requires an application callback");
+    Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::ignition;m.stamp=stamp;m.ignition=std::move(apply);impl_->queue.push_back(std::move(m));
+}
 void SoloActorSimulation::queue_weapon_vis_change(std::int32_t value){
-    if(!player_controller())throw std::runtime_error("Solo actor: cWeaponVisChangeMsg (00583968) to an actor without a player controller");
+    if(!player_controller()&&!impl_->remote_weapon_vis_change_filter)throw std::runtime_error("Solo actor: cWeaponVisChangeMsg (00583968) to an actor without a player controller");
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::weapon_vis_change;m.code=value;
+    if(!player_controller())m.visibility_receiver=impl_->remote_weapon_vis_change_filter;
     impl_->queue.push_back(m);
+}
+void SoloActorSimulation::set_remote_weapon_vis_change_filter(WeaponVisChangeScriptFilter filter){
+    impl_->remote_weapon_vis_change_filter=std::move(filter);
 }
 void SoloActorSimulation::set_weapon_vis_change_filter(WeaponVisChangeScriptFilter filter){
     impl_->weapon_vis_change_filter=std::move(filter);}
@@ -3915,7 +4072,7 @@ void SoloActorSimulation::set_weapon_vis_change_filter(WeaponVisChangeScriptFilt
 // receiver with the message's +24.
 void SoloActorSimulation::Impl::deliver_link_message(bool enable,std::int32_t client_24){
     SoloActorFrame::LinkMessageEvent event;event.enable=enable;
-    event.script_handled=link_filter&&link_filter(enable);
+    event.script_handled=!joiner()&&link_filter&&link_filter(enable);
     if(!event.script_handled&&network_link_receiver){
         if(player())throw std::runtime_error("Solo actor: a hotbox link message to the player actor is not hosted");
         event.effect=network_link_receiver(enable,client_24);
@@ -3932,9 +4089,17 @@ void SoloActorSimulation::Impl::deliver_link_message(bool enable,std::int32_t cl
 void SoloActorSimulation::set_actor_peers(ActorResolver resolve,const CarryHooks* hooks){
     impl_->peers=std::move(resolve);impl_->carry_hooks=hooks;
 }
+void SoloActorSimulation::receive_network_carry_pickup(std::uint64_t body,std::uint8_t kind_28){
+    if(impl_->current)impl_->current->delivered_actions.push_back(0x2b);
+    impl_->deliver_carry_pickup(body,kind_28);
+}
 void SoloActorSimulation::queue_carry_pickup(std::uint64_t body,std::uint8_t kind_28){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::carry_pickup;m.object=body;m.payload=kind_28;
     impl_->queue.push_back(std::move(m));
+}
+void SoloActorSimulation::receive_network_running_jump(std::int32_t action,const RootVector& payload){
+    if(impl_->current)impl_->current->delivered_actions.push_back(action);
+    impl_->deliver_running_jump(action,payload);
 }
 void SoloActorSimulation::queue_running_jump(std::int32_t action,const RootVector& payload){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::running_jump;m.code=action;m.point=payload;
@@ -3951,6 +4116,9 @@ std::uint64_t SoloActorSimulation::relation_root() const{
     return s->handle;
 }
 std::optional<std::uint64_t> SoloActorSimulation::linked_body() const{return impl_->linked();}
+bool SoloActorSimulation::deliver_ai_notification(const ActorAiNotification& notification){
+    return impl_->consume_ai_notification(notification);
+}
 void SoloActorSimulation::queue_ai_notification(const ActorAiNotification& notification,bool received){
     if(notification.key!=0x004ff268U&&notification.key!=0x004ff270U&&notification.key!=0x004ff278U&&notification.key!=0x004ff288U&&
        notification.key!=0x004ff290U&&notification.key!=0x004ff298U&&notification.key!=actor_body_moved_message_key&&
@@ -3998,12 +4166,17 @@ void SoloActorSimulation::clear_runtime_hotboxes(){
 void SoloActorSimulation::remove_object_hotbox(std::size_t box){
     omega::remove_object_hotbox(impl_->hotbox_world,impl_->tracker,box);
 }
+void SoloActorSimulation::receive_backpack_acceptance(std::uint32_t key,ObjectTrigger begin_pickup){
+    begin_pickup(key,impl_->buttons);
+}
 void SoloActorSimulation::set_object_trigger_hooks(ObjectExists exists,ObjectTrigger trigger){
     impl_->object_exists=std::move(exists);impl_->object_trigger=std::move(trigger);
 }
 void SoloActorSimulation::set_armor(std::int32_t armor_33a0,std::int32_t max_armor_339c){
     impl_->health.armor_33a0=armor_33a0;impl_->health.max_armor_339c=max_armor_339c;
 }
+void SoloActorSimulation::set_named_character_health(std::int16_t value){impl_->health.max_health_3398=value;impl_->health.health_40=static_cast<float>(value);}
+std::uint8_t SoloActorSimulation::network_death_code() const{return impl_->network_death_code_3590;}
 void SoloActorSimulation::set_health_40(float value){impl_->health.health_40=value;}
 bool SoloActorSimulation::byte_31b5() const{return impl_->byte_31b5;}
 void SoloActorSimulation::set_byte_31b5(bool value){impl_->byte_31b5=value;}
@@ -4042,6 +4215,13 @@ void SoloActorSimulation::port_revive(){
     s.revive();
 }
 const ActorCheckpoint& SoloActorSimulation::checkpoint() const{return impl_->checkpoint;}
+void SoloActorSimulation::initialize_remote_human_health_checkpoint(const std::array<float,16>& matrix,std::int32_t health){
+    auto fresh=make_actor_health(static_cast<std::uint32_t>(health),0);
+    fresh.gender_3260=impl_->health.gender_3260; // selected by the appearance's skeleton
+    auto checkpoint=make_actor_checkpoint(matrix,static_cast<std::int32_t>(std::trunc(fresh.health_40)),0);
+    impl_->health=fresh;
+    impl_->checkpoint=std::move(checkpoint);
+}
 void SoloActorSimulation::Impl::store_checkpoint(const std::array<float,3>& position,float yaw,std::string label){
     const double value=health.health_40;
     if(!std::isfinite(value)||std::trunc(value)<static_cast<double>(std::numeric_limits<std::int32_t>::min())||
@@ -4071,7 +4251,8 @@ void SoloActorSimulation::queue_object_action(const ObjectAction& a){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::object_action;m.object_action=a;
     impl_->queue.push_back(std::move(m));
 }
-void SoloActorSimulation::queue_received_object_action(const TypedObjectAction& packet,ObjectActionResolver resolve){
+SoloActorSimulation::Impl::QueuedMessage SoloActorSimulation::Impl::received_object_message(
+    const TypedObjectAction& packet,ObjectActionResolver resolve){
     // 003e4af0 queues the reconstructed message at transport 0. 0018d2c0
     // resolves +2c when the actor takes it; a missing GOBJ remains null.
     if(packet.kind!=7)throw std::runtime_error("Solo actor: typed object action kind is not 7");
@@ -4089,7 +4270,21 @@ void SoloActorSimulation::queue_received_object_action(const TypedObjectAction& 
     a.byte_38=packet.flag;
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::object_action;
     m.object_action=a;m.received_object_id=packet.object_id;m.object_action_resolver=std::move(resolve);
-    impl_->queue.push_back(std::move(m));
+    return m;
+}
+void SoloActorSimulation::queue_received_object_action(const TypedObjectAction& packet,ObjectActionResolver resolve){
+    impl_->queue.push_back(impl_->received_object_message(packet,std::move(resolve)));
+}
+void SoloActorSimulation::receive_network_object_action(const TypedObjectAction& packet,ObjectActionResolver resolve){
+    const auto message=impl_->received_object_message(packet,std::move(resolve));
+    impl_->deliver_object_message(message);
+}
+void SoloActorSimulation::Impl::consume_cancel_request(std::uint8_t kind,std::uint32_t count){
+    if(actor_cancel_request_admitted(static_cast<std::int32_t>(mode()),actions.flags_324c,ActorCancelRequest{kind,count}))
+        queue_action(actor_cancel_action);
+}
+void SoloActorSimulation::receive_network_cancel_request(std::uint8_t kind,std::uint32_t count){
+    impl_->consume_cancel_request(kind,count);
 }
 void SoloActorSimulation::queue_cancel_request(std::uint8_t kind,std::uint32_t word_2c){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::action;m.code=actor_cancel_request_action;

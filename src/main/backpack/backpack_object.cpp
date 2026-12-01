@@ -291,12 +291,11 @@ std::uint32_t backpack_object_construct(const BackpackObjectCreate& create,const
         // 00257878..002579ac (132fx5): +308 = the local client, +10 = +c, +14 = 0 unless this console is the
         // session host (*005721c0), then NetMap_BindReceiver(+10, the owner: the local client on the session
         // host, else 002ebba0's session host, bp).
-        bp.set_word(0x308,create.network_owner.value_or(local_index(host)));
+        bp.set_word(0x308,local_index(host));
         bp.set_word(0x10,bp.word(0xc));
         if(!host.hosting)bp.set_byte(0x14,0);
         std::uint32_t owner=0;
-        if(create.network_owner)owner=*create.network_owner;
-        else if(host.hosting)owner=local_index(host);
+        if(host.hosting)owner=local_index(host);
         else{
             if(!host.session_host)fail("002ebba0 (the session host's index) is not hosted");
             owner=host.session_host();

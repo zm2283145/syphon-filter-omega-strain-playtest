@@ -163,8 +163,32 @@ bool ScriptContext::load(const std::string& name) {
     module->vm = std::make_unique<Vm>(module->script, static_cast<Host&>(*this), schedules_, step_limit_, depth_limit_);
     modules_.push_back(std::move(module));
     auto& loaded=*modules_.back();
+    for (const auto& type : loaded.script.types) {
+        auto& layout = class_layouts_[lower(type.name)];
+        if (type.external) continue; // original noInit retains any existing layout
+        std::size_t offset = 0;
+        if (type.base) {
+            const auto parent = class_layouts_.find(lower(*type.base));
+            if (parent != class_layouts_.end() && parent->second.initialized)
+                offset = parent->second.local_count; // +8, not cumulative +48
+        }
+        layout = ClassLayout{type.members.size(), offset, true};
+    }
     for(std::size_t i=0;i<loaded.script.variables.size();++i)
         if(!loaded.script.variables[i].external)variable_registrations_.push_back({&loaded,i,std::nullopt});
+    // 003db9f0: metadata IDs select variable entries, whose linked storage
+    // receives the object. These are owned objects, not dynamic world IDs.
+    for (const auto& subscript : loaded.script.subscripts) {
+        if (subscript.id >= loaded.script.variables.size())
+            throw std::runtime_error("Subscript variable index outside module: " + subscript.name);
+        const auto& variable = loaded.script.variables[subscript.id];
+        const auto address = variable.external ? link_variable(loaded.script, variable) :
+            std::optional<Address>{Address{0, variable.storage, loaded.vm.get()}};
+        if (!address) throw std::runtime_error("Subscript variable is not linked: " + subscript.name);
+        const ObjectHandle handle{ObjectHandle::Kind::subscript, Word(subscript_objects_.size())};
+        subscript_objects_.push_back({subscript.id, subscript.name, true, false});
+        address->owner->dereference(*address) = handle;
+    }
     log_.push_back("loaded " + key + "...");
     return true;
 }
@@ -501,8 +525,12 @@ const std::vector<std::optional<Value>>& ScriptContext::group_members(const Valu
 
 std::optional<Value> ScriptContext::group_identity(const Value& value) {
     const auto object = checked_object(value);
-    if (object && std::holds_alternative<RuntimeObjectHandle>(*object))
-        return Value{natives_.object_to_id(*object)};
+    if (object) {
+        const auto* handle = std::get_if<ObjectHandle>(&*object);
+        if (std::holds_alternative<RuntimeObjectHandle>(*object) ||
+            (handle && handle->kind == ObjectHandle::Kind::subscript))
+            return Value{object_to_id(*object)};
+    }
     return object;
 }
 
@@ -661,6 +689,14 @@ Word ScriptContext::world_object_id(const RuntimeObjectHandle& object) {
 Word ScriptContext::object_to_id(const Value& object) {
     // 003e04c0: the null object gives -1 before any virtual call.
     if (!checked_object(object)) return 0xffffffffU;
+    if (const auto* handle = std::get_if<ObjectHandle>(&object);
+        handle && handle->kind == ObjectHandle::Kind::subscript) {
+        if (handle->id >= subscript_objects_.size())
+            throw std::runtime_error("Invalid subscript object handle");
+        // 003cc870 constructs with zero IDs; 003e04c0 packs the matching
+        // primary ID with bit 31. Metadata IDs are variable indices, not IDs.
+        return 0x80000000U;
+    }
     return natives_.object_to_id(object);
 }
 
@@ -692,7 +728,12 @@ void ScriptContext::relink() {
             // handler runs only while +0x24 +0x64 is set; in pass 0 a literal-ID
             // match with one ends the scan, and a variable, group or generic match
             // with one replaces an earlier match without one. Not ported: throw.
-            if (fields[0] != untyped)
+            // 003da110 leaves rec.sub null unless a nonnegative ID resolves
+            // in the module's subscript table (searched from the end).
+            const auto activation = word_signed(fields[0]) < 0 ? module->script.subscripts.rend() :
+                std::find_if(module->script.subscripts.rbegin(), module->script.subscripts.rend(),
+                    [&](const ScriptSubscript& subscript) { return subscript.id == fields[0]; });
+            if (activation != module->script.subscripts.rend())
                 throw std::runtime_error("Handler activation contexts (FuncDef +0x24, 003e0510) are not hosted: " + function.name);
             auto selector = Selector::generic;
             if (word_signed(fields[1]) >= 0) selector = Selector::literal;
@@ -839,29 +880,15 @@ bool ScriptContext::ai_policy(const Script& script, Word type) {
 
 Host::ScheduleCapture ScriptContext::schedule_capture(const Script& script, Word type) {
     if (type < 100 || type - 100 >= script.types.size()) throw std::runtime_error("Deferred argument type outside table");
-    // The engine type flags (+0x4c, +0x45) are not in the script tables; the
-    // families follow the registrations (SCRIPT_HOSTING.md 2.4).
+    // 003dd9f0 initializes new class descriptors with +4c=1 (ID) and
+    // +45=0 (clone). Existing engine descriptors retain their registered flags.
+    // 003df400 tests those flags, not the class name suffix or parent family.
     const auto& name = script.types[type - 100].name;
-    if (ai_policy(script, type)) return ScheduleCapture::keep;
-    const auto chain = type_chain(name);
-    if (std::find(chain.begin(), chain.end(), "System") != chain.end()) return ScheduleCapture::id;
-    const auto key = lower(name);
-    if (key == "group") return ScheduleCapture::retain;
-    if ((key.size() > 3 && key.ends_with("msg")) || key == "elevatornotice" || key == "ninotice" ||
-        key == "pathednotice")
-        return ScheduleCapture::clone;
-    for (const char* refused : {"array", "scriptinterpreter", "agentdata", "tohitsettings", "targsettings"})
-        if (key == refused) return ScheduleCapture::refuse;
-    // (Checkpoint 132ms4) A registered engine type whose script declaration has no
-    // System parent (YEMEN1's GameCamera, 004c6a80: 003d8c50("cGameCamera",
-    // 0017a190, 0, 1)): 003df54c +4c, then 003df580 +45, then the name compare
-    // with "group" 003df5b0 (above), else 003df5c4 refuses.
-    if (const auto flags = engine_script_type_flags(name)) {
-        if (flags->id) return ScheduleCapture::id;
-        if (flags->clone) return ScheduleCapture::clone;
-        return ScheduleCapture::refuse;
-    }
-    throw std::runtime_error("Deferred argument type has no established capture: " + name);
+    const auto flags = engine_script_type_flags(name).value_or(EngineScriptTypeFlags{false, true});
+    if (flags.id) return ai_policy(script, type) ? ScheduleCapture::keep : ScheduleCapture::id;
+    if (flags.clone) return ScheduleCapture::clone;
+    if (lower(name) == "group") return ScheduleCapture::retain;
+    return ScheduleCapture::refuse;
 }
 
 std::optional<EngineScriptTypeFlags> engine_script_type_flags(const std::string& name) {
@@ -921,21 +948,58 @@ bool ScriptContext::deliver(const Receiver& receiver, Message message) {
 }
 
 bool ScriptContext::deliver_resolved(const std::function<Receiver()>& resolve, Message message) {
+    if (!next_message_) throw std::runtime_error("Message handle space exhausted");
     const ObjectHandle handle{ObjectHandle::Kind::message, next_message_++};
     const auto type = message.type;
-    messages_.emplace(handle.id, std::move(message));
+    messages_->emplace(handle.id, std::move(message));
     struct Expire {
         std::map<Word, Message>& messages;
         Word id;
         ~Expire() { messages.erase(id); }
-    } expire{messages_, handle.id};
+    } expire{*messages_, handle.id};
     return dispatch_resolved(resolve, handle, type);
+}
+
+Host::ScheduledObject ScriptContext::clone_scheduled_object(const Value& object) {
+    const auto* handle = std::get_if<ObjectHandle>(&object);
+    if (!handle || handle->kind != ObjectHandle::Kind::message)
+        throw std::runtime_error("Deferred clone requires a live message");
+    const auto found = messages_->find(handle->id);
+    if (found == messages_->end()) throw std::runtime_error("Deferred clone of expired message");
+    const auto type = lower(found->second.type);
+    // Payload-copy behavior verified against the executable by
+    // check_deferred_message_clone.py. Unreviewed classes remain guarded.
+    static constexpr const char* verified[] = {
+        "hotboxmsg", "enablemsg", "disablemsg", "endlevelmsg", "startlevelmsg",
+        "inventorymsg", "menuchoicemsg", "damagemsg", "weaponvischangemsg", "respawnmsg",
+        "timerexpiredmsg", "humanseenmsg", "gobjtriggereventmsg", "despawnednpcmsg",
+        "spawnednpcmsg", "notifycheckpointmsg", "addcheckpointmsg",
+        "aipickupableawarenessmsg", "aiweaponfiredmsg", "aitimeelapsedmsg", "aiunconsciousmsg",
+        "aidisguisetakenmsg", "aibodymovedmsg", "ainewawarenessmsg", "aidestinationreachedmsg",
+        "aiwaypointreachedmsg", "aideadmsg", "aideactivatedmsg", "aiactivatedmsg",
+        "beammsg", "crateinteractmsg", "ninotice", "generatormessagebase",
+        "elevatornotice", "pathednotice", "aimodechangemsg", "outofammomsg"};
+    if (std::none_of(std::begin(verified), std::end(verified),
+                     [&](const char* name) { return type == name; }))
+        throw std::runtime_error("Deferred clone type is not verified: " + found->second.type);
+    if (!next_message_) throw std::runtime_error("Message handle space exhausted");
+    const ObjectHandle copy{ObjectHandle::Kind::message, next_message_++};
+    struct Owner {
+        std::shared_ptr<MessageStore> store;
+        Word id;
+        ~Owner() { store->erase(id); }
+    };
+    auto owner = std::make_shared<Owner>();
+    owner->store = messages_;
+    owner->id = copy.id;
+    messages_->emplace(copy.id, found->second);
+    return {copy, std::move(owner)};
 }
 
 std::optional<Value> ScriptContext::call_message_getter(const Script& script, const Function& function,
                                                         const ObjectHandle& handle) {
-    const auto found = messages_.find(handle.id);
-    if (found == messages_.end()) throw std::runtime_error("Message used after its delivery: " + function.name);
+    const auto found = messages_->find(handle.id);
+    if (found == messages_->end()) throw std::runtime_error("Message used after its delivery: " + function.name);
     if (function.parameters.size() != 1 || function.return_type == 4)
         throw std::runtime_error("Message native is not hosted: " + function.name);
     // The getter's overload must take this message's type or one of its bases.
@@ -943,7 +1007,14 @@ std::optional<Value> ScriptContext::call_message_getter(const Script& script, co
     const auto key = script.type_key(function.parameters[0]);
     if (std::none_of(chain.begin(), chain.end(), [&](const std::string& type) { return same_name(key, "object:" + type); }))
         throw std::runtime_error("Message getter parameter type differs from the message: " + function.name);
-    const auto answer = found->second.getters.find(function.name);
+    // 003e0d90 resolves native getter names using String_CompareNoCase.
+    const auto dynamic=std::find_if(found->second.dynamic_getters.begin(),found->second.dynamic_getters.end(),
+        [&](const auto& entry){return same_name(entry.first,function.name);});
+    if(dynamic!=found->second.dynamic_getters.end())return dynamic->second();
+    auto answer = found->second.getters.find(function.name);
+    if (answer == found->second.getters.end())
+        answer = std::find_if(found->second.getters.begin(), found->second.getters.end(),
+            [&](const auto& entry) { return same_name(entry.first, function.name); });
     if (answer == found->second.getters.end())
         throw std::runtime_error("Message getter is not answered: " + function.name + "(" + found->second.type + ")");
     return answer->second;
@@ -981,9 +1052,13 @@ std::optional<Address> ScriptContext::external_member(const ScriptType& type, Wo
     if (!defined) throw std::runtime_error("Entity script type is not defined by a loaded module (003de680): " + type.name);
     const auto& name = type.members[member].first;
     const auto slot = std::find_if(defined->members.begin(), defined->members.end(),
-                                   [&](const auto& entry) { return entry.first == name; });
+                                   [&](const auto& entry) { return same_name(entry.first, name); });
     if (slot == defined->members.end()) throw std::runtime_error("Entity member is not defined: " + type.name + "::" + name);
-    return natives_.entity_member(object, static_cast<Word>(slot - defined->members.begin()));
+    const auto layout = class_layouts_.find(lower(defined->name));
+    if (layout == class_layouts_.end() || !layout->second.initialized)
+        throw std::runtime_error("Entity class layout is not initialized: " + defined->name);
+    return natives_.entity_member(object, static_cast<Word>(layout->second.offset +
+        static_cast<std::size_t>(slot - defined->members.begin())));
 }
 
 bool ScriptContext::script_cast(const ScriptType& type, const Value& object) {
@@ -1015,15 +1090,15 @@ const ScriptType* ScriptContext::defined_type(const std::string& name) const {
                 defined = &candidate;
             }
     }
-    if (defined && defined->base && defined_type(*defined->base) && !defined_type(*defined->base)->members.empty())
-        throw std::runtime_error("Script type base members (003d6d84) are not hosted: " + name);
     return defined;
 }
 
 std::optional<std::size_t> ScriptContext::script_type_members(const std::string& name) {
     const auto* defined = defined_type(name);
     if (!defined) return std::nullopt;
-    return defined->members.size();
+    const auto layout = class_layouts_.find(lower(defined->name));
+    if (layout == class_layouts_.end() || !layout->second.initialized) return std::nullopt;
+    return layout->second.offset + layout->second.local_count;
 }
 
 bool ScriptContext::provides(const Script& script, const Function& function) {

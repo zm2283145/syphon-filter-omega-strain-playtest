@@ -121,11 +121,12 @@ void generator_send_reset_pulse(const GeneratorState& s, const GeneratorNetHost&
     generator_send_data(s, net, 2, 0);  // +28 = 2 (0021c9ec); +24 the stack word (PORT-ONLY: 0)
 }
 
-bool generator_receive_data(GeneratorState& s, std::uint8_t kind, std::int32_t value) {
+bool generator_receive_data(GeneratorState& s, std::uint8_t kind, std::int32_t value,
+                            std::uint32_t& frame_stamp_4f56c0, std::uint32_t frame_5383c8) {
     if (kind == 0) s.paused_d1 = value != 0 ? 1 : 0;                   // 00221a18..00221a24
     else if (kind == 1) s.min_distance_sq_b8 = static_cast<float>(value);  // 00221a34 cvt.s.w, 00221a40
     else if (kind == 2) s.spawned_c0 = 0;                               // 00221a58
-    // kind 3 (00221a60..00221a84): *004f56c0 = *005383c8 (the frame counter); 004f56c0 has no reader.
+    else if (kind == 3 && frame_stamp_4f56c0 != frame_5383c8) frame_stamp_4f56c0 = frame_5383c8;
     return true;                                                        // 00221a8c
 }
 

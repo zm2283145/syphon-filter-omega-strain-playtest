@@ -168,6 +168,7 @@ struct CombatThrowConfig {
     std::function<void(std::size_t owner,std::uint32_t target_id,bool takedown)> net_melee;
     // 00184ce0: cNetShockMsg to the shocked human on its first stun.
     std::function<void(std::size_t actor,std::uint8_t lethal,float duration,float value)> net_shock;
+    std::function<void(std::size_t actor,std::uint64_t source,std::uint32_t burning)> net_ignition;
     // One per actor; nullopt: the actor's playback throws when it installs a motion.
     std::vector<std::optional<SecondaryMotionRegistry>> registries;
     // *004f7fe0 / *004f7fe8: 0 in the boot snapshot, no writer found (open). Explicit.
@@ -366,6 +367,8 @@ public:
     bool shock_to_death(std::size_t actor);
     // 00184f90 -> 00184ce0 with notify=0; a receipt must not replicate.
     void receive_shock(std::size_t actor,std::uint8_t lethal,float duration,float value);
+    // 001a92a0 action44 after the actor pump's timestamp gate: credit0, quiet1, duration-1.
+    void receive_ignition(std::size_t actor,std::uint64_t source,std::uint32_t burning);
     // Checkpoint 132ia1c: the air taser (hold class 5, air_taser.hpp) on
     // actor's inventory object +0: the entry 00266200 (from the discharge),
     // the dispatcher 00262d90 (from the inventory update) and the release
@@ -416,6 +419,7 @@ public:
     // Checkpoint 132sx11: 0025a120 (game::ResetLevel), its events added to the frame.
     void finish_areas();
     const SecondaryPlayback& playback(std::size_t actor) const;
+    void receive_sensory_action(std::size_t actor,std::uint32_t action,float amount);
     const ActorSenses& senses(std::size_t actor) const;
     // Actor +33bc / +33c0 / +33c8 (the stun 00184ce0).
     const ActorStunState& stun(std::size_t actor) const;

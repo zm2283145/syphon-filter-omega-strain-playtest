@@ -287,6 +287,7 @@ set_source_files_properties(src/port/play/combat_throw_play.cpp PROPERTIES COMPI
     "$<$<CXX_COMPILER_ID:MSVC>:/fp:strict>;$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>")
 # Flashlight (research/FLASHLIGHT.md, milestones F1/F2).
 target_sources(omega_core PRIVATE src/main/interface_model/ie_screen.cpp src/main/hud/hud_object.cpp src/main/hud/hud_radar.cpp src/main/hud/hud_markers.cpp src/main/hud/hud_callouts.cpp src/main/hud/hud_update.cpp src/main/hud/hud_screen_draw.cpp src/main/hud/hud_loading.cpp src/main/hud/hud_map.cpp)
+target_sources(omega_core PRIVATE src/main/hud/hud_net_lobby.cpp)
 set_source_files_properties(src/main/interface_model/ie_screen.cpp src/main/hud/hud_object.cpp src/main/hud/hud_radar.cpp src/main/hud/hud_markers.cpp src/main/hud/hud_callouts.cpp src/main/hud/hud_update.cpp src/main/hud/hud_screen_draw.cpp src/main/hud/hud_loading.cpp src/main/hud/hud_map.cpp PROPERTIES COMPILE_OPTIONS
     "$<$<CXX_COMPILER_ID:MSVC>:/fp:strict>;$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>")
 # gameSound.cc's sound manager and request layer (research/GENERATOR_RUNTIME.md, checkpoint 119i).
@@ -565,6 +566,9 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(omega_lan_frontend_tests tests/lan_frontend_tests.cpp tests/gui_runtime_tests.cpp)
+    target_link_libraries(omega_lan_frontend_tests PRIVATE omega_core)
+    add_test(NAME omega_lan_frontend_tests COMMAND omega_lan_frontend_tests)
     add_executable(omega_core_tests tests/native_tests.cpp tests/texture_tests.cpp tests/material_anim_tests.cpp tests/geometry_tests.cpp tests/population_tests.cpp tests/path_motion_tests.cpp tests/pathed_lifecycle_tests.cpp tests/object_event_tests.cpp tests/objective_binding_tests.cpp tests/collision_face_tests.cpp tests/appearance_tests.cpp tests/animation_channel_tests.cpp tests/skeleton_tests.cpp tests/animation_clip_tests.cpp tests/skeleton_pose_tests.cpp)
     target_link_libraries(omega_core_tests PRIVATE omega_core)
     target_sources(omega_core_tests PRIVATE tests/vum_lifecycle_tests.cpp)

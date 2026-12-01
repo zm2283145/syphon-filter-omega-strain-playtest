@@ -46,6 +46,9 @@ struct PlayerButtonActorView {
     bool human{};
 };
 struct PlayerButtonHost {
+    // Controller +14, independent of the actor +14. cSystem_ctor initializes
+    // the local player controller to 1; disabled controllers cannot start pickup.
+    bool controller_enabled{true};
     std::function<PlayerButtonActorView()> actor;
     // 003c9420 immediate delivery of a pad action (constructor 003c9e30,
     // table 004e0840). alternate: the 0x28 message of type 004d9320 sent in

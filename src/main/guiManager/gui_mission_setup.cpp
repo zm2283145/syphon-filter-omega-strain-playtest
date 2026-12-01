@@ -11,12 +11,9 @@
 // lobby answers them. With no session begin_mission only clears the other players' +b70 and copies the agent count.
 //
 // PORT-ONLY (research/LAN_PLAY.md §4 row 6b, the user's decision of 2026-10-18): with g.lan_mode set,
-// begin_mission keeps the original's wait popup and result bytes 005064a8 / 005064b0 / 005064b8 but hosts the game
-// through the LAN session (GuiHost::lan_host: LanTransport::host and the LanDiscoveryHost advertisement) in place
-// of the PS2 network start (001698c0 / 00165bc0) and the Medius create game 0044e960. The LAN session completes
-// the lobby callback at once: the event 0x1e (a3 1 "created", t0 0) the Medius callback sends to this screen, so
-// the original's event handler stores the result and its success path 002a0dc0 runs unchanged. The LAN branch is
-// mset_begin's `g.lan_mode` block; everything else is the original's.
+// begin_mission hosts through LanSession and its discovery advertisement. The January prototype's LAN branch
+// (002918b8) calls ConnectToGame(nullptr) directly, so LAN does not wait for a Medius create-game callback.
+// The common success path 002a0dc0 still supplies the native multiplayer level handoff.
 #include "gui_runtime.hpp"
 
 #include <array>
@@ -52,9 +49,6 @@ std::int32_t step_wrap(std::int32_t v, std::int32_t lo, std::int32_t hi, bool up
     if (hi < v) v = lo;
     return v;
 }
-
-// 004acb30: the online missions' level indices (the command centre's app +248 indexes it).
-constexpr std::array<std::int32_t, 9> online_mission_levels = {0, 1, 2, 4, 5, 8, 12, 13, 16};
 
 }  // namespace
 
@@ -205,8 +199,8 @@ void GuiRuntime::mset_texts(Widget* w) {  // 002a1670
 void GuiRuntime::mset_begin(Widget* w) {  // 002a0f60
     host_.profiles_clear_b70();  // 0012ee30(004ffb50)
     g.app_254 = g.app_180;
-    if (g.app_32) return;
-    if (host_.net_session()) {
+    if (g.app_32 && !g.lan_mode) return;
+    if (!g.lan_mode && host_.net_session()) {
         mset_create(w);
         return;
     }
@@ -231,15 +225,8 @@ void GuiRuntime::mset_begin(Widget* w) {  // 002a0f60
         popup_close(popup);
         return;
     }
-    send(nullptr, w, 0x1e, 1, 0);  // the lobby callback, completed at once with "created"
-    // The original's wait loop (002cc260 + 004536b0 until 005064a8) finds the result already set.
-    if (!g.r_64a8) unhosted(0x2a10a8, "the LAN create-game result did not arrive");
-    if (g.r_64b0 != 0 && created) {
-        mset_created(w);
-        popup_close(popup);
-        return;
-    }
-    mset_failed(w, g.r_64b0 != 0);
+    // Prototype 002918b8: ConnectToGame(nullptr) starts hosting directly, without a Medius callback.
+    mset_created(w);
     popup_close(popup);
 }
 

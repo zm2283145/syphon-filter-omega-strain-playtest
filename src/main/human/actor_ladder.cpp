@@ -1,5 +1,6 @@
 #include "float_bits.hpp"
 #include "actor_ladder.hpp"
+#include "actor_support_motion.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -400,10 +401,11 @@ void install_actor_ladder_exit(std::uint8_t life_state,bool physical_present,con
     if(life_state==2||life_state==3)return;                                                // 00472e58
     if(!host.place_edge_root||!host.bind_support||!host.resolve_id||!host.retained||!host.install||!receiver)
         throw std::runtime_error("Ladder exit installation host incomplete");
-    if(message.object)throw std::runtime_error("Ladder exit: an object reference (195ee0/195de0 owner conversion) is not native");
+    if(message.object&&!host.owner_placement)throw std::runtime_error("Ladder exit: owner transform lookup missing");
+    const auto owner=message.object?host.owner_placement(*message.object):std::nullopt;
     if(message.node==0)throw std::runtime_error("Ladder exit: node 0 (missing exit motion name, index-0 fallback) is not native");
-    host.place_edge_root(message.placement);                                               // 00472f7c
-    if(physical_present)host.bind_support(1,message.placement,0);                          // 00472f88
+    host.place_edge_root(owner?compose_actor_support_placement(message.placement,*owner):message.placement);                                               // 00472f7c
+    if(physical_present)host.bind_support(1,message.placement,message.object.value_or(0));                          // 00472f88
     const float d=bits_of(0x3f000000U);                                                    // 0049d038
     const auto transition_value=ActorMotionTransition{d,d,div(1.0F,d),div(1.0F,d)};
     const auto submit=[&](const ActorMotionRegistration& r,MotionInstallMode mode,bool tokens){
