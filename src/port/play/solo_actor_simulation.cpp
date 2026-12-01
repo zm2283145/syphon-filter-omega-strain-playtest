@@ -307,9 +307,9 @@ struct SoloActorSimulation::Impl {
     // navigation block +30ac..+30e0 and the inputs of 001a80e0.
     SoloActorController controller;
     bool player() const{return controller.ai==nullptr;}
-    bool controller_is_player() const{return player()||remote_human_controller;}
+    bool controller_is_player() const{return damage_controller().player_54;}
     ActorDamageController damage_controller() const{
-        return controller_is_player()?ActorDamageController{true,false,false}:controller.ai->damage_predicates();}
+        return (player()||remote_human_controller)?ActorDamageController{true,false,false}:controller.ai->damage_predicates();}
     ActorNavigationTarget navigation;
     // 001a92a0 kind 0xd stores +40 at human +3570. The remote player uses
     // an AI figure in this port, while retail's +58 IsPlayer() is true.
