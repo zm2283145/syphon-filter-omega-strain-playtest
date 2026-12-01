@@ -1898,7 +1898,7 @@ void SoloActorSimulation::Impl::deliver_queued(){
         using K=QueuedMessage::Kind;
         if(!joiner()&&(m.kind==K::action||m.kind==K::carry_pickup||
                        m.kind==K::running_jump||m.kind==K::object_action||
-                       m.kind==K::death||m.kind==K::ignition)){
+                       m.kind==K::death||m.kind==K::ignition||m.kind==K::turn_on_weapon_pickup)){
             const auto filter=queued_actor_action_filter;
             if(filter&&filter())continue;
         }
