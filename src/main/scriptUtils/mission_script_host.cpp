@@ -2523,12 +2523,12 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
     // nothing (count 0). Only the player actor is hosted.
     // game::SetPlayerInvulnerability(int) 00175480 (MissionScriptWorld::
     // set_player_invulnerable): sltu s1, zero, v0; returns 0.
-    // game::ReSpawn(Player) 0022e1a0 (MissionScriptWorld::respawn_player): the local player's component; returns 0.
+    // game::ReSpawn(Player) 0022e1a0 -> 0022e1d0: queues to the selected player's human; returns 0.
     if (name == "game::ReSpawn") {
         require_signature(script, function, 4, {"object:Player"});
         const auto* handle = std::get_if<RuntimeObjectHandle>(&arguments.at(0));
-        // 133lt4 (batch2): 0022e1d0 queues to the player's +30 with event byte 5: for a remote player the copy to its
-        // owner is what acts (the remote human here has no port state); for the local one every client gets a copy.
+        // 0022e1d0 queues to player+30 and sends event byte 5. The remote bridge
+        // retains the network copy and queues locally when its human is materialized.
         if (handle && handle->kind == RuntimeObjectHandle::Kind::player && remote_players_.contains(handle->id) &&
             objects_.objects.alive(*handle)) {
             applied = world_.send_network_respawn(handle->id);

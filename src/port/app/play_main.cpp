@@ -14249,6 +14249,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 return true;};
             if(script_world)script_world->network_respawn=[&](std::optional<Word> remote){
                 const auto key=remote?static_cast<std::uint32_t>(*remote):lan_net->local_player_key();
+                if(remote)play::queue_script_remote_player_message(actors,lan_remote_of,key,[&](auto& a){a.queue_respawn(lan_net->call(lan_net->memory(),0x42b1a0,{0}));});
                 lan_net->send_respawn(key,0);
                 std::cout<<"LAN (133lt4): 0022e1d0's MSGGAME_RESPAWN for player 0x"<<std::hex<<key<<std::dec<<" sent to every client (byte +20 5)\n";
                 return true;};

@@ -23,6 +23,14 @@ std::uint64_t retained_network_actor_handle(std::uint32_t address,const Map& by_
     return actors.actor(found->second).handle();
 }
 
+// Script player messages also queue locally; peer lookup alone can select an old identity.
+template<class World,class Lookup,class Queue>
+void queue_script_remote_player_message(World& actors,Lookup lookup,std::uint32_t key,Queue queue){
+    auto* slot=lookup(key);
+    if(!key||!slot||slot->gone||slot->key!=key||!slot->figure||actors.destroyed(slot->figure->actor))return;
+    queue(actors.actor(slot->figure->actor));
+}
+
 // Shared ordered pending snapshot for the network actor messages whose retail
 // send/receive boundaries use 003c9350/003c9420 transport 0. Direct callbacks
 // keep their emission-time effects. Nested queued work waits for the next pump.
