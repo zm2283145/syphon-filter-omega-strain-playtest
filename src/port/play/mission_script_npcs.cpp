@@ -128,8 +128,11 @@ void ActorWorldScriptNpcs::connect(MissionScriptHost& host) {
     host_ = &host;
     host.set_port_overlay_first_node(port_overlay_first_);
     for (const auto& [npc, e] : npcs_) connect_one(npc, e);
-    // The player actor's queue only receives the DamageMsg of its own base
-    // damage (the AI notifications come from AI components); 003cc850
+    world_.actor(player_actor_).set_queued_actor_action_filter([&host,id=host.objects().player] {
+        return host.deliver_actor_base_message(id,[]{return true;});
+    });
+    // Of the AI notifications, the player actor only receives the DamageMsg
+    // of its own base damage (the others come from AI components); 003cc850
     // projects it to the player component.
     world_.actor(player_actor_).set_ai_notification_filter([this, &host](const ActorAiNotification& n) {
         if (n.key != actor_damage_message_key)
