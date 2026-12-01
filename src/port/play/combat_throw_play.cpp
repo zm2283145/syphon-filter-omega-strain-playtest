@@ -157,7 +157,7 @@ struct CombatThrows::Impl final:AreaWorld {
             });
         SoloFireHooks fire;
         actor.set_logic_grip_hook([this,a](float dt){
-            if(!aw().actor(a).eligible())return;                                       // 001b1c2c: +3314
+            if(!aw().actor(a).has_secondary_component())return;                        // 001b1c2c: +3314
             std::optional<UpperBodyGunGrip> gun;
             if(const auto handle=s.combat->attach_table(a).at(0);handle!=0){             // 00385230
                 const auto& m=s.combat->weapon_models()->model(handle);
@@ -233,7 +233,7 @@ struct CombatThrows::Impl final:AreaWorld {
             frame.fire_damage.push_back({a,r.source,r.category,r.type,r.amount});
             s.actors->damage_request(a,r);
         };
-        h.controller_player=[this,a]{return aw().actor(a).player_controller();};
+        h.controller_player=[this,a]{return aw().actor(a).damage_controller().player_54;};
         h.controller_80=[this,a](float value){frame.heat.push_back({a,aw().actor(a).handle(),value,true});};
         h.glow_up=[this,a]{auto& g=glow.at(a);g=static_cast<std::int16_t>(g+1);};
         h.glow_down=[this,a]{auto& g=glow.at(a);g=model_glow_down(g);};
@@ -308,7 +308,7 @@ struct CombatThrows::Impl final:AreaWorld {
             t.byte_33a5=actor.health().killed_33a5;
             t.position_e4=actor.published_position();
             t.controller_58=true;
-            t.controller_player_54=actor.player_controller();
+            t.controller_player_54=actor.damage_controller().player_54;
             return t;
         };
         // virtual +100(object, zone, 3, 4, 0, 0, 0, amount): the zone has no
@@ -376,7 +376,7 @@ struct CombatThrows::Impl final:AreaWorld {
         auto& actor=aw().actor(a);
         AreaTarget t;
         t.life_108=actor.life_state();
-        t.controller_player_54=actor.player_controller();
+        t.controller_player_54=actor.damage_controller().player_54;
         t.byte_14=actor.byte_14()!=0;
         t.human_4c=true;
         t.position_e4=actor.published_position();
@@ -393,7 +393,7 @@ struct CombatThrows::Impl final:AreaWorld {
     }
     AreaOwner owner(std::uint64_t object) override{
         auto& actor=aw().actor(index(object));
-        return {actor.player_controller(),actor.byte_14()!=0};
+        return {actor.damage_controller().player_54,actor.byte_14()!=0};
     }
     // Checkpoint 132fx1: the gases' reads. 00132910(00132a30(object), node): the skeleton node's world row 3.
     RootVector node_position(std::uint64_t object,std::int32_t node) override{
@@ -412,7 +412,7 @@ struct CombatThrows::Impl final:AreaWorld {
     void blind(std::uint64_t object,float amount) override{                                                      // 00186830
         const auto a=index(object);
         auto& actor=aw().actor(a);
-        if(apply_actor_blind(senses.at(a),amount,actor.byte_14()!=0,actor.player_controller()))frame.white_outs.push_back({a,amount});
+        if(apply_actor_blind(senses.at(a),amount,actor.byte_14()!=0,actor.damage_controller().player_54))frame.white_outs.push_back({a,amount});
     }
     // Checkpoint 132fx1: the gases' object +100(object, owner, category, type, null, 0, null, amount), as the fire zone's.
     void damage(std::uint64_t object,std::uint64_t owner,std::uint8_t category,std::uint8_t type,float amount) override{
@@ -481,7 +481,7 @@ struct CombatThrows::Impl final:AreaWorld {
         GogglesActorView v;
         v.slot6_item=s.combat->inventory(a).slots.at(6).item;                         // 0013fb50: inventory +68
         if(v.slot6_item!=-1)v.record_100=static_cast<std::int8_t>(s.database->record(v.slot6_item).byte(0x100));
-        v.controller_player=actor.player_controller();v.byte_14=actor.byte_14()!=0;
+        v.controller_player=actor.damage_controller().player_54;v.byte_14=actor.byte_14()!=0;
         std::vector<GogglesEvent> ev;
         v.position_e4=actor.published()?actor.position_e4():actor.component();
         switch_actor_ir(actor.item_actions(),ir,v,ev);
@@ -496,6 +496,8 @@ struct CombatThrows::Impl final:AreaWorld {
         auto& actor=aw().actor(a);
         ActorItemTriggerHost h;
         h.none_word=*c.none_word;
+        h.secondary_present=[&actor]{return actor.has_secondary_component();};
+        h.ir_argument=[&actor]{return actor.item_actions().byte_33e6;};
         h.phase=[this,a](const SecondaryMotionName& name){return secondary_motion_phase(s.actors->secondary(a),playbacks.at(a),name);};
         h.launch=[this,a](float arc,ActorAnimationReceiverState& state){
             s.actors->collect_inventory_view(a,*s.combat);
@@ -515,7 +517,7 @@ struct CombatThrows::Impl final:AreaWorld {
         h.switch_on_ir=[this,a](std::uint8_t ir){switch_ir(a,ir);};
         // +3314 exists while the actor is activated (001b5560 / 001b5190).
         // The IR argument is +33e6 (00198564), written by the goggles switch 001992b0.
-        const auto t=run_actor_item_triggers(actor.item_actions(),actor.eligible(),actor.item_actions().byte_33e6,h);
+        const auto t=run_actor_item_triggers(actor.item_actions(),actor.has_secondary_component(),actor.item_actions().byte_33e6,h);
         if(t.launched||t.star||t.ir||t.melee)frame.triggers.emplace_back(a,t);
     }
 
@@ -525,7 +527,7 @@ struct CombatThrows::Impl final:AreaWorld {
         // The request's name word (payload +0): the target's +c, -1 without one.
         if(r.target_id==-1&&*c.none_word!=0xffffffffU)fail("a request without a target carries -1, which is not the configured none word *004bdd00");
         auto& actor=aw().actor(a);
-        SecondaryComponent* secondary=actor.eligible()?&s.actors->secondary(a):nullptr;
+        SecondaryComponent* secondary=actor.has_secondary_component()?&s.actors->secondary(a):nullptr;
         // Checkpoint 132ia1: a local actor's star message 004eeed0 (st.star_message) goes to the actor itself
         // with transport 0: only the sender (00197274) and the network factory 00197440 reference its key, so
         // nothing receives it locally (a replication, as 004eeee8 and the stun's 004ef078). Recorded only.
@@ -677,7 +679,7 @@ struct CombatThrows::Impl final:AreaWorld {
             const auto& r=s.database->record(static_cast<std::int32_t>(item));
             return MeleeHitRecord{r.hold_class_f0(),r.damage_mid_64(),r.penetration_f8()};
         };
-        h.player=[human](std::uint64_t o){return human(o).player_controller();};
+        h.player=[human](std::uint64_t o){return human(o).damage_controller().player_54;};
         h.position_e4=[human](std::uint64_t o){return human(o).published_position();};
         // 00148290 with list 0: 003c26d0 over the static world (as the dying
         // ground probe, npc_world.cpp), required mask 0.
@@ -729,7 +731,7 @@ struct CombatThrows::Impl final:AreaWorld {
             return *b;
         };
         th.object_id=[this,base](std::uint64_t o){return actor_of(o)?actor_gobj_id(*actor_of(o)):base(o).id;};
-        th.player=[this,human](std::uint64_t o){return actor_of(o)&&human(o).player_controller();};   // +58 0: not a player
+        th.player=[this,human](std::uint64_t o){return actor_of(o)&&human(o).damage_controller().player_54;};   // +58 0: not a player
         th.life_state=[this,human,base](std::uint64_t o){return actor_of(o)?human(o).life_state():base(o).life_108;};
         th.actor_class_4c=[this](std::uint64_t o){return actor_of(o).has_value();};      // every actor of the world is human
         th.position_e4=[human](std::uint64_t o){return human(o).published_position();};
@@ -738,7 +740,7 @@ struct CombatThrows::Impl final:AreaWorld {
         th.invulnerable_33a4=[human](std::uint64_t o){return human(o).health().invulnerable_33a4;};
         th.velocity_310=[human](std::uint64_t o)->std::optional<RootVector>{
             const auto& t=human(o);
-            if(!t.eligible())return std::nullopt;                                          // no +3310: 004e1d90
+            if(!t.has_physical_component())return std::nullopt;                            // no +3310: 004e1d90
             return t.physical().integrator.velocity;
         };
         CombatMeleeStart rec;
@@ -749,9 +751,9 @@ struct CombatThrows::Impl final:AreaWorld {
         in.target_id=rec.choice.target?th.object_id(rec.choice.target):-1;
         in.takedown=rec.choice.takedown;
         in.hold_class=static_cast<std::uint32_t>(weapon_held_class(s.combat->inventory(a),*s.database));   // 001437a0(+3524)
-        in.secondary=actor.eligible();                                                     // +3314 exists while activated
-        in.attacker_physical=actor.eligible();
-        in.target_physical=rec.choice.target&&actor_of(rec.choice.target)&&human(rec.choice.target).eligible();
+        in.secondary=actor.has_secondary_component();
+        in.attacker_physical=actor.has_physical_component();
+        in.target_physical=rec.choice.target&&actor_of(rec.choice.target)&&human(rec.choice.target).has_physical_component();
         if(actor.byte_14()){
             // *004ffbd0 is the hotbox tracker (0024a3ac / 0024ecdc pass it to
             // 001714c0 / 00171260); its +24 is the tracker timer.
@@ -1166,7 +1168,7 @@ struct CombatThrows::Impl final:AreaWorld {
         h.inventory_owner=[this,a](std::uint64_t)->ActorAnimationInventoryOwner{
             const auto& actor=aw().actor(a);
             return ActorAnimationInventoryOwner{static_cast<std::uint64_t>(static_cast<std::uint32_t>(s.object_ids.at(a))),
-                actor.player_controller(),actor.byte_14()!=0};
+                actor.damage_controller().player_54,actor.byte_14()!=0};
         };
         // 00141d94..00141de0: cOutOfAmmoMsg (004ea150, +24 the thrown item)
         // to the player controller, transport 0: the actor's queue.

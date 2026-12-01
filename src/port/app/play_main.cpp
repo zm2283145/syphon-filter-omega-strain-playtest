@@ -1,4 +1,5 @@
 #include "controller_script_target.hpp"
+#include "play_headshot_hud.hpp"
 // omega_play: Windows diagnostic sandbox. One locally controlled character on
 // mission terrain (optionally with game objects at their stored poses), driven
 // by the native pad movement (0024b5d0 cases 0/4), actor logic (00199f30
@@ -410,6 +411,10 @@ struct CharacterAnimation final:SoloActorAnimation {
     }
     std::size_t channel_count() const override{return character.model().channel_count();}
     const AnimationChannelState& channel(std::size_t i) const override{return character.model().channel(i);}
+    float navigation_group_metric() const override{
+        return actor_navigation_group_metric(character.model().controller(),character.model().player(),graph);
+    }
+    void set_playback_rate(float rate) override{character.set_playback_rate(rate);}
     void apply_commands(std::span<const ActorChannelCommand> c) override{character.apply_commands(c);}
     void set_anchor_world_orientation(const RootAnchorKey& k,const RootVector& q,bool reset) override{character.set_anchor_world_orientation(k,q,reset);}
     void set_anchor_world_position(const RootAnchorKey& k,const RootVector& v) override{character.set_anchor_world_position(k,v);}
@@ -7298,6 +7303,7 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         if(activate_all||script_npcs){
             std::ifstream navigation_stream(navigation_tuning_path);if(!navigation_stream)throw std::runtime_error("Cannot read navigation tuning");
             navigation_tuning=read_actor_navigation_tuning(navigation_stream);
+            sim.set_navigation_tuning(*navigation_tuning);
             if(script_npcs)script_npcs_host=std::make_unique<ActorWorldScriptNpcs>(actors,npc_system,0);
             if(script_npcs_host&&coop_port_first>=0)script_npcs_host->set_port_overlay_first_node(coop_port_first);
             std::size_t npc_actors=0;
@@ -9989,6 +9995,16 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 // The combat session (combat_play.hpp) before the level start, so the start scripts' SetPlayerWeapons reach it.
                 CombatPlayConfig cc;
                 cc.player=0;
+                cc.queued_actor_message_filter=[&](std::size_t actor){
+                    return play::filter_queued_message(lan_net,[&]{
+                        if(!mission_host)return false;
+                        return mission_host->deliver_actor_message_resolved("Message",[&]{
+                            const Word id=actor==0?mission_host->objects().player:
+                                static_cast<Word>(combat_session->object_key(actors.actor(actor).handle()));
+                            return std::pair{id,true};
+                        });
+                    });
+                };
                 // Port-only co-op HUD (checkpoint 132hud5): the partner's agent slot answers the HUD targets' +54.
                 cc.coop_hud=coop_partner_figure!=nullptr&&!no_coop_hud;
                 if(cc.coop_hud){
@@ -10484,38 +10500,23 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     }else if(e.kind==GogglesEvent::Kind::vision_flag){
                         if(play_particles&&play_particles->system)play_particles->system->night_vision=e.a!=0;
                     }};
+                const auto headshot_hud=std::make_shared<PlayHeadshotHud>(hud_object,mission_host,hud_frame);
+                // 001765b0 is defensive, not the pilot's outgoing headshot-ready signal.
+                if(hud_object)cc.aim_threat_hud=[headshot_hud](std::int32_t id){headshot_hud->incoming(id);};
                 // The aim view's HUD calls on *004ffc2c: 00244960 recolours the fptarget element +68 from the lock
                 // colour ramp (iarcade::Init's SetLockColor; alpha game::lockAlpha / game::NVlockAlpha), 002449d0 /
-                // 002449a0 show / hide the no-fire element +78. Checkpoint 132hs: the headshot popup (00249c78..
-                // 00249cc4) is 00242fa0(hud, &object +c, GetString 003fdb50("Headshot"), 0, 0, 0, 0.1, 1.0) on the
-                // callout list +6e8 when the callouts are hosted (--gui-overlay); its record is drawn by its
-                // tracker (003e97d0) at the object, refreshed while the reticle stays on the head and cleared by
-                // 00242330 0.1 s after. Checkpoint 132wf1: the thrown marker 00244580 (the grenade's landing reticle)
+                // 002449a0 show / hide the no-fire element +78. The headshot callout's tracker003e97d0
+                // refreshes while the reticle stays on the head;00242330 clears it after0.1s.
+                // Checkpoint 132wf1: the thrown marker 00244580 (the grenade's landing reticle)
                 // places the fptarget element in perspective at the thrown point (HudObject::thrown_marker), through
                 // the camera 00159560(004ffc14)'s +50 node: the player camera's transform_50 (aim_view_camera_matrix).
                 if(hud_object)cc.aim_view_hud=[&hud_object,&hud_frame,&headshot_popup_frame,&mission_host,&aim_view_camera_matrix,
-                                               last=std::array<std::uint8_t,4>{},first=true,popup=true,thrown=true](const AimViewHudEvent& e)mutable{
+                                               headshot_hud,last=std::array<std::uint8_t,4>{},first=true,thrown=true](const AimViewHudEvent& e)mutable{
                     using K=AimViewHudEvent::Kind;
                     if(e.kind==K::reticle_friend_9d0){hud_object->nofire_show();return;}
                     if(e.kind==K::reticle_clear_9a0){hud_object->nofire_hide();return;}
                     if(e.kind==K::popup_2fa0){
-                        headshot_popup_frame=hud_frame;
-                        if(!hud_object->callouts_hosted){
-                            if(popup)std::cout<<"HUD headshot popup at frame "<<hud_frame<<" (00242fa0, not hosted without --gui-overlay): object "<<e.object_id<<"\n";
-                            popup=false;return;}
-                        const auto& loc=mission_host->objectives().inputs().localization;
-                        if(!loc)throw std::runtime_error("HUD headshot popup: GetString 003fdb50 needs the localization");
-                        const auto text=loc->resolve("Headshot");   // 004a75b8
-                        auto& vars=mission_host->context();
-                        const HudLockAlpha alpha{std::bit_cast<float>(std::get<Word>(vars.engine_variable("game::lockAlpha"))),
-                                                 std::bit_cast<float>(std::get<Word>(vars.engine_variable("game::NVlockAlpha")))};
-                        const bool fresh=std::none_of(hud_object->callouts().begin(),hud_object->callouts().end(),
-                            [&](const HudCalloutRecord& r){return r.key_0==e.object_id&&r.slot_8==0;});
-                        hud_object->callout_set(e.object_id,text?std::optional<std::string>(std::string(*text)):std::nullopt,0,false,false,
-                                                0.1F,1.0F,&alpha);
-                        if(fresh)std::cout<<"HUD headshot popup at frame "<<hud_frame<<" (00242fa0): object "<<e.object_id<<", text \""
-                                          <<(text?std::string(*text):std::string("(null)"))<<"\", timer 0.1, colour 1.0\n";
-                        popup=false;return;}
+                        headshot_hud->outgoing(e.object_id,headshot_popup_frame);return;}
                     if(e.kind==K::thrown_580){
                         if(!aim_view_camera_matrix)throw std::runtime_error("00244580: the thrown marker before the player camera exists");
                         const auto& m=*aim_view_camera_matrix;
@@ -14743,6 +14744,9 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     // pre-link value when the network record appears later.
                     if(const auto key=lan_actor_key(i))lan_net->mirror_actor_invulnerability(key,value,actual_byte_14);
                 });
+                actors.actor(i).set_ladder_slide_link_sink([&,i](bool value,std::uint8_t actual_byte_14){
+                    if(const auto key=lan_actor_key(i))lan_net->mirror_actor_ladder_slide(key,value,actual_byte_14);
+                });
                 actors.actor(i).set_network_game(true,host,[&,i](const ActorDamageEvent& e)->bool{
                     const auto victim_key=lan_actor_key(i);
                     if(e.kind==ActorDamageEvent::Kind::death_message){   // the kill's death action (research/NET_INLEVEL.md 4.28)
@@ -15239,6 +15243,10 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 }
                 if(a.vtable==0x4e01c0&&a.kind==1&&(a.action==3||a.action==4||a.action==0x43)){
                     play::deliver_network_byte_action(actors.actor(*actor),a.action,static_cast<std::uint8_t>(a.words[0]));continue;
+                }
+                if(a.vtable==0x4e0180&&a.action==0x17&&a.kind==6){
+                    actors.actor(*actor).queue_running_jump_request({a.kind,a.words[0],a.words[1]});
+                    continue;
                 }
                 if(a.vtable==0x4e0180&&a.action==0x44&&a.kind==6){
                     omega::play::queue_network_ignition(actors,*actor,a.stamp,a.words[0],a.words[1],

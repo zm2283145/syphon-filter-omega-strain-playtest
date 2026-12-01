@@ -69,6 +69,8 @@ struct ActorBodyCarryHost {
     std::function<ActorMotionRegistration(std::string_view)> resolve;   // 0018c5a0 on +2ec0
     std::function<ActorMotionRegistration()> retained;                  // +326c (0018a420 tag 2)
     std::function<void(const MotionRequest&,MotionInstallMode)> install; // 003ad500
+    // Optional live virtual +54 && +14 read after body_action; otherwise use the input projection.
+    std::function<bool()> player_owned;
 };
 struct ActorBodyCarryResult {
     bool handled{};                   // false: an exit before any effect
@@ -128,6 +130,8 @@ struct ActorCarryUnlinkHost {
     std::function<ActorMotionRegistration(std::string_view)> resolve_body;
     std::function<void(const MotionRequest&,MotionInstallMode)> install_body;
     std::function<void()> unlink;                  // +3478 = 0, +347c = -1
+    // Optional live virtual +54 && +14 read after detachment; otherwise use the input projection.
+    std::function<bool()> player_owned;
 };
 // 001a02c0. Unless the drop finished last frame (+325c bit 4 without +3254
 // bit 4), the body lands: 0019e9a0 picks the pose and its motion replaces

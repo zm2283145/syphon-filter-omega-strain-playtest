@@ -56,6 +56,14 @@ struct WeaponAimShooter {
     std::uint8_t stance_c8{};
     std::optional<RootVector> velocity_74;   // controller virtual +74
 };
+// Target controller virtual +a0(target controller, controller, amount,
+// subtarget, progress): the "being aimed at" notice.
+struct WeaponAimNotice {
+    std::uint64_t target{};
+    std::int32_t amount{},subtarget{};
+    float progress{};
+    bool operator==(const WeaponAimNotice&) const=default;
+};
 struct WeaponAimInput {
     std::uint32_t now_ms{};             // the new +40
     const WeaponRecord* record{};       // null: weapon ID < 0
@@ -68,14 +76,9 @@ struct WeaponAimInput {
     // time) and globalNpcSkill 0048acc0 (0022FC84, an NPC's skill); their registered values are 1.0.
     float player_aim_time_pct{1.0F};
     float global_npc_skill{1.0F};
-};
-// Target controller virtual +a0(target controller, controller, amount,
-// subtarget, progress): the "being aimed at" notice.
-struct WeaponAimNotice {
-    std::uint64_t target{};
-    std::int32_t amount{},subtarget{};
-    float progress{};
-    bool operator==(const WeaponAimNotice&) const=default;
+    // Applied before the final +20/+24/target stores, like virtual +a0.
+    // The returned notice is retained for hosts that only record outputs.
+    std::function<void(const WeaponAimNotice&)> notice;
 };
 std::optional<WeaponAimNotice> update_weapon_aim(WeaponAimState& state,const WeaponAimInput& input);
 

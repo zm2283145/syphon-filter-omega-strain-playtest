@@ -429,7 +429,8 @@ public:
     // 132ln5h4: the local player's animation fields before net_frame(): +0x3248, +0x3204 (bit 0x10: 0019a6b0's
     // pending crouch), +0x31b3 / +0x31b4 / +0x31b5, the physical +0x12 (0: block +0x50 bit 0x40), the flashlight
     // (+0x33ec's byte) and +0x33a5. PORT-ONLY: their writers into the network block (block +0x50 / +0x51; the
-    // original's are 001a92a0's actions and 0019a6b0, not hosted) are mirrored here (the header table).
+    // original's are 001a92a0's actions and 0019a6b0) are mirrored here except ladder bit 0x20:
+    // 1c/1d update that bit synchronously through mirror_actor_ladder_slide.
     void set_local_animation(std::uint32_t flags_3248, std::uint32_t current_3204, bool turn_correction_31b3,
                              bool accumulate_31b4, bool byte_31b5, std::uint8_t physical_12, bool flashlight_on,
                              bool killed_33a5);
@@ -561,6 +562,9 @@ public:
     // copy: 002d1ff0 does not initialize +34 from the actor.
     void mirror_actor_team_0016f490(std::uint32_t key, std::int32_t value);
     void mirror_actor_invulnerability(std::uint32_t key, bool value, std::uint8_t actual_byte_14);
+    // 001ab8f8 / 001ab950: only the current link receives bit 0x20;
+    // later periodic snapshots must not replay the actor's ladder state.
+    void mirror_actor_ladder_slide(std::uint32_t key, bool value, std::uint8_t actual_byte_14);
     // PORT-ONLY stand-in for 002ebec8 NetGetValidClientCount(&n, *0x005721a8) (the DME world's client records below
     // the library, not ported): the transport's connected clients and the local one.
     std::int32_t valid_client_count() const;
@@ -2122,7 +2126,7 @@ private:
     std::uint32_t npc_sections_run_ = 0;
     static void mirror_animation_block(LevelLoadMemory& m, std::uint32_t block, std::uint32_t flags_3248,
                                        std::uint32_t current_3204, bool turn_correction_31b3, bool accumulate_31b4,
-                                       bool byte_31b5, std::uint8_t physical_12);
+                                       std::uint8_t physical_12);
     std::uint32_t controller_runs_ = 0;
     std::uint32_t refused_logged_ = 0;
     bool local_inventory_ = false;

@@ -89,7 +89,7 @@ ActorBodyCarryResult handle_actor_carry_pickup(std::uint32_t flags_324c,std::uin
     need(host.relate,"the relation");host.relate();                     // 001abe8c 001ad8c0
     need(host.attach_child_edges,"the child edges");host.attach_child_edges();   // 001abe98..001abf1c
     need(host.body_action,"the body action");host.body_action(0x2e);   // 001abf24..001abf78
-    if(in.controller_is_player&&in.byte_14){                            // 001abf7c..001ac01c
+    if(host.player_owned?host.player_owned():in.controller_is_player&&in.byte_14){ // 001abf7c..001ac01c
         need(host.notify_body_moved,"AIBodyMovedMsg");host.notify_body_moved(true);
     }
     need(host.resolve,"the motion lookup");need(host.install,"the motion install");
@@ -181,7 +181,7 @@ void unlink_actor_body(const ActorCarryUnlinkInput& in,const ActorCarryUnlinkHos
     need(host.detach_relation_roots,"the relation roots");host.detach_relation_roots();   // 001a08d0
     need(host.clear_relation,"the relation clear");host.clear_relation();                 // 001a07f0
     if(!in.linked)return;
-    if(in.controller_is_player&&in.byte_14){
+    if(host.player_owned?host.player_owned():in.controller_is_player&&in.byte_14){
         need(host.notify_body_moved,"AIBodyMovedMsg");host.notify_body_moved(false);
     }
     need(host.turn_on_weapon_pickup,"cTurnOnWeaponPickupMsg");host.turn_on_weapon_pickup();

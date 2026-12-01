@@ -57,8 +57,7 @@ ActorFireState ActorWorldCombat::fire_state(std::size_t a){
     f.life_state=s.life_state();
     f.flags_3210=s.actions().active_actions;f.flags_3248=s.actions().flags_3248;
     f.byte_33e4=s.actions().byte_33e4!=0;f.byte_33e8=s.actions().byte_33e8!=0;
-    // +3314 exists while the actor is activated (001b5560 / 001b5190).
-    if(s.eligible())f.secondary_states=std::array<std::uint8_t,2>{secondary_.at(a).states.current_310,secondary_.at(a).states.next_311};
+    if(s.has_secondary_component())f.secondary_states=std::array<std::uint8_t,2>{secondary_.at(a).states.current_310,secondary_.at(a).states.next_311};
     f.agent_unlock_0=*config_.agent_unlock_0;
     return f;
 }

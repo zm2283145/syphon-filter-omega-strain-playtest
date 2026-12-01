@@ -572,6 +572,10 @@ void deliver_network_typed_actor(World& actors,std::size_t actor,const Message& 
         deliver_network_byte_action(actors.actor(actor),message.action,static_cast<std::uint8_t>(message.words[0]));
         return;
     }
+    if(message.vtable==0x4e0180&&message.action==0x17&&message.kind==6) {
+        actors.actor(actor).receive_network_running_jump_request({message.kind,message.words[0],message.words[1]});
+        return;
+    }
     if(message.vtable==0x4e0180&&message.action==0x44&&message.kind==6) {
         if(message.stamp<=actors.actor(actor).respawn_stamp())return;
         auto* target=effects();

@@ -180,6 +180,10 @@ struct CombatPlayConfig {
     // and 002497c0's events, and 00247e84's 00244960(0.0) with nothing held.
     // Empty: they are only recorded in CombatFrame::aim_view_hud.
     std::function<void(const AimViewHudEvent&)> aim_view_hud;
+    // 001765b0: the local player controller's incoming headshot warning.
+    // The receiver's +c, not the shooter's; independent of aim_view_hud.
+    // Empty: the notice remains recorded without a graphical HUD.
+    std::function<void(std::int32_t object_id)> aim_threat_hud;
     // The R1 lock-on HUD calls on *004ffc2c, applied as they happen (Checkpoint
     // 121n): 0022c210's 00244280 (one hud_none_280 per call), then 00247d60's
     // hud_changed_240 / hud_target_380 / hud_none_280 / hud_aim_2e0 in order.
@@ -338,6 +342,10 @@ struct CombatPlayConfig {
     std::function<ItemInventory&(std::int32_t id)> item_list;
     std::function<std::uint32_t(std::int32_t item)> item_icon;
     std::function<std::optional<std::string>(std::int32_t item)> item_name;
+    // 003c8de0: offer transport-0 actor actions to Message before native
+    // delivery. The host supplies authority and live script projection.
+    // Immediate receipts do not pass through this queued filter.
+    std::function<bool(std::size_t actor)> queued_actor_message_filter;
 };
 
 // A dropped backpack as the session records it (not a simulated object).
@@ -747,7 +755,7 @@ public:
     void receive_backpack_network(std::uint8_t type,std::uint8_t owner,std::uint32_t id,std::uint32_t target,
                                   const std::vector<std::uint8_t>& contents);
     // 133on2: 001992b0(actor, value, a2) on actor `actor` (actor_goggles.hpp): 0013fb50 is inventory +68 != -1,
-    // +3314 the actor's secondary component when eligible, 005721c8 = net_goggles being set; a replication
+    // +3314 the actor's live secondary component, 005721c8 = net_goggles being set; a replication
     // message (accepted, networked, a2 clear) goes to net_goggles.
     ActorGogglesResult switch_goggles(std::size_t actor,std::uint8_t value,bool a2);
     // 133on2: a received cEquipGogglesMsg (00199500): 001992b0(actor, byte != 0, 1).

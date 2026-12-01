@@ -151,6 +151,13 @@ public:
     virtual std::size_t channel_count() const=0;
     virtual const AnimationChannelState& channel(std::size_t index) const=0;
     virtual void apply_commands(std::span<const ActorChannelCommand> commands)=0;
+    // 001a80e0's remote-player tail samples group0 and writes model +2c.
+    virtual float navigation_group_metric() const{
+        throw std::runtime_error("This animation model does not host the navigation group metric");
+    }
+    virtual void set_playback_rate(float){
+        throw std::runtime_error("This animation model does not host playback-rate writes");
+    }
     virtual void set_anchor_world_orientation(const RootAnchorKey& key,const RootVector& orientation,bool reset_counter)=0;
     virtual void set_anchor_world_position(const RootAnchorKey& key,const RootVector& position)=0;
     virtual void set_anchor_world_placement(const RootAnchorKey& key,const RootParentTransform& placement,bool reset_counter)=0;
@@ -944,6 +951,10 @@ public:
     // +44) and the button state, whose +bc / +c8 / +cc the Triangle
     // interaction writes (the targeting's recheck latch and R1 pick).
     void set_pad_combat_hooks(PadCombatHooks hooks);
+    // Local cPlayer virtual +a0 (001765b0): accumulate +1a8 and report
+    // whether its incoming "headshot" callout is due. Cleared by +40.
+    bool receive_aim_threat(float progress,std::int32_t subtarget);
+    float player_aim_threat() const;
     // Checkpoint 132el2: 0x0024c628..0x0024c67c, with input sp+1c0 (the lift floor chooser shown, 0045bd00),
     // 0045bd30(HUD +6a4, the actor's transform component +40 after its +50 refresh vt+58): the chooser
     // closes once the player strays 3 from where it opened. Empty: not hosted (sp+1c0 then throws).
@@ -1357,6 +1368,9 @@ void set_invulnerable_33a4(bool value);
 // callback receives the current actor +14; installing it does not replay
 // earlier setter calls or copy state when a link appears later.
 void set_invulnerability_link_sink(std::function<void(bool,std::uint8_t)> sink);
+// 001ab8f8 / 001ab950 update an existing cNetHuman +50 bit 5 at
+// handler time, independently of the periodic animation synchronization.
+void set_ladder_slide_link_sink(std::function<void(bool,std::uint8_t)> sink);
 // Checkpoint 132ms3: game::SetFootstepSoundRadius 00169b70: swc1 f20, +31f8 (the running_world radius).
 void set_running_31f8(float value);
 float running_31f8() const;
@@ -1589,6 +1603,9 @@ void fire_ignite();
     // actor logic and the model/physical phase only when +2c and +2d are set
     // and +2e is clear (0x00133420, 0040f3e0).
     bool eligible() const;
+    // Native components survive root disabling and pre-destruction callbacks.
+    bool has_physical_component() const;
+    bool has_secondary_component() const;
     std::uint8_t byte_2d() const;
     // The world's elapsed time for the next steps (00133340: the EE-timer dt,
     // clamped to [0, 0.05]; about 1/30 in TORONTO1 play on the emulator,
@@ -1711,6 +1728,8 @@ void fire_ignite();
     // +30d0 = (-sinf(yaw), cosf(yaw), 0, 0) with the executable's sinf/cosf
     // (00121928 / 00121688), +30e0 = speed, +30ac = 1.
     void receive_navigation_request(const RootVector& target,float yaw,float speed);
+    // Initialized navigation globals also serve a player without local ownership.
+    void set_navigation_tuning(const ActorNavigationTuning& tuning);
     // 001a92a0 kind 0xd: the received +40 plane is retained at human +3570.
     // A remote human has a NetPlayer controller in retail; the play represents
     // that controller with an AI stand-in, so its role is marked separately.
@@ -1734,6 +1753,10 @@ void fire_ignite();
     void receive_network_basic_action(std::int32_t action);
     void receive_network_running_jump(std::int32_t action,const RootVector& payload);
     void queue_running_jump(std::int32_t action,const RootVector& payload);
+    // 001a92a0 action17 -> 00192800: kind6 carries the target GOBJ key
+    // and side, unlike the already-resolved vector takeoff actions15/16.
+    void receive_network_running_jump_request(const ActorJumpZoneMessage& message);
+    void queue_running_jump_request(const ActorJumpZoneMessage& message);
     // 001b0e88..0ebc (from 001b0a50): physical +330 = +320 = +310 = 0 and
     // +300 = +2f0.
     void stop_physical_motion();

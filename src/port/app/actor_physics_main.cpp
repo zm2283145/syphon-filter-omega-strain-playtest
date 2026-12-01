@@ -58,6 +58,10 @@ struct ModelAnimation final:SoloActorAnimation {
         :model(m),graph(g),skeleton(s),clips(c){}
     std::size_t channel_count() const override{return model.channel_count();}
     const AnimationChannelState& channel(std::size_t i) const override{return model.channel(i);}
+    float navigation_group_metric() const override{
+        return actor_navigation_group_metric(model.controller(),model.player(),graph);
+    }
+    void set_playback_rate(float rate) override{model.set_playback_rate(rate);}
     void apply_commands(std::span<const ActorChannelCommand> c) override{model.apply_commands(c);}
     void set_anchor_world_orientation(const RootAnchorKey& k,const RootVector& q,bool reset) override{model.set_anchor_world_orientation(k,q,reset);}
     void set_anchor_world_position(const RootAnchorKey& k,const RootVector& v) override{model.set_anchor_world_position(k,v);}

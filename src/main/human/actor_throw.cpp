@@ -65,9 +65,9 @@ ActorThrowStart start_actor_star_throw(ActorAnimationReceiverState& a,SecondaryC
 ActorItemTriggers run_actor_item_triggers(ActorAnimationReceiverState& a,bool secondary,std::uint8_t ir_argument,
     const ActorItemTriggerHost& h){
     ActorItemTriggers out;
-    if(!secondary)return out;
+    const auto has_secondary=[&]{return h.secondary_present?h.secondary_present():secondary;};
     const auto phase=[&](const char* name){return need(h.phase,"001cab60")(secondary_motion_name(name));};
-    if(a.byte_33e4==1){                                            // 00198284
+    if(has_secondary()&&a.byte_33e4==1){                           // 00198278
         const float p=phase("throw_grenade_forward_stand");
         if(p!=-1.0F){
             if(p>release_phase){
@@ -84,14 +84,14 @@ ActorItemTriggers run_actor_item_triggers(ActorAnimationReceiverState& a,bool se
             }
         }
     }
-    if(a.byte_33e5==1){                                            // 001984bc
+    if(has_secondary()&&a.byte_33e5==1){                           // 001984b0
         const float p=phase("switch_on_ir");
         if(p!=-1.0F&&p>ir_phase){
-            need(h.switch_on_ir,"00199590")(ir_argument);
+            need(h.switch_on_ir,"00199590")(h.ir_argument?h.ir_argument():ir_argument);
             a.byte_33e5=2;out.ir=true;
         }
     }
-    if(a.byte_33e8==1){                                            // 00198584
+    if(has_secondary()&&a.byte_33e8==1){                           // 00198578
         const float p=phase("knife_stabbing");
         bool hit=false;
         if(p!=-1.0F)hit=p>knife_phase;

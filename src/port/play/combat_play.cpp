@@ -165,7 +165,7 @@ struct CombatPlaySession::Impl {
         world.actor(a).set_equipment_hook([this,a]()->std::pair<bool,std::uint8_t>{
             const auto& inv=inventory(a);
             bool armed=false;
-            if(world.actor(a).player_controller()){                                   // 001434d0
+            if(world.actor(a).damage_controller().player_54){                          // 001434d0
                 for(const auto& slot:inv.slots)if(slot.item!=-1){armed=true;break;}
             }else armed=inv.current_84!=weapon_no_slot;                               // InvArmed: +84 != 6
             return {armed,item_kind(a)};                                              // 00143510
@@ -1310,11 +1310,11 @@ struct CombatPlaySession::Impl {
     // component (present), else the zero vector 004e1d90.
     RootVector velocity_74(std::size_t a) const{
         const auto& s=world.actor(a);
-        return s.eligible()?s.physical().integrator.velocity:RootVector{};
+        return s.has_physical_component()?s.physical().integrator.velocity:RootVector{};
     }
     // 00184bf0 (actor virtual +d4).
     bool ready_d4(std::size_t a){
-        if(!world.actor(a).eligible())return false;
+        if(!world.actor(a).has_secondary_component())return false;
         const auto& st=actors->secondary(a).states;
         return secondary_state_allows_fire(st.current_310)&&secondary_state_allows_fire(st.next_311);
     }
@@ -1331,7 +1331,7 @@ struct CombatPlaySession::Impl {
         VisibilityHost h;
         // The lit spot has no controller (+58 0 from 003cf0e0). Its +14 is
         // never read: 0022cb10 tests it only for a player-controlled object.
-        h.player_controlled=[this](std::uint64_t o){return (spot_owner(o)||gob(o))?false:world.actor(index(o)).player_controller();};
+        h.player_controlled=[this](std::uint64_t o){return (spot_owner(o)||gob(o))?false:world.actor(index(o)).damage_controller().player_54;};
         h.byte_14=[this](std::uint64_t o){
             if(spot_owner(o))fail("0022cb10 reading the lit spot's +14");
             return gob(o)?true:world.actor(index(o)).byte_14()!=0;};   // a GOB: +14 = 1 (003cb090)
@@ -1383,7 +1383,7 @@ struct CombatPlaySession::Impl {
             float v=shake.at(e.actor)+e.discharge->a;
             if(!(v<=5.0F))v=5.0F;                                    // 0048a208
             shake[e.actor]=v;
-            if(world.actor(e.actor).eligible())                      // +3314 exists while activated
+            if(world.actor(e.actor).has_secondary_component())
                 request_secondary_aim_recoil(actors->secondary_aim(e.actor),e.discharge->a,e.discharge->b);
         }
     }
@@ -1409,7 +1409,7 @@ struct CombatPlaySession::Impl {
     }
     ActorAimHost aim_host(std::size_t a){
         ActorAimHost h;
-        h.secondary=world.actor(a).eligible();
+        h.secondary=world.actor(a).has_secondary_component();
         h.secondary_mode=[this,a](std::uint8_t raise){(void)actors->apply_secondary_mode(a,mode_input(a,raise));};
         h.find_object=[this](std::int32_t id){return find(id);};
         h.object_id=[this](std::uint64_t o){return object_id(o);};
@@ -1500,14 +1500,14 @@ struct CombatPlaySession::Impl {
                 wt.stance_c8=actor_stance_c8(world.actor(t).state_words().current_3204);
                 wt.size_cc=target_size_cc(subtarget);
                 wt.stealth_44=config.stealth_44?config.stealth_44(t):0;           // 0022FA8C: target +44 (132fx2)
-                wt.controller=WeaponAimTargetController{world.actor(t).player_controller(),world.actor(t).byte_14()!=0,velocity_74(t)};
+                wt.controller=WeaponAimTargetController{world.actor(t).damage_controller().player_54,world.actor(t).byte_14()!=0,velocity_74(t)};
             }
             in.target=wt;
             in.target_manager_22cb10=blocker(s.handle(),target,0,false)!=0;   // called first whenever a target is given (0022f63c)
         }
         in.shooter.actor=true;
         in.shooter.blinded_33a8=blind_33a8(a);
-        in.shooter.player_54=s.player_controller();
+        in.shooter.player_54=s.damage_controller().player_54;
         in.shooter.accuracy_multiplier=accuracy_multiplier(a);
         in.shooter.ignore_size_3470=world.actor(a).item_actions().vision_3470!=0;   // 0022f820: sltu (+3470 != 0)
         in.shooter.ready_d4=ready_d4(a);
@@ -1515,7 +1515,16 @@ struct CombatPlaySession::Impl {
         in.shooter.stance_c8=actor_stance_c8(s.state_words().current_3204);
         in.shooter.velocity_74=velocity_74(a);
         auto& aim=combat->aim(a);
-        if(const auto notice=update_weapon_aim(aim,in))frame.aim_notices.push_back(*notice);
+        in.notice=[this](const WeaponAimNotice& notice){
+            frame.aim_notices.push_back(notice);
+            const auto target=find_index(notice.target);
+            // Only the concrete local cPlayer binds 001765b0. Virtual +54
+            // alone does not identify this callback (remote +a0 is null).
+            if(target&&world.actor(*target).player_controller()&&
+               world.actor(*target).receive_aim_threat(notice.progress,notice.subtarget)&&config.aim_threat_hud)
+                config.aim_threat_hud(actor_gobj_id(*target));
+        };
+        (void)update_weapon_aim(aim,in);
         return {aim.progress_20,aim.accuracy_24};
     }
 
@@ -1840,7 +1849,7 @@ struct CombatPlaySession::Impl {
         auto& actor=world.actor(a);
         ActorReloadInput in;
         in.mode_320c=actor.actions().highest_action;in.flags_3210=actor.actions().active_actions;
-        in.secondary_3314=actor.eligible();in.actor=actor.handle();
+        in.secondary_3314=actor.has_secondary_component();in.actor=actor.handle();
         CombatReload rec;rec.actor=a;
         ActorReloadHost h;
         h.reload_allowed=[this,a]{
@@ -1870,7 +1879,7 @@ struct CombatPlaySession::Impl {
     void vision_stage(std::size_t a){
         auto& actor=world.actor(a);
         GogglesActorView v;
-        v.controller_player=actor.player_controller();v.byte_14=actor.byte_14()!=0;
+        v.controller_player=actor.damage_controller().player_54;v.byte_14=actor.byte_14()!=0;
         v.crosshair_346e=actor.item_actions().byte_346e;                   // 001b31c8..001b31ec
         std::vector<GogglesEvent> ev;
         update_actor_vision(actor.item_actions(),v,ev);
@@ -1938,7 +1947,7 @@ struct CombatPlaySession::Impl {
     ActorGogglesResult switch_goggles(std::size_t a,std::uint8_t value,bool a2){
         auto& actor=world.actor(a);
         const bool record=combat->inventory(a).slots.at(6).item!=-1;
-        SecondaryComponent* secondary=actor.eligible()?&actors->secondary(a):nullptr;
+        SecondaryComponent* secondary=actor.has_secondary_component()?&actors->secondary(a):nullptr;
         const auto r=switch_actor_goggles(actor.item_actions(),value,a2,record,secondary,actor.handle(),
                                           static_cast<bool>(config.net_goggles));
         if(r.replicate)config.net_goggles(a,r.value);   // 003c9420(cEquipGogglesMsg, actor, 0)
@@ -2188,7 +2197,7 @@ CombatPlaySession::CombatPlaySession(ActorWorld& world,const WeaponDatabase& dat
     if(s.config.npc_dmg_aim_thresh)s.combat->set_npc_dmg_aim_thresh(s.config.npc_dmg_aim_thresh);
     s.combat->set_multiplayer(static_cast<bool>(s.config.net_record));      // 005721c8 (132ln5h): 0013ff40's cOutOfAmmoMsg gate
     s.combat->set_controller_player([self=&s](std::size_t actor){
-        return self->world.actor(actor).player_controller()||self->net_player(actor);
+        return self->world.actor(actor).damage_controller().player_54||self->net_player(actor);
     });
     s.combat->set_inventory_ammo_perk([self=&s](std::size_t actor)->std::optional<bool>{
         if(actor==self->config.player)return self->config.increased_ammo.value_or(false);
@@ -2429,7 +2438,10 @@ void CombatPlaySession::begin_frame(const CombatPlayInput& input){
     // request, the aim / look handlers for the NPCs' actions.
     auto pending=std::move(s.pending);s.pending.clear();
     const auto event_begin=s.frame.events.size();
-    for(const auto& q:pending)s.deliver_pending_action(q);
+    for(const auto& q:pending){
+        if(s.config.queued_actor_message_filter&&s.config.queued_actor_message_filter(q.actor))continue;
+        s.deliver_pending_action(q);
+    }
     s.apply_shakes(s.frame.events,event_begin);
     s.actors->publish_inventory_views(*s.combat);
 }

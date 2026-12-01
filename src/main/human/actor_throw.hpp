@@ -61,12 +61,16 @@ struct ActorItemTriggerHost {
     // 0040c540(&+33cc) and, when it resolves, 00141880(+3524, target, 0).
     std::function<void(std::uint32_t name_word)> melee_hit;
     std::uint32_t none_word{};                    // *004bdd00
+    // Optional live reads after earlier synchronous services; otherwise use the input projections.
+    std::function<bool()> secondary_present;
+    std::function<std::uint8_t()> ir_argument;
 };
 struct ActorItemTriggers {
     bool launched{},star{},ir{},melee{};
 };
 // 00197e00 from 00198278 (the gait / footstep part before it is not native).
-// `secondary` is whether +3314 exists; `ir_argument` is +33e6.
+// `secondary` is whether +3314 exists; `ir_argument` is +33e6. Live host reads,
+// when supplied, replace these snapshots at the original read sites.
 ActorItemTriggers run_actor_item_triggers(ActorAnimationReceiverState& actor,bool secondary,std::uint8_t ir_argument,
     const ActorItemTriggerHost& host);
 

@@ -45,10 +45,13 @@ std::optional<WeaponAimNotice> update_weapon_aim(WeaponAimState& state,const Wea
     if(!(same&&visible&&aiming))return reset(false);
     // From here on the notice step runs at the end.
     auto finish=[&](float progress,float accuracy)->std::optional<WeaponAimNotice>{
+        std::optional<WeaponAimNotice> notice;
+        if(visible&&target.controller&&target.controller->player_54&&target.controller->owned_14&&in.subtarget==0){
+            notice=WeaponAimNotice{target.object,static_cast<std::int32_t>(progress*game_int_to_float(rec.damage_mid_64())),in.subtarget,progress};
+            if(in.notice)in.notice(*notice);
+        }
         state.progress_20=progress;state.accuracy_24=accuracy;store_target(state,in);
-        if(visible&&target.controller&&target.controller->player_54&&target.controller->owned_14&&in.subtarget==0)
-            return WeaponAimNotice{target.object,static_cast<std::int32_t>(progress*game_int_to_float(rec.damage_mid_64())),in.subtarget,progress};
-        return std::nullopt;
+        return notice;
     };
     RootVector diff{};
     for(std::size_t k=0;k<4;++k)diff[k]=target.eye_c0[k]-in.shooter.eye_c0[k];

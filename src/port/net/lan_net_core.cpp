@@ -5795,6 +5795,22 @@ void LanNetCore::mirror_actor_invulnerability(std::uint32_t key, bool value, std
         memory_.write(link + 0x34, 1, value ? 1U : 0U);
 }
 
+void LanNetCore::mirror_actor_ladder_slide(std::uint32_t key, bool value, std::uint8_t actual_byte_14) {
+    std::uint32_t actor = human_by_key(key);
+    if (!actor) {
+        const auto found = npc_blocks_.find(key);
+        if (found == npc_blocks_.end())
+            unhosted(0x1ab8f8, "ladder-slide mirror for an unregistered actor key (0x" + hex8(key) + ")");
+        actor = found->second;
+    }
+    memory_.write(actor + 0x31b5, 1, value ? 1U : 0U);
+    if (!memory_.read(dme::kNetworkGame, 1) || !actual_byte_14) return;
+    if (const auto link = memory_.read(actor + 0x3584)) {
+        const auto bits = memory_.read(link + 0x50, 1);
+        memory_.write(link + 0x50, 1, value ? bits | 0x20U : bits & ~0x20U);
+    }
+}
+
 std::int32_t LanNetCore::valid_client_count() const {
     return static_cast<std::int32_t>(transport_.clients().size()) + 1;  // the connected peers and the local client
 }
@@ -6031,7 +6047,7 @@ std::uint32_t LanNetCore::receive_typed_action(std::uint32_t callback, std::uint
                (action.vtable==0x4e00e0&&action.kind==14&&(action.action==0x14||action.action==0x2a||(action.action>=0x1e&&action.action<=0x23)))||
                (action.vtable==0x4e01c0&&action.kind==3&&(action.action==0x45||action.action==0x46))||
                (action.vtable==0x4e01c0&&action.kind==1&&(action.action==3||action.action==4||action.action==0x43||action.action==0x39||action.action==0x3d))||
-               (action.vtable==0x4e0180&&action.action==0x44&&action.kind==6)||
+               (action.vtable==0x4e0180&&(action.action==0x17||action.action==0x44)&&action.kind==6)||
                (action.vtable==0x4e01e0&&action.action==0x28&&action.kind==2)||
                (action.vtable==0x4e0160&&action.kind==7)||
                (action.vtable==0x4e0140&&action.kind==4&&(action.action==0x15||action.action==0x16||action.action==0x39||action.action==0x3d))||
@@ -8563,6 +8579,7 @@ LanNetCore::NpcSectionOut LanNetCore::npc_section_001b1710(std::uint32_t c, cons
     const auto p = npc_block(c);
     m.write(p + 0x40, 4, std::bit_cast<std::uint32_t>(in.health_40));
     m.write(p + 0x33a5, 1, in.killed_33a5 ? 1U : 0U);
+    m.write(p + 0x31b5, 1, in.byte_31b5 ? 1U : 0U);
     if(in.inventory){
         // Remote-human lifecycle events belong to other actors, not this NPC.
         const bool pending=std::any_of(weapon_messages_.begin(),weapon_messages_.end(),[&](const auto& message){return message.key==c;});
@@ -8584,7 +8601,7 @@ LanNetCore::NpcSectionOut LanNetCore::npc_section_001b1710(std::uint32_t c, cons
     const auto data_before = m.read(p + 0x3584);
     if (m.read(p + 0x14, 1) && data_before)
         mirror_animation_block(m, data_before, in.flags_3248, in.current_3204, in.turn_correction_31b3,
-                               in.accumulate_31b4, in.byte_31b5, in.physical_12);
+                               in.accumulate_31b4, in.physical_12);
     const bool locked_before = data_before && m.read(data_before + 0x28, 1) != 0;
     pending_health_.reset();
     pending_physical_.reset();
@@ -8643,8 +8660,9 @@ void LanNetCore::set_remote_state(std::uint32_t key, float health_40, bool kille
 
 // PORT-ONLY (the header): the local player's animation fields, and their mirror into its network block.
 //   block +0x50: bit 1 = +0x3248 bit 0, bit 2 = +0x3204 bit 0x10 (0019a6b0's crouch), bit 4 = +0x31b3,
-//                bit 8 = +0x31b4, bit 0x20 = +0x31b5, bit 0x40 = the physical's +0x12 is 0;
+//                bit 8 = +0x31b4, bit 0x40 = the physical's +0x12 is 0;
 //   block +0x51: 0xc with +0x3248 bit 31, 0xb with bit 30, else 0xd (written only over 0xb / 0xc).
+// Ladder bit 0x20 belongs to the 1c/1d handlers, not a periodic state replay.
 void LanNetCore::set_local_animation(std::uint32_t flags_3248, std::uint32_t current_3204, bool turn_correction_31b3,
                                      bool accumulate_31b4, bool byte_31b5, std::uint8_t physical_12, bool flashlight_on,
                                      bool killed_33a5) {
@@ -8660,21 +8678,19 @@ void LanNetCore::set_local_animation(std::uint32_t flags_3248, std::uint32_t cur
     m.write(p + 0x33ec, 4, kScratch + 0x40);
     const auto block = m.read(p + 0x3584);
     if (!block) return;
-    mirror_animation_block(m, block, flags_3248, current_3204, turn_correction_31b3, accumulate_31b4, byte_31b5,
-                           physical_12);
+    mirror_animation_block(m, block, flags_3248, current_3204, turn_correction_31b3, accumulate_31b4, physical_12);
 }
 
 void LanNetCore::mirror_animation_block(LevelLoadMemory& m, std::uint32_t block, std::uint32_t flags_3248,
                                         std::uint32_t current_3204, bool turn_correction_31b3, bool accumulate_31b4,
-                                        bool byte_31b5, std::uint8_t physical_12) {
+                                        std::uint8_t physical_12) {
     std::uint32_t bits = 0;
     if (flags_3248 & 1U) bits |= 1U;
     if (current_3204 & 0x10U) bits |= 2U;
     if (turn_correction_31b3) bits |= 4U;
     if (accumulate_31b4) bits |= 8U;
-    if (byte_31b5) bits |= 0x20U;
     if (physical_12 == 0) bits |= 0x40U;
-    m.write(block + 0x50, 1, (m.read(block + 0x50, 1) & 0x90U) | bits);
+    m.write(block + 0x50, 1, (m.read(block + 0x50, 1) & 0xb0U) | bits);
     const auto mode = m.read(block + 0x51, 1);
     if (flags_3248 & 0x80000000U) m.write(block + 0x51, 1, 0xc);
     else if (flags_3248 & 0x40000000U) m.write(block + 0x51, 1, 0xb);
