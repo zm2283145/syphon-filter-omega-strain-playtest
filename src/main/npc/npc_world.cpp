@@ -369,7 +369,7 @@ NpcAiHost NpcAiController::host(SoloActorSimulation& actor){
                 // Mode 8 (00153150): the pickup of the body by its ID (+2c); the
                 // actor's 001a92a0 resolves it as the pickup menu's line does.
                 if(!perception_link_.object_by_id)throw std::runtime_error("NPC AI: mode 8's pickup needs 0040c540 (NpcPerceptionLink::object_by_id)");
-                p->queue_carry_pickup(perception_link_.object_by_id(s.word_2c),5);
+                p->queue_carry_pickup_id(s.word_2c,5,perception_link_.object_by_id);
             }else if((s.action==0x15||s.action==0x16)&&s.action_kind==4){
                 // Path-link types 5 / 0xd / 0xc (00151d30): the running jump with
                 // its point (+30); the actor's 001a92a0 hands it to 001914c0.

@@ -33,6 +33,8 @@ struct ActorCarryPickupInput {
     std::optional<ActorCarryBody> body;  // nullopt: 0040c540 found nothing
     bool controller_is_player{};     // +58 virtual +54
 };
+// 001abbf8..001abc60: reject the carrier before looking up message +2c.
+bool actor_carry_pickup_admitted(std::uint32_t flags_324c,const ActorCarryPickupInput&);
 struct ActorCarryDropInput {
     std::int32_t action{};           // message +24: 0x2c or 0x2d
     std::uint8_t life_state{};

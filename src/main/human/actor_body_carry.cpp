@@ -55,14 +55,15 @@ void need(const auto& f,const char* what){
 }
 }
 
+bool actor_carry_pickup_admitted(std::uint32_t flags_324c,const ActorCarryPickupInput& in){
+    return in.life_state!=2&&in.life_state!=3&&!bit(flags_324c,1)&&
+        (!in.byte_14||in.mode_320c==0)&&!in.linked&&in.kind_28==5;
+}
+
 ActorBodyCarryResult handle_actor_carry_pickup(std::uint32_t flags_324c,std::uint64_t receiver,
     const ActorCarryPickupInput& in,const ActorBodyCarryHost& host){
     ActorBodyCarryResult result;
-    if(in.life_state==2||in.life_state==3)return result;                 // 001abbf8
-    if(bit(flags_324c,1))return result;                                 // 001abc20
-    if(in.byte_14&&in.mode_320c!=0)return result;                       // 001abc34
-    if(in.linked)return result;                                         // 001abc50
-    if(in.kind_28!=5)return result;                                     // 001abc60
+    if(!actor_carry_pickup_admitted(flags_324c,in))return result;
     if(!in.body||!in.body->human)return result;                         // 001abc70 / 001abc80
     const auto& body=*in.body;
     if(in.byte_14&&body.mode_320c!=0x1f)return result;                  // 001abc90

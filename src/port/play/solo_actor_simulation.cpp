@@ -469,8 +469,9 @@ struct SoloActorSimulation::Impl {
         HotboxTrigger trigger;                             // kind trigger
         std::array<float,3> node_position{};float node_yaw{};std::string label;   // kind checkpoint
         SoloActorSimulation::ObjectAction object_action;   // kind object_action
-        std::optional<std::uint32_t> received_object_id;  // ID47 +2c; resolved at this actor's pump
+        std::optional<std::uint32_t> received_object_id;  // object action / carry pickup +2c; resolved at this actor's pump
         SoloActorSimulation::ObjectActionResolver object_action_resolver;
+        SoloActorSimulation::CarryBodyResolver carry_body_resolver;
         std::uint64_t object{};                            // kind object_code (code = the CAS code); carry_pickup: the body (payload +28)
         ActorAiNotification notification;                 // kind ai_notification
         bool enable{};                                     // kind link: EnableMsg / DisableMsg
@@ -692,7 +693,8 @@ struct SoloActorSimulation::Impl {
     void attach_children(const RootAnchorKey& key);
     void sync_external_parents();
     ActorBodyCarryHost carry_host(std::uint64_t body);
-    void deliver_carry_pickup(std::uint64_t body,std::uint8_t kind);
+    void deliver_carry_pickup(std::uint64_t body,std::uint8_t kind,
+        const SoloActorSimulation::CarryBodyResolver& resolve={},std::int32_t body_id=0);
     void deliver_carry_drop(std::int32_t action);
     void hide_inventory_for_carry();
     void restore_inventory();
@@ -1764,9 +1766,13 @@ ActorBodyCarryHost SoloActorSimulation::Impl::carry_host(std::uint64_t body){
     return h;
 }
 // 001abbe8 with the body 0040c540 resolves from the message +2c key.
-void SoloActorSimulation::Impl::deliver_carry_pickup(std::uint64_t body,std::uint8_t kind){
+void SoloActorSimulation::Impl::deliver_carry_pickup(std::uint64_t body,std::uint8_t kind,
+    const SoloActorSimulation::CarryBodyResolver& resolve,std::int32_t body_id){
     ActorCarryPickupInput in;in.life_state=life_state();in.byte_14=actions.byte_14!=0;in.mode_320c=static_cast<std::int32_t>(mode());
     in.linked=linked().has_value();in.kind_28=kind;
+    const auto flags=actions.flags_324c;
+    if(!actor_carry_pickup_admitted(flags,in))return;
+    if(resolve)body=resolve(body_id);
     if(auto* b=find_peer(body);b&&b!=this){
         if(!carry_hooks||!carry_hooks->backpack)throw std::runtime_error("Solo actor: the body's backpack +3464 is not hosted");
         ActorCarryBody cb;cb.human=true;cb.mode_320c=b->actions.highest_action;
@@ -1777,7 +1783,7 @@ void SoloActorSimulation::Impl::deliver_carry_pickup(std::uint64_t body,std::uin
         cb.component_row2={m[8],m[9],m[10],m[11]};
         in.body=cb;
     }
-    const auto r=handle_actor_carry_pickup(actions.flags_324c,handle,in,carry_host(body));
+    const auto r=handle_actor_carry_pickup(flags,handle,in,carry_host(body));
     if(current)current->carry_motions.insert(current->carry_motions.end(),r.motions.begin(),r.motions.end());
 }
 // 0019f890's bit-21 leave (actor_body_carry.hpp leave_actor_carry).
@@ -2035,7 +2041,9 @@ void SoloActorSimulation::Impl::deliver_queued(){
         }
         if(m.kind==K::carry_pickup){                       // 001a92a0 case 0x2b -> 001abbe8
             if(current)current->delivered_actions.push_back(0x2b);
-            deliver_carry_pickup(m.object,m.payload);
+            if(m.received_object_id)
+                deliver_carry_pickup(0,m.payload,m.carry_body_resolver,std::bit_cast<std::int32_t>(*m.received_object_id));
+            else deliver_carry_pickup(m.object,m.payload);
             continue;
         }
         if(m.kind==K::running_jump){                       // 001a92a0 0x15 / 0x16 -> 001914c0
@@ -4122,6 +4130,12 @@ void SoloActorSimulation::receive_network_carry_pickup(std::uint64_t body,std::u
 }
 void SoloActorSimulation::queue_carry_pickup(std::uint64_t body,std::uint8_t kind_28){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::carry_pickup;m.object=body;m.payload=kind_28;
+    impl_->queue.push_back(std::move(m));
+}
+void SoloActorSimulation::queue_carry_pickup_id(std::int32_t body_id,std::uint8_t kind_28,CarryBodyResolver resolve){
+    if(!resolve)throw std::runtime_error("Solo actor: the queued carry pickup needs a GOBJ resolver");
+    Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::carry_pickup;m.payload=kind_28;
+    m.received_object_id=std::bit_cast<std::uint32_t>(body_id);m.carry_body_resolver=std::move(resolve);
     impl_->queue.push_back(std::move(m));
 }
 void SoloActorSimulation::receive_network_running_jump(std::int32_t action,const RootVector& payload){

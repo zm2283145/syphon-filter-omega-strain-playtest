@@ -1210,6 +1210,9 @@ public:
     // 0055d480) action 0x2b, +28 kind, +2c the body's key, queued (transport 0).
     void receive_network_carry_pickup(std::uint64_t body,std::uint8_t kind_28);
     void queue_carry_pickup(std::uint64_t body,std::uint8_t kind_28);
+    // Mode8 queues the raw GOBJ ID; resolve at delivery, after carrier admission.
+    using CarryBodyResolver=std::function<std::uint64_t(std::int32_t id)>;
+    void queue_carry_pickup_id(std::int32_t body_id,std::uint8_t kind_28,CarryBodyResolver resolve);
     // 001e8ca0: the root of the relation tree +2fc0 (001ad8c0 links a carried
     // body under its carrier); the actor's own handle when unrelated.
     std::uint64_t relation_root() const;
