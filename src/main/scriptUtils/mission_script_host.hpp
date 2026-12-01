@@ -1036,6 +1036,7 @@ public:
     // The retained network actor classes inherit the base Message script type.
     // `component` re-reads 0015c060 for each script pass; a missing controller projects to the GOBJ.
     bool deliver_actor_base_message(Word network_key, const std::function<bool()>& component);
+    // Also accepts AddCheckpointMsg (0022de70), whose script type has no getters.
     bool deliver_actor_message(Word network_key, std::string type, const std::function<bool()>& component);
     // Resolve current target identity and controller projection on each script pass.
     bool deliver_actor_message_resolved(std::string type,

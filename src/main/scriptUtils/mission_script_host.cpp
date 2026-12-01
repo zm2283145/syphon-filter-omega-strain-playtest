@@ -1509,7 +1509,7 @@ bool MissionScriptHost::deliver_actor_message_retained(std::string type,
 }
 bool MissionScriptHost::deliver_actor_message_resolved(std::string type,
     const std::function<std::pair<Word,bool>()>& projection, std::optional<std::int32_t> timer_value) {
-    if(type!="Message"&&type!="RespawnMsg"&&!(type=="TimerExpiredMsg"&&timer_value))throw std::runtime_error("Unsupported queued actor script message type");
+    if(type!="Message"&&type!="RespawnMsg"&&type!="AddCheckpointMsg"&&!(type=="TimerExpiredMsg"&&timer_value))throw std::runtime_error("Unsupported queued actor script message type");
     if (!started_) throw std::runtime_error("Actor Message before the mission scripts started");
     if (!projection) throw std::runtime_error("Actor Message without its script projection service");
     const StageScope scope(stage_, "Message -> current actor");

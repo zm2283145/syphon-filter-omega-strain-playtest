@@ -541,6 +541,7 @@ struct SoloActorSimulation::Impl {
     SoloActorSimulation::EnvironmentSink environment_sink;            // type-5 boxes (001781a0)
     SoloActorSimulation::BoxTriggerScriptFilter box_trigger_filter;
     std::function<bool()> queued_actor_action_filter;
+    std::function<bool()> add_checkpoint_filter;
     SoloActorSimulation::ObjectExists object_exists;
     SoloActorSimulation::ObjectTrigger object_trigger;
     void deliver_link_message(bool enable,std::int32_t client_24);
@@ -2016,6 +2017,8 @@ void SoloActorSimulation::Impl::deliver_queued(){
                                      " is not hosted (InteractGOBJ 00216580)");
         }
         if(m.kind==K::checkpoint){                                  // 001b3b60 MSGGAME_ADD_CHECKPOINT
+            const auto filter=add_checkpoint_filter;
+            if(!joiner()&&filter&&filter())continue;
             store_checkpoint(m.node_position,m.node_yaw,m.label);
             if(current)current->checkpoint_added=true;
             continue;
@@ -4073,6 +4076,7 @@ void SoloActorSimulation::queue_box_trigger(const HotboxType3Trigger& trigger){
 }
 void SoloActorSimulation::set_box_trigger_filter(BoxTriggerScriptFilter filter){impl_->box_trigger_filter=std::move(filter);}
 void SoloActorSimulation::set_queued_actor_action_filter(std::function<bool()> filter){impl_->queued_actor_action_filter=std::move(filter);}
+void SoloActorSimulation::set_add_checkpoint_filter(std::function<bool()> filter){impl_->add_checkpoint_filter=std::move(filter);}
 void SoloActorSimulation::set_controller_message_target(std::function<ControllerMessageTarget()> capture){impl_->controller_message_target=std::move(capture);}
 void SoloActorSimulation::set_notify_checkpoint_filter(NotifyCheckpointScriptFilter filter){impl_->notify_checkpoint_filter=std::move(filter);}
 void SoloActorSimulation::queue_out_of_ammo(std::int32_t item){

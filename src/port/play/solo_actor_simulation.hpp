@@ -1415,8 +1415,10 @@ void fire_ignite();
     // MSGGAME_ADD_CHECKPOINT sent with transport 0 (script SetCheckpoint,
     // 0022e080): queued behind the actor's pending messages; the next step's
     // pump (003c8de0 -> 001b3b60) applies set_checkpoint with the health and
-    // armor of that moment and reports checkpoint_added.
+    // armor of that moment and reports checkpoint_added, unless the SP/host
+    // AddCheckpointMsg script filter handles it first (004db8d0 -> 0022de70).
     void queue_checkpoint(const std::array<float,3>& node_position,float node_yaw,std::string label);
+    void set_add_checkpoint_filter(std::function<bool()> filter);
     // game::PerformAction_WithObject (003e6540 -> 003e67c0): the CAS action
     // (key 0x40, kind 7, motion -1) sent to the actor with transport 0, so the
     // next step's pump runs 001a92a0 -> 0018d2c0 (handle_actor_object_action).
