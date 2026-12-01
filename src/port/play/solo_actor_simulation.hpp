@@ -1263,7 +1263,7 @@ public:
     void queue_box_trigger(const HotboxType3Trigger& trigger);
     using BoxTriggerScriptFilter=std::function<bool(const HotboxType3Trigger&)>;
     void set_box_trigger_filter(BoxTriggerScriptFilter filter);
-    // Queued basic/carry/running-jump/object actor actions expose Message through
+    // Queued basic/carry/running-jump/object/death actions expose Message through
     // 003cc850 -> 003e1aa0 and project the live controller on both passes.
     // SP/host only; handled messages skip the native receiver. Immediate
     // delivery and the separate combat pump are unchanged.
