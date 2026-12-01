@@ -256,8 +256,9 @@ public:
     // the position is the last one sent); the receive 003e4430 rebuilds it and delivers it (003c9350) to the key's
     // human through the message queue 003ca0e0, whose PORT-ONLY stand-in queues this for the play: the human's
     // message handler 001a92a0 (kind 0xd, the network branch of a human whose +0x14 is clear) is the play's. The
-    // stale check (+0xc below the human's +0x3594: 0049e4a0 printed, dropped) runs here; `clock` is 0042b1a0(0) at
-    // the delivery, for 001a92a0's 150 ms line-of-sight check (+0x3580).
+    // play checks freshness against the live actor's +0x3594 at ordered delivery, after preceding respawns;
+    // this raw-memory adapter only captures the message. `clock` carries 0042b1a0(0) for the play's
+    // 001a92a0 150 ms line-of-sight check (+0x3580).
     struct RemoteMove {
         std::uint32_t key = 0;
         std::uint32_t human = 0;
