@@ -1774,8 +1774,9 @@ void SoloActorSimulation::Impl::deliver_carry_pickup(std::uint64_t body,std::uin
     if(!actor_carry_pickup_admitted(flags,in))return;
     if(resolve)body=resolve(body_id);
     if(auto* b=find_peer(body);b&&b!=this){
-        if(!carry_hooks||!carry_hooks->backpack)throw std::runtime_error("Solo actor: the body's backpack +3464 is not hosted");
         ActorCarryBody cb;cb.human=true;cb.mode_320c=b->actions.highest_action;
+        if(!actor_carry_pickup_body_admitted(in.byte_14,cb))return;
+        if(!carry_hooks||!carry_hooks->backpack)throw std::runtime_error("Solo actor: the body's backpack +3464 is not hosted");
         cb.active=b->byte_2c&&b->byte_2d&&!b->byte_2e;cb.byte_14=b->actions.byte_14!=0;
         cb.backpack_3464=carry_hooks->backpack(body);cb.flags_324c=b->actions.flags_324c;
         cb.floor_position=b->roots.world_placement(b->floor_root).position;

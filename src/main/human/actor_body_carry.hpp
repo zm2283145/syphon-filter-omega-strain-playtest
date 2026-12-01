@@ -35,6 +35,8 @@ struct ActorCarryPickupInput {
 };
 // 001abbf8..001abc60: reject the carrier before looking up message +2c.
 bool actor_carry_pickup_admitted(std::uint32_t flags_324c,const ActorCarryPickupInput&);
+// 001abc70..001abc98: reject the resolved body before reading its carry state.
+bool actor_carry_pickup_body_admitted(bool carrier_owned,const ActorCarryBody&);
 struct ActorCarryDropInput {
     std::int32_t action{};           // message +24: 0x2c or 0x2d
     std::uint8_t life_state{};

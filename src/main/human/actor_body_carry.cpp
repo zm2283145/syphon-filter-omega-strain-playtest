@@ -60,13 +60,16 @@ bool actor_carry_pickup_admitted(std::uint32_t flags_324c,const ActorCarryPickup
         (!in.byte_14||in.mode_320c==0)&&!in.linked&&in.kind_28==5;
 }
 
+bool actor_carry_pickup_body_admitted(bool carrier_owned,const ActorCarryBody& body){
+    return body.human&&(!carrier_owned||body.mode_320c==0x1f);
+}
+
 ActorBodyCarryResult handle_actor_carry_pickup(std::uint32_t flags_324c,std::uint64_t receiver,
     const ActorCarryPickupInput& in,const ActorBodyCarryHost& host){
     ActorBodyCarryResult result;
     if(!actor_carry_pickup_admitted(flags_324c,in))return result;
-    if(!in.body||!in.body->human)return result;                         // 001abc70 / 001abc80
+    if(!in.body||!actor_carry_pickup_body_admitted(in.byte_14,*in.body))return result;
     const auto& body=*in.body;
-    if(in.byte_14&&body.mode_320c!=0x1f)return result;                  // 001abc90
     result.handled=true;
     need(host.link,"the link");host.link();                             // 001abcb0
     if(!body.active){                                                   // 001abcbc
