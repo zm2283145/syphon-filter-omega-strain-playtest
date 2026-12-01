@@ -1294,6 +1294,9 @@ public:
     // MSGGAME_RESPAWN (key 004f7940, +24 = 0) queued to this actor: game::ReSpawn 0022e1d0 sends it as the
     // fade poll 00177c60 does; delivery is 001b45dc (revive 001898f0, or a live player's dead state 001a3780).
     void queue_respawn(std::optional<std::uint32_t> stamp = std::nullopt);
+    // Queued RespawnMsg uses its exact script type on SP/host before watermark or native effects.
+    // A copied handler may clear itself; handled messages skip native delivery. Joiners bypass it.
+    void set_respawn_filter(std::function<bool()> filter);
     // Called while replaying the ordered remote actor message snapshot.
     void receive_network_respawn(std::uint32_t stamp);
     void set_message_clock(std::function<std::uint32_t()> clock);

@@ -542,6 +542,7 @@ struct SoloActorSimulation::Impl {
     SoloActorSimulation::BoxTriggerScriptFilter box_trigger_filter;
     std::function<bool()> queued_actor_action_filter;
     std::function<bool()> add_checkpoint_filter;
+    std::function<bool()> respawn_filter;
     SoloActorSimulation::ObjectExists object_exists;
     SoloActorSimulation::ObjectTrigger object_trigger;
     void deliver_link_message(bool enable,std::int32_t client_24);
@@ -2047,6 +2048,8 @@ void SoloActorSimulation::Impl::deliver_queued(){
             continue;
         }
         if(m.kind==K::respawn){                                     // 001b45dc
+            const auto filter=respawn_filter;
+            if(!joiner()&&filter&&filter())continue;
             consume_respawn(m.stamp);
             continue;
         }
@@ -4078,6 +4081,7 @@ void SoloActorSimulation::queue_box_trigger(const HotboxType3Trigger& trigger){
 void SoloActorSimulation::set_box_trigger_filter(BoxTriggerScriptFilter filter){impl_->box_trigger_filter=std::move(filter);}
 void SoloActorSimulation::set_queued_actor_action_filter(std::function<bool()> filter){impl_->queued_actor_action_filter=std::move(filter);}
 void SoloActorSimulation::set_add_checkpoint_filter(std::function<bool()> filter){impl_->add_checkpoint_filter=std::move(filter);}
+void SoloActorSimulation::set_respawn_filter(std::function<bool()> filter){impl_->respawn_filter=std::move(filter);}
 void SoloActorSimulation::set_controller_message_target(std::function<ControllerMessageTarget()> capture){impl_->controller_message_target=std::move(capture);}
 void SoloActorSimulation::set_notify_checkpoint_filter(NotifyCheckpointScriptFilter filter){impl_->notify_checkpoint_filter=std::move(filter);}
 void SoloActorSimulation::queue_out_of_ammo(std::int32_t item){

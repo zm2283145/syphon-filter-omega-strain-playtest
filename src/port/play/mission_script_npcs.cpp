@@ -57,6 +57,9 @@ void ActorWorldScriptNpcs::connect_one(Word npc, const Entry& e) {
     world_.actor(e.actor).set_add_checkpoint_filter([&host,id]{
         return host.deliver_actor_message(id,"AddCheckpointMsg",[]{return true;});
     });
+    world_.actor(e.actor).set_respawn_filter([&host,id]{
+        return host.deliver_actor_message(id,"RespawnMsg",[]{return true;});
+    });
     world_.actor(e.actor).set_ai_notification_filter([this, &host, id](const ActorAiNotification& n) {
         // An original-wire player can reuse this figure's record (002c6b70).
         // Its script projection is now cNetPlayer, not the stand-in AI. Base
@@ -136,6 +139,9 @@ void ActorWorldScriptNpcs::connect(MissionScriptHost& host) {
     });
     world_.actor(player_actor_).set_add_checkpoint_filter([&host,id=host.objects().player] {
         return host.deliver_actor_message(id,"AddCheckpointMsg",[]{return true;});
+    });
+    world_.actor(player_actor_).set_respawn_filter([&host,id=host.objects().player] {
+        return host.deliver_actor_message(id,"RespawnMsg",[]{return true;});
     });
     // Of the AI notifications, the player actor only receives the DamageMsg
     // of its own base damage (the others come from AI components); 003cc850
