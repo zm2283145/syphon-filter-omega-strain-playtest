@@ -1836,5 +1836,8 @@ private:
         std::span<const bool> traverse={});
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    struct TimedEventReceiver{SoloActorSimulation* actor;};
+    std::shared_ptr<TimedEventReceiver> timed_event_receiver_;
+    void retire_timed_events();
 };
 }

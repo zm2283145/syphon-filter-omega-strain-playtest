@@ -1623,9 +1623,15 @@ void SoloActorSimulation::Impl::catch_ledge(ActorJumpPhysical& jp){
 void SoloActorSimulation::Impl::timed_event(ActorTimedEvent::Kind kind){
     const auto e=actor_timed_event(kind,next_game_random(*rng));
     if(!timed_event_sink)return;
-    timed_event_sink(e.delay,[this,kind]{
-        if(kind==ActorTimedEvent::Kind::landing)landing_effect(1,true);        // 001b95f4: 00188fb0(actor, 1, 1)
-        else own_sound(1,"M_SHIMMY_ON",true);                                 // 001b961c..001b9644: bank 1, transport 1
+    if(!owner->timed_event_receiver_)
+        owner->timed_event_receiver_=std::make_shared<TimedEventReceiver>(TimedEventReceiver{owner});
+    const std::weak_ptr<TimedEventReceiver> receiver=owner->timed_event_receiver_;
+    timed_event_sink(e.delay,[receiver,kind]{
+        const auto live=receiver.lock();
+        if(!live||!live->actor)throw std::runtime_error("Actor timed event 004da870 outlived its native receiver");
+        auto& actor=*live->actor->impl_;
+        if(kind==ActorTimedEvent::Kind::landing)actor.landing_effect(1,true);  // 001b95f4: 00188fb0(actor, 1, 1)
+        else actor.own_sound(1,"M_SHIMMY_ON",true);                           // 001b961c..001b9644: bank 1, transport 1
     });
 }
 // The self-sent action 0x14 of 001930a0, delivered at once: 001a92a0 -> 001914c0
@@ -3629,7 +3635,10 @@ SoloActorSimulation::SoloActorSimulation(SoloActorWorldLink link,const SoloActor
     if(present)s.weight_model_centroid();
     s.build_hosts();
 }
-SoloActorSimulation::~SoloActorSimulation()=default;
+void SoloActorSimulation::retire_timed_events(){
+    if(timed_event_receiver_)timed_event_receiver_->actor=nullptr;
+}
+SoloActorSimulation::~SoloActorSimulation(){retire_timed_events();}
 // A one-actor world frame, then the simulation's own frame counter advances.
 SoloActorFrame SoloActorSimulation::step(const SoloActorFrameInput& input){
     SoloActorFrame frame;

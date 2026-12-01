@@ -174,7 +174,10 @@ void ActorWorld::rebuild_ai(std::size_t index,const SoloActorConfig& config,Solo
         (*step_view_.list)[k]=identity==RebuildIdentity::same_receiver?actors_[index].get():rebuilt.get();
     }
     if(identity==RebuildIdentity::same_receiver)SoloActorSimulation::reuse_receiver(*actors_[index],*rebuilt);
-    else actors_[index].swap(rebuilt);
+    else{
+        actors_[index]->retire_timed_events();
+        actors_[index].swap(rebuilt);
+    }
     if(stepping_)retired_.push_back(std::move(rebuilt));
     ++serials_[index];
 }
@@ -264,6 +267,7 @@ void ActorWorld::destroy(std::size_t index){
     if(!removal_requested_[index])throw std::runtime_error("Actor world: 0040bf50 deletes only an actor whose removal was requested");
     if(actors_[index]->player_controller())throw std::runtime_error("Actor world: the player's deletion is not hosted");
     destroyed_[index]=true;
+    actors_[index]->retire_timed_events();
 }
 bool ActorWorld::destroyed(std::size_t index) const{
     if(index>=actors_.size())throw std::runtime_error("Actor world: deletion query of an unknown actor");
