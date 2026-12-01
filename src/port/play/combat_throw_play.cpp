@@ -461,7 +461,7 @@ struct CombatThrows::Impl final:AreaWorld {
                 // Checkpoint 132ia1: 0013fe80(inventory, point W == 1) after a hold-7 launch (00142060), as the
                 // shot statistics (0013fea0..0013fee0): only a player controller's actor with +14 adds 9 (shots)
                 // and, with the flag, 0xb.
-                if(!actor.player_controller()||actor.byte_14()==0)continue;
+                if(!actor.damage_controller().player_54||actor.byte_14()==0)continue;
                 if(!s.statistics)fail("the star statistics 0013fe80 have no agent statistics (CombatThrowSession::statistics)");
                 add_agent_statistic(*s.statistics,9,1);
                 if(e.flag)add_agent_statistic(*s.statistics,0xb,1);

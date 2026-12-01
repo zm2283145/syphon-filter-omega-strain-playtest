@@ -1824,7 +1824,7 @@ struct CombatPlaySession::Impl {
             if(e.discharge&&e.discharge->kind==WeaponDischargeEvent::Kind::shot_statistics){
                 if(e.actor>=world.size())fail("the shot statistics 0013fe80 of an unknown actor");
                 const auto& owner=world.actor(e.actor);
-                if(!owner.player_controller()||owner.byte_14()==0)continue;   // 0013fea0..0013fee0
+                if(!owner.damage_controller().player_54||owner.byte_14()==0)continue;   // 0013fea0..0013fee0
                 add(9,"0013fefc");
                 if(e.discharge->flag)add(0xb,"0013ff20");
             }else if(e.hit&&e.hit->kind==BulletHitEvent::Kind::statistic){
