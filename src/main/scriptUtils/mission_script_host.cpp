@@ -4676,7 +4676,7 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         const auto* label = std::get_if<std::string>(&arguments.at(2));
         if (!label) throw std::runtime_error("game::SetCheckpoint without a label string");
         if (remote) {
-            // The remote human's own copy (001b3b60 on it) has no port state: only the network send applies.
+            // The app bridge also queues onto this remote human when its figure is materialized.
             applied = world_.send_network_checkpoint(player->id, node->id, *label);
             return std::nullopt;
         }

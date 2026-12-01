@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include <functional>
 
@@ -29,6 +30,16 @@ void queue_script_remote_player_message(World& actors,Lookup lookup,std::uint32_
     auto* slot=lookup(key);
     if(!key||!slot||slot->gone||slot->key!=key||!slot->figure||actors.destroyed(slot->figure->actor))return;
     queue(actors.actor(slot->figure->actor));
+}
+
+template<class World,class Lookup,class Mission>
+void queue_script_remote_checkpoint(World& actors,Lookup lookup,Mission& mission,std::uint32_t key,
+                                    std::uint32_t node,const std::string& label){
+    queue_script_remote_player_message(actors,lookup,key,[&](auto& actor){
+        const auto pose=mission.checkpoint_node(node);
+        if(!pose)throw std::runtime_error("Script remote checkpoint on an unhosted node");
+        actor.queue_checkpoint(pose->first,pose->second,label);
+    });
 }
 
 // Shared ordered pending snapshot for the network actor messages whose retail

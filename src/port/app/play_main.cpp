@@ -14255,6 +14255,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 return true;};
             if(script_world)script_world->network_checkpoint=[&](std::optional<Word> remote,Word node,const std::string& label){
                 const auto key=remote?static_cast<std::uint32_t>(*remote):lan_net->local_player_key();
+                if(remote)play::queue_script_remote_checkpoint(actors,lan_remote_of,*mission_host,key,node,label);
                 lan_net->send_checkpoint(key,node,label);
                 std::cout<<"LAN (133lt4): cAddCheckpointMsg for player 0x"<<std::hex<<key<<std::dec<<" (node "<<node<<", \""<<label
                          <<"\") sent to every client (event byte 5)\n";
