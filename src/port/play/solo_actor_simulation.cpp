@@ -3516,6 +3516,25 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
     OMEGA_ZONE_LAP(actor_laps,"actor.frame_event");
 }
 
+void SoloActorSimulation::reuse_receiver(SoloActorSimulation& receiver,SoloActorSimulation& rebuilt){
+    if(receiver.impl_->executing)throw std::runtime_error("Actor world: an actor rebuilt during its own phase (001b8130 from its own handler) is not hosted");
+    const auto retain=[](auto& pending,auto& fresh){
+        std::erase_if(pending,[](const Impl::QueuedMessage& m){
+            using K=Impl::QueuedMessage::Kind;
+            return m.kind==K::component||m.kind==K::notify_checkpoint||
+                m.kind==K::out_of_ammo||m.kind==K::weapon_vis_change;
+        });
+        for(auto& m:fresh)pending.push_back(std::move(m));
+        fresh=std::move(pending);
+    };
+    // 003c8de0 keeps raw human targets across same-address reconstruction.
+    // Keep pending and active lists separate; new sends wait for the next pump.
+    retain(receiver.impl_->queue,rebuilt.impl_->queue);
+    retain(receiver.impl_->pump_snapshot,rebuilt.impl_->pump_snapshot);
+    receiver.impl_.swap(rebuilt.impl_);
+    receiver.impl_->owner=&receiver;rebuilt.impl_->owner=&rebuilt;
+}
+
 void SoloActorSimulation::replace_in_step(SoloActorSimulation& old,SoloActorSimulation& rebuilt,SoloActorFrame& frame,
     const SoloActorFrameInput& input){
     auto& o=*old.impl_;auto& s=*rebuilt.impl_;

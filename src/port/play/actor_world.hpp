@@ -58,17 +58,15 @@ public:
     // load inactive (+2d = 0) until an activation.
     std::size_t add_ai(const SoloActorConfig& config,SoloActorAnimation* animation,ActorAnimationTuning tuning,
         const SoloActorController& controller,bool present,SoloActorControlFields initial={});
-    // ResetNpc 00148600 (checkpoint 132sx10): the destructor 001b57c0 (virtual
-    // +8 with -1: no free, no removal from the traversal tree) and the rebuild
-    // 001b8130 at the same address. The AI actor at index is replaced by a new
-    // one with the same handles, so it keeps its place in the traversal and
-    // every reference to it (a handle, an index) names the rebuilt actor, as a
-    // pointer to the original's record does. Not for a removed or deleted actor.
-    // Checkpoint 132ws9: also during a step (a script native the pump runs, e.g. the revive's
-    // NotifyCheckpointMsg -> m::ReStartLevel): the new actor takes the old one's slot in the step's traversal
-    // (SoloActorSimulation::replace_in_step) and the old object lives until the step ends.
+    enum class RebuildIdentity {same_receiver,new_receiver};
+    // ResetNpc 00148600 destroys/reconstructs the human at the same address:
+    // retain its wrapper and pending actor/object messages, not old controller
+    // messages. During a step its new state takes the same traversal/frame slot;
+    // retired state lives until the step ends. A fresh remote incarnation uses
+    // new_receiver and inherits no pending messages. Not for removed/deleted actors.
     void rebuild_ai(std::size_t index,const SoloActorConfig& config,SoloActorAnimation* animation,ActorAnimationTuning tuning,
-        const SoloActorController& controller,bool present,SoloActorControlFields initial={});
+        const SoloActorController& controller,bool present,SoloActorControlFields initial={},
+        RebuildIdentity identity=RebuildIdentity::same_receiver);
     // Native lifetime only: keep dependencies of an actor rebuilt inside step
     // alive until its old callback stack and retired actor have unwound.
     void retain_step_dependency(std::shared_ptr<void> dependency);

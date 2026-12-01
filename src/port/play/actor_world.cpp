@@ -158,26 +158,25 @@ void ActorWorld::retain_step_dependency(std::shared_ptr<void> dependency){
 }
 
 void ActorWorld::rebuild_ai(std::size_t index,const SoloActorConfig& config,SoloActorAnimation* animation,ActorAnimationTuning tuning,
-    const SoloActorController& controller,bool present,SoloActorControlFields initial){
+    const SoloActorController& controller,bool present,SoloActorControlFields initial,RebuildIdentity identity){
     if(index>=actors_.size())throw std::runtime_error("Actor world: rebuild of an unknown actor");
     if(!controller.ai||!animation)throw std::runtime_error("Actor world: an AI actor needs its AI controller and animation model");
     if(actors_[index]->player_controller())throw std::runtime_error("Actor world: the player's rebuild is not hosted");
     if(removal_requested_[index]||destroyed_[index])throw std::runtime_error("Actor world: rebuild of a removed or deleted actor");
     auto rebuilt=make(index,config,animation,std::move(tuning),initial,controller,present);
     if(stepping_){
-        // 132ws9: 001b8130 from a script native the pump runs (the revive's NotifyCheckpointMsg). The original
-        // rebuilds the record at the same address and the traversal goes on to it; here the new actor takes the
-        // old one's traversal slot and the old object is kept until the step ends (its phase may be on the stack).
         if(!step_view_.list)throw std::runtime_error("Actor world: a rebuild during a step outside the traversal");
         const auto& live=*step_view_.live;
         const auto at=std::find(live.begin(),live.end(),index);
         if(at==live.end())throw std::runtime_error("Actor world: an actor appended in this step rebuilt in it (not hosted)");
         const auto k=static_cast<std::size_t>(at-live.begin());
         SoloActorSimulation::replace_in_step(*actors_[index],*rebuilt,(*step_view_.frames)[k],(*step_view_.inputs)[k]);
-        (*step_view_.list)[k]=rebuilt.get();
-        retired_.push_back(std::move(actors_[index]));
+        (*step_view_.list)[k]=identity==RebuildIdentity::same_receiver?actors_[index].get():rebuilt.get();
     }
-    actors_[index]=std::move(rebuilt);++serials_[index];
+    if(identity==RebuildIdentity::same_receiver)SoloActorSimulation::reuse_receiver(*actors_[index],*rebuilt);
+    else actors_[index].swap(rebuilt);
+    if(stepping_)retired_.push_back(std::move(rebuilt));
+    ++serials_[index];
 }
 std::size_t ActorWorld::add_player(const SoloActorConfig& config,SoloActorAnimation* animation,
     std::optional<ActorAnimationTuning> tuning,SoloActorControlFields initial,bool present){

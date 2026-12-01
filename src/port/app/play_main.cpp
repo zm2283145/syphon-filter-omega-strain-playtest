@@ -13691,7 +13691,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             actors.random()=random_before;
             SoloActorController controller;controller.ai=figure->ai.get();controller.navigation=*navigation_tuning;
             if(combat_session)combat_session->release_remote_flashlight(old);
-            actors.rebuild_ai(old,figure->config,figure->animation.get(),tuning,controller,false);
+            actors.rebuild_ai(old,figure->config,figure->animation.get(),tuning,controller,false,{},ActorWorld::RebuildIdentity::new_receiver);
             actors.retain_step_dependency(std::make_shared<NpcFigure>(std::move(at)));
             at=std::move(*figure);
             at.character->play(motion,MotionInstallMode::reset);

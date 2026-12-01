@@ -1825,9 +1825,10 @@ private:
     // Checkpoint 132ws9: ResetNpc's rebuild 001b8130 from a script native that the pump runs (the revive's
     // NotifyCheckpointMsg -> ITALY / KYRGSTAN m::ReStartLevel). The new object takes the old one's place in this
     // frame's traversal (the original rebuilds at the same address, which the traversal then reaches): its frame
-    // slot, empty again, and its input. The old actor must not be the one whose phase runs.
+    // slot, empty again, and its input. The old state must not be the one whose phase runs.
     static void replace_in_step(SoloActorSimulation& old,SoloActorSimulation& rebuilt,SoloActorFrame& frame,
         const SoloActorFrameInput& input);
+    static void reuse_receiver(SoloActorSimulation& receiver,SoloActorSimulation& rebuilt);
     static void run_frame(std::span<SoloActorSimulation* const> actors,std::span<const SoloActorFrameInput> inputs,
         std::span<SoloActorFrame> frames,const std::function<void()>& services={},
         const std::function<void()>& after_first_traversal={},
