@@ -1120,9 +1120,9 @@ struct CombatThrows::Impl final:AreaWorld {
         if(skeleton.size()<upper_body_entry_count)fail("actor "+std::to_string(a)+" has fewer than 21 nodes for 001ccb60");
         in.legs.node_11=skeleton[11];in.legs.node_7=skeleton[7];in.legs.node_16=skeleton[16];in.legs.node_12=skeleton[12];
         in.legs.translation_16=model.translation_90[16];in.legs.translation_12=model.translation_90[12];
-        // 001b574c..001b5794: component +8 = 2 for the local player, else
+        // 001b574c..001b5794: component +8 = 2 for an owned +54 player, else
         // the constructor's 1.
-        in.component_8=actor.byte_14()!=0&&actor.player_controller()?2:1;
+        in.component_8=actor.byte_14()!=0&&actor.damage_controller().player_54?2:1;
         const auto r=run_upper_body_pass(in);
         CombatThrowFrame::UpperBodyWrite w;w.actor=a;w.reported=r.reported;w.failure=r.failure;
         look.known=r.look_410.has_value();
