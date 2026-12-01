@@ -2902,7 +2902,7 @@ NpcCombatLink CombatPlaySession::npc_combat_link(std::size_t actor){
         if(!v)return std::nullopt;
         // 133lt2: 00186f30 reads the killer's controller IsPlayer; another console's agent is a cNetPlayer
         // (002d7c70 answers 1) with +14 clear, so its kill takes the remote-player cNetUpdateStatsMsg branch.
-        return NpcKillerView{self->world.actor(*v).player_controller()||self->net_player(*v),self->world.actor(*v).byte_14()!=0};
+        return NpcKillerView{self->world.actor(*v).damage_controller().player_54||self->net_player(*v),self->world.actor(*v).byte_14()!=0};
     };
     link.killer_hostile=[self,actor](std::uint64_t k){return self->enemy(k,self->world.actor(actor).handle());};
     link.ignition_credit_3488=[self,actor]{return self->throws?self->throws->ignition(actor).byte_3488:std::uint8_t{0};};
