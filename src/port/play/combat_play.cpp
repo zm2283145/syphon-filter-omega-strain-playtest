@@ -2921,7 +2921,7 @@ NpcCombatLink CombatPlaySession::npc_combat_link(std::size_t actor){
         if(!v)throw std::runtime_error("Combat play: the friendly-kill voice line (0018c770) of a killer outside the world");
         self->world.actor(*v).voice_line(line);};
     link.secondary=[self,actor]()->std::optional<std::array<std::uint8_t,2>>{
-        if(!self->world.actor(actor).eligible())return std::nullopt;
+        if(!self->world.actor(actor).has_secondary_component())return std::nullopt;
         const auto& st=self->actors->secondary(actor).states;
         return std::array<std::uint8_t,2>{st.current_310,st.next_311};
     };
