@@ -1263,6 +1263,11 @@ public:
     void queue_box_trigger(const HotboxType3Trigger& trigger);
     using BoxTriggerScriptFilter=std::function<bool(const HotboxType3Trigger&)>;
     void set_box_trigger_filter(BoxTriggerScriptFilter filter);
+    // Queued basic/carry/running-jump actor actions expose Message through
+    // 003cc850 -> 003e1aa0 and project the live controller on both passes.
+    // SP/host only; handled messages skip the native receiver. Immediate
+    // delivery and the separate combat pump are unchanged.
+    void set_queued_actor_action_filter(std::function<bool()> filter);
     // The revive's MSGGAME_NOTIFY_CHECKPOINT (queued at 00189dd8 ahead of CAS
     // 0x11): the controller's script filter (00175fd0 -> 003e1aa0, type
     // NotifyCheckpointMsg) when the pump delivers it. Without a filter, or

@@ -51,6 +51,9 @@ void ActorWorldScriptNpcs::connect_one(Word npc, const Entry& e) {
     const Word id = npc;
     play::bind_controller_script_target(*e.controller,host,id,host.remote_player(id));
     e.controller->set_controller_attachment([&host,id]{host.reattach_npc_script(id);});
+    world_.actor(e.actor).set_queued_actor_action_filter([&host,id]{
+        return host.deliver_actor_base_message(id,[]{return true;});
+    });
     world_.actor(e.actor).set_ai_notification_filter([this, &host, id](const ActorAiNotification& n) {
         // An original-wire player can reuse this figure's record (002c6b70).
         // Its script projection is now cNetPlayer, not the stand-in AI. Base
