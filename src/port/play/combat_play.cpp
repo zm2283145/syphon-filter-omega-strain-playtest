@@ -1638,7 +1638,7 @@ struct CombatPlaySession::Impl {
         h.player_controlled=[this](std::uint64_t o){
             if(node_at(o)||gob(o)||spot_owner(o))return false;
             const auto a=index(o);
-            return world.actor(a).player_controller()||(config.coop_hud&&world.in_agent_slot(a));};   // port-only co-op HUD
+            return world.actor(a).damage_controller().player_54||(config.coop_hud&&world.in_agent_slot(a));};   // native +54 with port-only co-op HUD
         h.root_bytes=[this](std::uint64_t o){return root(o);};
         h.kind_c4=[this](std::uint64_t o){return kind_c4(o);};
         h.enemy=[this](std::uint64_t x,std::uint64_t y){return enemy(x,y);};
@@ -1650,7 +1650,7 @@ struct CombatPlaySession::Impl {
             const auto v=find_index(aim.target_28);
             if(!v||actor_gobj_id(*v)!=aim.target_id_2c)return std::nullopt;
             const auto& t=world.actor(*v);
-            if(!t.player_controller()||t.byte_14()==0)return std::nullopt;
+            if(!t.damage_controller().player_54||t.byte_14()==0)return std::nullopt;
             return aim.progress_20;
         };
         if(config.hud_marker_added)h.added=[this](const HudTargetMarker& m){config.hud_marker_added(m.id,m.state_10);};

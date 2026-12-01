@@ -192,7 +192,7 @@ struct CombatPlayConfig {
     // Port-only co-op HUD (checkpoint 132hud5; play_main turns it on with --coop-partner unless --no-coop-hud):
     // the HUD targets' controller virtual +54 (0022c210's always-marker, 00274260's player colour 004ffdc0)
     // answers true for an actor in a port-only agent slot 1..3 (ActorWorld::in_agent_slot), as the original's
-    // second player's component (vtable 004d9cf0) does in a co-op game. Off: only the player's own.
+    // second player's component (vtable 004d9cf0) does in a co-op game. Off: native controller +54 only.
     bool coop_hud{};
     // 00273890's listener +c (the HUD map's 0026c8d0) with a new marker's ID and +10 (empty: none).
     std::function<void(std::int32_t id,std::uint32_t state)> hud_marker_added;
