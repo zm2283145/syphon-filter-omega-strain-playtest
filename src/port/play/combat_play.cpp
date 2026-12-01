@@ -511,7 +511,7 @@ struct CombatPlaySession::Impl {
             c.object=&b.object;c.address=b.address;c.transform=&b.transform;
             c.transform_address=0xb8000000U+static_cast<std::uint32_t>(n);
             c.clock_4f7f70=backpack_clock;c.network_id=id;
-            c.keep_owner=!(world.actor(*actor).player_controller()||net_player(*actor));   // 00281700..00281748: !controller->IsPlayer()
+            c.keep_owner=!(world.actor(*actor).damage_controller().player_54||net_player(*actor));   // 00281700..00281748: native +54, with port-only NetPlayer fallback
             if(config.backpack_world->register_remote_id)config.backpack_world->register_remote_id(id);
             backpack_object_construct(c,drop_actor(*actor),backpack_list,object_host(),b.object_events,db);
             apply_object_events(b,0);
