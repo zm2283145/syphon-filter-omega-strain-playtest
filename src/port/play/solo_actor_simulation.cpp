@@ -3662,23 +3662,22 @@ void SoloActorSimulation::Impl::reset_physical_component(){
 // hosted.
 void SoloActorSimulation::activate(bool human_network_tail){
     auto& s=*impl_;
-    // 001b5640..001b5668 (decomp src/main/human/func_001B5560.c): with +14 set and the +58 controller's vt+4c
-    // (IsPlayer) true, the new +3314 +8 = 2 and the new +3310 +14 = 3. The port's SecondaryComponent has no +8
-    // (nothing ported reads it; the first activation's value is not modelled either), so only +14 is stored.
-    const auto player_component_bytes=[&s]{
-        if(s.actions.byte_14&&s.player())s.frame_state.response.physical.shape_14=3;
+    // 001b5640..001b5668: owner +14 and native controller +54 promote physical +14.
+    // Secondary +8 is projected separately by the live upper-body host.
+    const auto promote_player_shape=[&s]{
+        if(s.actions.byte_14&&s.damage_controller().player_54)s.frame_state.response.physical.shape_14=3;
     };
     if(s.byte_2d&&!s.deactivated){
         if(!s.activation_hook)throw std::runtime_error("Solo actor: activation of a present actor needs the +3314 recreation and 001977f0 (set_activation_hook)");
         if(s.frame_state.response.physical.e4!=actor_unavailable_height)
             throw std::runtime_error("Solo actor: activation of a present actor leaks the old +3310 with its water effect (not hosted)");
         s.reset_physical_component();
-        player_component_bytes();
+        promote_player_shape();
     }
     if(s.deactivated){
         if(!s.activation_hook)throw std::runtime_error("Solo actor: re-activation needs the +3314 recreation and 001977f0 (set_activation_hook)");
         s.reset_physical_component();
-        player_component_bytes();
+        promote_player_shape();
         s.deactivated=false;
     }
     s.physical_present=true;s.secondary_present=true;
