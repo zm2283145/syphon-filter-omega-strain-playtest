@@ -1,14 +1,18 @@
 # Syphon Filter: The Omega Strain — native port (play-test build)
 
-An unofficial native port of the PlayStation 2 game *Syphon Filter: The Omega Strain* (2004) to **Windows** and
-**PS Vita**. It is **not an emulator**: the game's systems (mission scripts, AI, animation, collision, combat, menus,
-level loading, sound) are rebuilt in C++ from the original USA executable and checked against it.
+An unofficial native port of the PlayStation 2 game *Syphon Filter: The Omega Strain* (2004) for **Windows**,
+**PS Vita** (vitaGL and native GXM), and **experimental PS5 homebrew**. It is **not an emulator**: the game's systems
+are rebuilt in portable C++ from the original USA executable.
+
+**This is a work-in-progress playtest, not a finished replacement for the PS2 release.** Mission coverage,
+multiplayer reliability, console compatibility and performance are still being worked on.
 
 **No disc-extracted game data is included.** You need your own 1:1 image of the USA disc (SCUS-97264); the port reads it at run
 time and never modifies it. The required size and SHA-256 are in [docs/REQUIRED_DISC.md](docs/REQUIRED_DISC.md).
 
-This repository is the play-test snapshot of the port's source, updated from the development repository as work
-lands. Each update's commit message names the development commit it was taken from.
+This repository contains the public source snapshot and builds. Each sync commit names the development commit it
+was taken from. For controls, saves, settings and troubleshooting, start with the
+[player guide](tools/package/README-PLAY.md).
 
 ## Downloading a playtest build
 
@@ -21,46 +25,53 @@ After a successful build of `main`, download the newest **prerelease** from this
 | `OmegaStrain-vita-GXM.vpk` | Install the GXM renderer build (title SFOS00004) with VitaShell. |
 | `OmegaStrain-ps5-PPSA99720.zip` | Extract the `PPSA99720` folder title for PS5 homebrew. |
 
-The Vita vitaGL build still has to pass CI but is not a prerelease download. Each prerelease links its source commit
-and successful Build run. Bring your own 1:1 USA disc image (SCUS-97264); no disc-extracted game data is included.
+The Vita vitaGL package is available from a successful
+[Build workflow run](https://github.com/zm2283145/syphon-filter-omega-strain-playtest/actions/workflows/build.yml),
+not from the prerelease downloads. All four platform jobs must succeed before a prerelease is published.
+Each prerelease links its source commit and Build run; GitHub's **Code > Download ZIP** downloads source, not a
+ready-to-play package.
 
-## What works
+## Playtest status
+
+The platforms share gameplay code, but a successful build or a recorded route on Windows does not prove that the
+same mission works completely on every platform.
 
 | Area | State |
 | --- | --- |
-| Front end | Boot movies, title, options, agent profiles and memory card, command centre, loadout, loading screens, single-player debriefs |
-| Mission coverage | All 18 load; historical scripted level-end routes cover 17. TOKYO still needs a complete route. Full campaign acceptance at the current native frame rate remains open |
+| Front end | Boot movies, title, options, agent profiles and memory card, Command Center, loadout, loading screens and debriefs. Mission selection and the LAN browser use friendly in-game mission titles |
+| Mission coverage | Recorded end-to-end routes exist for Carthage, Michigan (TORONTO1–3) and selected later missions. TOKYO, MYANMAR and unrecorded routes/objectives remain in progress; loading a mission does not prove completion |
 | Widescreen | True 16:9 (and wider) in levels and menus: a wider view with the HUD, headers and button hints anchored to the screen edges. 4:3, pillarbox and stretch options |
 | Controls | Gamepads and keyboard / mouse; D-pad Down opens the carried-weapon drop menu |
 | Port Settings page | Display, control and port options inside the game's own Options menu |
-| CPU co-op partners (port-only) | 1–3 CPU agents that follow, fight and climb, and take orders from a command menu (D-pad Up). They do the co-op objectives in TORONTO1–3, BELARUS2 and UKRAINE |
+| CPU co-op partners (port-only) | Up to three offline partners with follow, combat, climbing and task commands (D-pad Up). Enable **CPU PARTNER** under Title > Options > Control; not every co-op task is implemented |
 | Mods (port-only) | Replace any disc file, texture (PNG / DDS, any resolution), character, gun or level model (glTF 2.0) without touching your disc ([docs/MODDING.md](docs/MODDING.md)) |
-| LAN Play (port-only) | **Play LAN** on the Offline / Online screen: host, browse and join on the local network (peer to peer, no server). All players should update together; incompatible builds are rejected. Two-player startup, objective results/stage deactivation, loadout agent records and periodic statistics exchange are tested; full mission completion remains open |
-| Online (port-only server) | `omega_server`: accounts, lobby, game list, create / join, chat, contacts, stats, admin tools, relay and UPnP ([docs/ONLINE_DEPLOY.md](docs/ONLINE_DEPLOY.md)) |
-| PS Vita | Boot, intro movies and all menus run on real hardware in 16:9. The first in-level build (TORONTO1 / TRAINING) is being tested |
+| LAN Play (port-only) | **Play LAN > Command Center > Create Game / Join Mission**, with the restored prototype browser and peer-to-peer gameplay. No account or server is needed; see [LAN setup](#lan-and-online-play) |
+| Online (port-only server) | Separate Online menu through `omega_server`: accounts, matchmaking, lobby/chat and optional gameplay relay. The server does not run an authoritative game simulation |
+| Windows | Direct3D 11 is the default/reference renderer; optional Vulkan 1.3. Gamepads, keyboard and mouse are supported |
+| PS Vita | vitaGL and native GXM builds share the gameplay core. Hardware compatibility, in-level performance and memory use remain work in progress |
+| PS5 | Experimental homebrew folder title `PPSA99720`, with a native platform layer and OpenGL renderer; not an official retail-console package |
 
 ## What does not work yet
 
-- **TOKYO:** the current replay completes the chopper defense, but its remaining street, tower and extraction route is unfinished. Individual mission routes do not prove every objective branch, restart or a full saved campaign.
-- **CPU partners:** they don't use lifts yet, BELARUS1's co-op objective "save all 7 workers" is not escorted, and
-  stealth behaviour (silenced weapons, disguises, stopping alarms) is planned. Choose the number of partners with
-  `coop_partners=1|2|3` in `local\port_settings.txt`.
-- **LAN in-level sync:** damage to enemies the other console controls, their aim and fire, and shared objectives are
-  still being finished. An opt-in diagnostic path now connects shared endings, multiplayer results, local saves and return to the menu; it is not yet enabled by default. A naturally played full mission through synchronized debrief remains unaccepted. Expect desyncs.
-- **Online:** the server works, but in-level online play has the same gaps as LAN. Agency cells (clans) are not done.
-- **PS Vita:** in-level play is brand new and still being tested on hardware. Speed (30 fps target) and memory are
-  being worked on.
+- **Campaign and fidelity:** recorded routes do not cover every objective branch, restart, save transition or a full
+  campaign. TOKYO and MYANMAR still have incomplete coverage; later missions may stop at an unimplemented feature.
+- **CPU partners:** partners cannot follow jumps, and lift use, stealth behaviour and some team tasks remain
+  incomplete. CPU partners are for offline play; LAN and online sessions use human teammates.
+- **LAN and online gameplay:** expect synchronization bugs. Recent frontend-to-gameplay checks used two Windows
+  processes on one machine in TORONTO1 and TORONTO2, not two physical PCs. Broadcast discovery, firewalls and reliable
+  full-mission co-op still need real-network playtesting. Headset voice is not enabled.
+- **Console builds:** sharing the PC gameplay core does not establish PC-level mission coverage or performance on
+  Vita or PS5. The PS5 target requires a compatible homebrew environment.
 
 ## Playing on Windows
 
 You need 64-bit Windows 10 or 11, a Direct3D 11 GPU and your disc image.
 
-1. Download and extract `OmegaStrain-windows.zip` from a prerelease, or build the game (below) and make a play folder:
-   ```powershell
-   .\tools\package_release.ps1 -Out C:\Games\OmegaStrain
-   ```
-2. Start `OmegaStrain.exe` in your extracted or packaged play folder. It finds your disc image (or asks for it), verifies it once,
-   derives a few tables from it and starts the game.
+1. Download `OmegaStrain-windows.zip` and extract the whole `OmegaStrain` folder somewhere writable, such as
+   `C:\Games\OmegaStrain`. Keep the supplied DLLs and `config` folder beside the executable.
+2. Start `OmegaStrain.exe`. Select your own supported disc image if prompted. The launcher checks its size and
+   SHA-256, derives the needed tables locally, and starts the game; it never modifies the image.
+3. Keep your saves and settings in the play folder's `local\` directory. Back it up before replacing a playtest build.
 
 Controls, settings (`local\port_settings.txt`), cheats, CPU partners, mods, saves and online hosting are in the player
 guide, [tools/package/README-PLAY.md](tools/package/README-PLAY.md), which is copied into the play folder.
@@ -87,7 +98,43 @@ on each panel, top-left is L2, top-right R2, bottom-left L3 and bottom-right R3.
 `ux0:data/omega_strain/vita_input.ini`. START + SELECT quits, and SELECT with R held shows the frame-rate overlay.
 Settings use the PC's format in `ux0:data/omega_strain/port_settings.txt` (for example `aspect=pillarbox`).
 
-## Building
+## Playing on PS5 (experimental homebrew)
+
+This download is a **folder title**, not a retail/PSN package or an installer for an unmodified PS5.
+In a compatible homebrew environment, place the extracted `PPSA99720` folder under `/data/homebrew/` and use that
+environment's folder-title loader.
+
+Supply your own supported disc image as `/data/omega_strain/omega_strain.iso` or
+`/mnt/usb0/omega_strain.iso` (`/mnt/usb1/omega_strain.iso` is also checked). The game verifies the image before
+starting. Settings, saves and derived data normally live under `/data/omega_strain/`, with `/download0` as the
+fallback when that directory cannot be written.
+
+## LAN and online play
+
+**LAN is opt-in and needs no server, account or relay.** On each Windows PC, set `lan_play=1` in
+`local\port_settings.txt`, or launch `OmegaStrain.exe --lan-play`. After loading your agent, choose **Play LAN**
+to enter **Command Center**.
+
+1. **Host:** choose a multiplayer mission, open its panel, select **Create Game**, configure the mission, and begin.
+2. **Join:** open a multiplayer mission's panel and choose **Join Mission**. The restored prototype browser lists
+   discovered games across missions, with friendly mission titles, host names and player counts. Up/Down selects a
+   game and Cross joins; joining adopts the host's mission even if you selected a different mission earlier.
+3. **Back/cancel:** Triangle opens the browser's original Create/Join choice; Triangle again returns to Command
+   Center. While connecting, Triangle cancels the pending join.
+
+Use the **same build and compatible mods** on every PC. Allow the game on your private network:
+UDP **47524** for discovery and UDP **47525** for gameplay. Physical-PC discovery/firewall testing remains open.
+This LAN mode is **not compatible with PS2/PCSX2 LAN clients**.
+
+**Online is a separate menu choice.** Set `online_server=<host>:<port>` in `local\port_settings.txt` to use an
+`omega_server` instance; the default `127.0.0.1:10075` points to your own PC, not a public service. The server handles
+accounts, matchmaking and lobby/chat, with an optional gameplay relay. Gameplay remains peer to peer; relaying
+traffic does not make it server-authoritative. See the [server deployment guide](docs/ONLINE_DEPLOY.md) for hosting.
+
+## Building from source
+
+Players can use the downloads above without installing a compiler. This public snapshot omits development tests
+and research tools; its build scripts disable tests when those files are absent.
 
 ### Windows
 
@@ -95,6 +142,7 @@ Needs Visual Studio 2022 or later with **Desktop development with C++** (it incl
 
 ```powershell
 .\tools\build_native.ps1 -Configuration Release
+.\tools\package_release.ps1 -Out C:\Games\OmegaStrain
 ```
 
 The game is `local\build-native\Release\OmegaStrain.exe`. The build also makes:
@@ -150,8 +198,12 @@ Open an issue saying what you did and what happened, with the log:
 - **Windows:** `local\omega_strain.log` in the play folder, plus both files in `local\crashes\` if it crashed or
   stopped with an error;
 - **Vita:** `ux0:data/omega_strain/omega_vita.log`, plus the newest `ux0:data/psp2core-*.psp2dmp` after a crash.
+- **PS5:** `/data/omega_strain/omega_ps5.log` and `gl-stdout.log` (or the copies under `/download0` when using
+  that fallback directory).
 
-If a level stopped, say which level and roughly where. Never attach game files or disc data.
+Include the release/source commit, platform, mission and where it failed, whether mods or CPU partners were enabled,
+and whether this was offline, LAN or online play. For networking problems, include logs from both players.
+Never attach disc images, extracted game files, BIOS files or memory-card images.
 
 ## Legal
 
