@@ -3144,7 +3144,7 @@ NpcPerceptionLink CombatPlaySession::npc_perception_link(CombatPerceptionWorld w
             v.kind_5b0=floor;v.kind_580=floor;
             if(!self->config.team)fail("teams are not supplied");
             v.team=self->config.team(*a);                                               // 003cc950: controller +68
-            if(s.player_controller()||self->net_player(*a)){
+            if(s.damage_controller().player_54||self->net_player(*a)){
                 v.controller=NpcSenseObject::Controller::player;
                 const auto& aim=self->combat->aim(*a);                                  // 003ea550
                 if(aim.target_28){
