@@ -17432,10 +17432,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         }else if(prompt.localization_index!=-1){
                             const auto& loc=mission_host->objectives().inputs().localization;
                             if(!loc)throw std::runtime_error("0045ebc0: client interact without localization");
-                            const auto text=loc->text(prompt.localization_index);
-                            game_screen_display_interact_text(&*game_screen_interact,true,
-                                text?std::optional<std::string>(std::string(*text)):std::nullopt,
-                                static_cast<std::uint8_t>(prompt.button));
+                            game_screen_receive_client_interact(&*game_screen_interact,true,
+                                prompt.localization_index,prompt.button,*loc);
                         }
                     }
                     lan_backpacks(frame);

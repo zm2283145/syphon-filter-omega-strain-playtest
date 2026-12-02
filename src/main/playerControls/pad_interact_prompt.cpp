@@ -1,3 +1,4 @@
+#include "localization.hpp"
 #include "pad_interact_prompt.hpp"
 
 #include <cfloat>
@@ -82,6 +83,17 @@ void game_screen_display_interact(GameScreenInteract* gs,bool hud,const std::str
                                   const std::function<std::optional<std::string>(const std::string&)>& get_string){
     if(!hud||!gs)return;                                                     // 0x0045ecb8 / 0x0045ecc4
     game_screen_interact_show(*gs,get_string(key),button,true);              // 0x0045eccc / 0x0045ece0
+}
+
+void game_screen_receive_client_interact(GameScreenInteract* gs,bool hud,
+    std::int32_t index,std::uint32_t button,const Localization& localization){
+    if(index==-1)return;
+    const auto key=localization.tag(index);
+    game_screen_display_interact(gs,hud,key,static_cast<std::uint8_t>(button),
+        [&](const std::string& name)->std::optional<std::string>{
+            if(const auto text=localization.resolve(name))return std::string(*text);
+            return std::nullopt;
+        });
 }
 
 void game_screen_display_interact_text(GameScreenInteract* gs,bool hud,const std::optional<std::string>& text,

@@ -26,6 +26,7 @@
 #include <vector>
 
 namespace omega {
+class Localization;
 
 // GuiGameScreen fields the interact prompt touches.
 struct GameScreenInteract {
@@ -44,6 +45,11 @@ struct GameScreenInteract {
     bool choose_menu_visible_e0{};
     std::vector<std::string> log;
 };
+
+// 0045ebc0 -> 003fdae0 -> 0045eca0: wire index is a key lookup,
+// followed by normal base-first localization, not direct indexed text.
+void game_screen_receive_client_interact(GameScreenInteract* gs, bool hud,
+    std::int32_t index, std::uint32_t button, const Localization& localization);
 
 // 0045cf80: +50 && (+50's +14 & 2).
 bool game_screen_interact_shown(const GameScreenInteract& gs);
