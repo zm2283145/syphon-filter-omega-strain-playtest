@@ -3532,7 +3532,10 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
         frames[i]=SoloActorFrame{};s.current=&frames[i];if(!s.footsteps.materials)s.lead_foot_31dd=inputs[i].lead_foot_31dd;
     }
     // 00167da0: all due callbacks run before 003c8de0 snapshots any target.
-    for(auto* a:actors)a->impl_->advance_respawn_timer();
+    for(auto* a:actors){
+        a->impl_->advance_respawn_timer();
+        a->impl_->advance_respawn_poll();
+    }
     // New sends during delivery stay pending; a human retains its raw receiver
     // across reconstruction.
     for(auto* a:actors){
@@ -3609,7 +3612,6 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
     for(std::size_t i=0;i<actors.size();++i){
         auto* a=actors[i];
         run(*a->impl_,[&]{
-            a->impl_->advance_respawn_poll();
             if(!a->impl_->player()&&(!have_messages||!batches[i].ordered))a->impl_->controller.ai->pump(*a);
         });
     }
