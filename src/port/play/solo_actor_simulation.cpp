@@ -670,6 +670,7 @@ struct SoloActorSimulation::Impl {
         return static_cast<std::uint32_t>(actions.highest_action);
     }
     SoloActorSimulation* owner{};
+    bool receiver_retired{};
     // The body carry (actor_body_carry.hpp): the relation tree +2fc0 (001ad8c0
     // links a body under its carrier, 001a07f0 clears it), the roots bound
     // under another actor's root (001a6d40, kept in both actors) and the
@@ -1638,7 +1639,7 @@ void SoloActorSimulation::Impl::timed_event(ActorTimedEvent::Kind kind){
     const auto e=actor_timed_event(kind,next_game_random(*rng));
     if(!timed_event_sink)return;
     if(!owner->timed_event_receiver_)
-        owner->timed_event_receiver_=std::make_shared<TimedEventReceiver>(TimedEventReceiver{owner});
+        owner->timed_event_receiver_=std::make_shared<TimedEventReceiver>(TimedEventReceiver{receiver_retired?nullptr:owner});
     const std::weak_ptr<TimedEventReceiver> receiver=owner->timed_event_receiver_;
     timed_event_sink(e.delay,[receiver,kind]{
         const auto live=receiver.lock();
@@ -3579,7 +3580,7 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
         }
         const auto first=b.ordered?b.controller->pending_message_order():std::nullopt;
         if(!b.messages.empty()||first){
-            if(!a->timed_event_receiver_)a->timed_event_receiver_=std::make_shared<TimedEventReceiver>(TimedEventReceiver{a});
+            if(!a->timed_event_receiver_)a->timed_event_receiver_=std::make_shared<TimedEventReceiver>(TimedEventReceiver{s.receiver_retired?nullptr:a});
             b.receiver=a->timed_event_receiver_;
         }
         if(!b.messages.empty())pending.push({b.messages.front().order,i,0,false});
@@ -3769,6 +3770,8 @@ SoloActorSimulation::SoloActorSimulation(SoloActorWorldLink link,const SoloActor
     s.build_hosts();
 }
 void SoloActorSimulation::retire_timed_events(){
+    // 003cb330 retires the raw receiver even before its first queued message.
+    impl_->receiver_retired=true;
     if(timed_event_receiver_)timed_event_receiver_->actor=nullptr;
 }
 SoloActorSimulation::~SoloActorSimulation(){retire_timed_events();}
