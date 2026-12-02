@@ -13805,13 +13805,11 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         std::function<void(const lan::LanNetCore::RemoteTaser&,unsigned)> lan_apply_taser;
         std::function<void(const lan::LanNetCore::RemoteGrenade&,unsigned)> lan_apply_grenade;
         play::NetworkGameplayPump<lan::LanNetCore::RemoteHumanLifecycle> lan_gameplay_pump;
-        const auto lan_combat_receive=play::network_combat_receiver([&]{return combat_session.get();},
-            [&](std::size_t actor,const NpcAiSend& action){
-                lan::LanNetCore::RemoteControllerUpdate target;
-                target.key=lan_actor_key(actor);target.target_token=lan_remote_play_tokens.token(target.key);
-                if(!target.target_token)throw std::runtime_error("nested remote combat action has no incarnation");
-                lan_gameplay_pump.queue_controller_fire(target,action);
-            });
+        const auto lan_queue_combat=[&](std::size_t actor,const NpcAiSend& action){
+            const auto target=play::capture_network_combat_target(*lan_net,lan_raw_remote_actors,actor);
+            lan_gameplay_pump.queue_controller_fire(target,action);
+        };
+        const auto lan_combat_receive=play::network_combat_receiver([&]{return combat_session.get();},lan_queue_combat);
         unsigned lan_message_frame=0;
         const auto lan_deliver_queued=[&](const lan::LanNetCore::RemoteHumanLifecycle& event,unsigned frame){
             switch(event.kind){
@@ -13837,7 +13835,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     play::deliver_network_local_inventory(actors,*lan_net,event.inventory_message,
                         lan_actor_of_key,[&]{return combat_session.get();});break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::combat_action:
-                    play::deliver_network_combat_action(actors,lan_remote_play_tokens,event.combat_action,
+                    play::deliver_network_local_combat_action(actors,*lan_net,event.combat_action,
                         lan_combat_receive,lan_actor_of_key);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::death: {
                     const auto delivered=play::deliver_network_local_death(actors,*lan_net,event.death,lan_actor_of_key);
@@ -14056,8 +14054,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         lan_actor_of_key,[&]{return combat_session.get();});break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::controller_update:
                     play::deliver_network_controller_update(actors,lan_remote_play_tokens,event.controller_update,
-                        lan_actor_of_key,[&]{return combat_session.get();},
-                        [&](const NpcAiSend& shot){lan_gameplay_pump.queue_controller_fire(event.controller_update,shot);});break;
+                        lan_actor_of_key,[&]{return combat_session.get();},lan_queue_combat);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::combat_action:lan_deliver_queued(event,frame);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::death:lan_deliver_queued(event,frame);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::typed_action:lan_deliver_queued(event,frame);break;

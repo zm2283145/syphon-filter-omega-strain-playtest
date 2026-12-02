@@ -5,6 +5,7 @@
 #include "agent_perks.hpp"
 #include "../net/network_message_queue.hpp"
 #include "../net/lan_transport.hpp"
+#include <algorithm>
 #include <bit>
 #include <array>
 #include <optional>
@@ -91,9 +92,9 @@ public:
     template<class Deliver> void submit(Event event,Deliver deliver){
         if(lan::queued_lifecycle_message(event))enqueue(std::move(event));else deliver(event);
     }
-    template<class Controller> void queue_controller_fire(const Controller& controller,const NpcAiSend& shot){
+    template<class Target> void queue_controller_fire(const Target& target,const NpcAiSend& shot){
         Event event;event.kind=Event::Kind::combat_action;
-        auto& a=event.combat_action;a.key=controller.key;a.target_token=controller.target_token;
+        auto& a=event.combat_action;a.key=target.key;a.target_token=target.target_token;a.human=target.target_object;
         a.action=shot.action;a.kind=shot.action_kind;a.transport=0;
         a.word_2c=shot.word_2c;a.word_30=shot.word_30;a.word_34=shot.word_34;
         a.byte_38=shot.byte_38;a.point=shot.point;a.power_50=shot.power_50;
@@ -171,18 +172,23 @@ bool filter_network_actor_message(const Event& event,Network& network,Mission* m
     const bool death=event.kind==Event::Kind::death;
     const bool inventory=event.kind==Event::Kind::inventory_message;
     const bool movement=event.kind==Event::Kind::move;
-    if(!basic&&!respawn&&!death&&!inventory&&!movement&&event.kind!=Event::Kind::typed_action)
+    const bool combat=event.kind==Event::Kind::combat_action;
+    if(!basic&&!respawn&&!death&&!inventory&&!movement&&!combat&&event.kind!=Event::Kind::typed_action)
         return filter_network_actor_message(event,network,mission,bindings);
-    decltype(event.basic_action.recipient) movement_target;
+    decltype(event.basic_action.recipient) raw_target;
     if(movement){
-        movement_target.key=event.move.key;movement_target.target_object=event.move.human;
-        movement_target.target_token=event.move.target_token;
+        raw_target.key=event.move.key;raw_target.target_object=event.move.human;
+        raw_target.target_token=event.move.target_token;
     }
-    const auto& target=movement?movement_target:inventory?event.inventory_message:basic?event.basic_action.recipient:
+    if(combat){
+        raw_target.key=event.combat_action.key;raw_target.target_object=event.combat_action.human;
+        raw_target.target_token=event.combat_action.target_token;
+    }
+    const auto& target=(movement||combat)?raw_target:inventory?event.inventory_message:basic?event.basic_action.recipient:
         respawn?event.respawn.recipient:death?event.death.recipient:event.typed_action.recipient;
-    const auto token=movement?event.move.target_token:inventory?event.inventory_message.target_token:basic?event.basic_action.target_token:
+    const auto token=combat?event.combat_action.target_token:movement?event.move.target_token:inventory?event.inventory_message.target_token:basic?event.basic_action.target_token:
         respawn?event.respawn.target_token:death?event.death.target_token:event.typed_action.target_token;
-    if(!token)return filter_network_actor_message(event,network,mission,bindings);
+    if(!token&&!combat)return filter_network_actor_message(event,network,mission,bindings);
     if(!network.queued_actor_admitted(target))return true;
     auto& memory=network.memory();
     if(memory.read(0x5721c8,1)&&!memory.read(0x5721c0,1))return false;
@@ -379,11 +385,24 @@ auto network_combat_receiver(Combat combat,Nested nested) {
     };
 }
 
-template<class World,class Bindings,class Message,class Combat,class Lookup>
-void deliver_network_combat_action(World& actors,const Bindings& bindings,const Message& message,Combat combat,Lookup lookup) {
-    if(!message.target_token||bindings.token(message.key)!=message.target_token)return;
-    const auto actor=lookup(message.key,false);
-    if(!actor||actors.destroyed(*actor)||!actors.traversed(*actor))return;
+template<class Network,class RawActors>
+auto capture_network_combat_target(Network& network,const RawActors& raw_actors,std::size_t actor){
+    const auto raw=std::find_if(raw_actors.begin(),raw_actors.end(),
+        [actor](const auto& entry){return entry.second==actor;});
+    if(raw==raw_actors.end())throw std::runtime_error("Queued remote combat action has no raw human");
+    typename Network::QueuedActorTarget target;
+    target.target_object=raw->first;target.key=network.memory().read(raw->first+0xc);
+    target.target_token=network.remote_human_token(target.key);
+    return target;
+}
+
+template<class World,class Network,class Message,class Combat,class Lookup>
+void deliver_network_local_combat_action(World& actors,Network& network,const Message& message,Combat combat,Lookup lookup) {
+    typename Network::QueuedActorTarget target;
+    target.target_object=message.human;target.key=message.key;target.target_token=message.target_token;
+    const auto key=network.queued_actor_native_key(target);if(!key)return;
+    const auto actor=lookup(*key,false,true,message.human);
+    if(!actor||actors.destroyed(*actor))return;
     NpcAiSend action;action.kind=NpcAiSend::Kind::action;action.transport=0;
     action.action=message.action;action.action_kind=message.kind;
     action.word_2c=message.word_2c;action.word_30=message.word_30;action.word_34=message.word_34;
@@ -441,7 +460,7 @@ void deliver_network_controller_aim(World& actors,const Bindings& bindings,const
 // Resolve target state here, not from the network replica before preceding deaths/respawns.
 template<class World,class Bindings,class Message,class Lookup,class Combat>
 void deliver_network_controller_update(World& actors,const Bindings& bindings,const Message& message,Lookup lookup,Combat combat,
-    const std::function<void(const NpcAiSend&)>& queue_fire={}){
+    const std::function<void(std::size_t,const NpcAiSend&)>& queue_fire={}){
     if(!message.target_token||bindings.token(message.key)!=message.target_token)return;
     const auto actor=lookup(message.key,false);auto* session=combat();
     if(!actor||!session||actors.destroyed(*actor)||!actors.traversed(*actor))return;
@@ -486,7 +505,7 @@ void deliver_network_controller_update(World& actors,const Bindings& bindings,co
     // Retail emits a recorded shot even when its target no longer resolves.
     if(message.fire){
         auto fire=object(0x3b,message.point_mode?-1:std::bit_cast<std::int32_t>(message.target));
-        fire.transport=0;if(queue_fire)queue_fire(fire);else send(fire);
+        fire.transport=0;if(queue_fire)queue_fire(*actor,fire);else send(fire);
     }
 }
 
