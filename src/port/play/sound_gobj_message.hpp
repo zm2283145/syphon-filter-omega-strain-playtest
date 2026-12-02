@@ -69,7 +69,9 @@ void route_player_music(Net* lan_net,const Remotes& lan_remotes,std::uint32_t ow
 inline constexpr std::uint8_t sound_gobj_message_flag=5;
 inline GameSoundMessage sound_gobj_message(GameSoundManager& sound,
     const PopulationSoundObject& record,std::uint32_t owner,bool play){
-    auto descriptor=sound.request(record.type,record.name,record.id,0);
+    // The owned constructors copy descriptor fields, then capture the actual
+    // instance argument. Do not resolve the population ID as another owner.
+    auto descriptor=sound.request(record.type,record.name,0,0);
     descriptor.subtitle_186=0;
     auto message=play?sound.owned_play(descriptor,owner):sound.owned_stop(descriptor,owner);
     message.flag_20=sound_gobj_message_flag;

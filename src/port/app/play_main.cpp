@@ -9933,13 +9933,14 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 // autostart object's stop). Their messages go out with 003c9420(msg, 004ffb50, 1): delivered at once.
                 {
                     SoundGobjHost sh;
-                    const auto send=[&game_sound,&hud_frame,&lan_net](const PopulationSoundObject& r,std::uint32_t owner,bool play){
+                    const auto send=[&game_sound,&hud_frame,&lan_net,&sound_host](const PopulationSoundObject& r,std::uint32_t owner,bool play){
                         // +60: 001ca010(+60, type, name, obj, 0) (owner +20 = obj, key +24 = obj +c, prio 0, +186 0).
                         std::cout<<"Sound object "<<r.id<<" "<<(r.name.empty()?"(no name)":r.name)<<" type "<<r.type<<": "
                                  <<(play?"play 0020f990":"stop 0020eba0")<<" -> 004ffb50 (owner "<<(owner?std::to_string(owner):"none")
                                  <<") at frame "<<hud_frame<<"\n";
-                        game_sound->deliver(sound_gobj_message(*game_sound,r,owner,play));
-                        if(lan_net)lan_net->send_sound_object(!play,r.type,r.name,owner);};
+                        const auto message=sound_gobj_message(*game_sound,r,owner,play);
+                        game_sound->deliver(message);
+                        broadcast_game_sound(lan_net,*sound_host,message,[](std::uint32_t id){return id;});};
                     sh.play=[send](const PopulationSoundObject& r,std::uint32_t owner){send(r,owner,true);};
                     sh.stop=[send](const PopulationSoundObject& r,std::uint32_t owner){send(r,owner,false);};
                     sh.local_player=[]{return true;};   // *004ffc0c: the solo player's controller is set
