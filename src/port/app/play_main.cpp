@@ -7620,8 +7620,8 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         std::unique_ptr<audio::Device> sound_device;
         std::uint32_t sound_player_id=0;
         std::function<std::uint32_t(std::uint32_t)> sound_object_of_key;
-        std::function<void(float)> start_personal_timer;
-        std::function<void(Word,float)> route_personal_timer;   // 00267860's three-way target classification
+        std::function<void(float,const std::string*)> start_personal_timer;
+        std::function<void(Word,float,const std::string*)> route_personal_timer;   // 00267860's three-way target classification
 #ifdef __vita__
         // Port-only (132vs1, research/VITA.md "Audio"): the level's mix on the app's sound pump (the audio core, pulled
         // by the output) as the play host's front end has it; gameSound reaches the host through the pump's lock.
@@ -11413,28 +11413,40 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             });
             // Checkpoint 132zf4 / A9: 00267860 starts +6ac for the local player, sends cNetLocalTimerMsg inner ID 19
             // to a remote player, and does nothing for a GOBJ without an active player network controller.
-            start_personal_timer=[t=timer_host.get(),&mission_clock_6dc](float seconds){
+            start_personal_timer=[&,t=timer_host.get()](float seconds,const std::string* key){
                 t->fields.clock_6dc=mission_clock_6dc;
                 const float end=seconds+t->fields.clock_6dc;
-                hud_timer_start(t->fields.timer_6ac,end,nullptr,*t);
+                std::optional<std::string> label;
+                if(key){
+                    const auto& loc=mission_host->objectives().inputs().localization;
+                    if(!loc)throw std::runtime_error("00267860: personal timer key without localization");
+                    if(const auto text=loc->resolve(*key))label=std::string(*text);
+                }
+                hud_timer_start(t->fields.timer_6ac,end,label?label->c_str():nullptr,*t);
                 std::cout<<"SetPersonalTimer at frame "<<t->frame<<": HUD timer +6ac "<<seconds<<" s, clock "<<mission_clock_6dc
                     <<" -> end "<<end<<" (00267860 -> 00244ee0"<<(t->fields.timer_6ac.value?"; drawn in GAMEGUI value_timer)\n":"; no timer widgets, nothing drawn)\n");
             };
-            route_personal_timer=[&](Word object,float seconds){
+            route_personal_timer=[&](Word object,float seconds,const std::string* label_key){
                 if(object==sound_player_id){
-                    start_personal_timer(seconds);
+                    start_personal_timer(seconds,label_key);
                     return;
                 }
                 if(lan_net)for(const auto& remote:lan_remotes)
                     if(!remote.gone&&remote.key&&remote.figure&&remote.figure->actor_id==object){
-                        lan_net->send_personal_timer(static_cast<std::uint16_t>(remote.peer),remote.key,seconds);
+                        std::int32_t label_index=-1;
+                        if(label_key){
+                            const auto& loc=mission_host->objectives().inputs().localization;
+                            if(!loc)throw std::runtime_error("00267860: remote personal timer key without localization");
+                            label_index=loc->lookup(*label_key);
+                        }
+                        lan_net->send_personal_timer(static_cast<std::uint16_t>(remote.peer),remote.key,seconds,label_index);
                         std::cout<<"LAN SetPersonalTimer routed to client "<<remote.peer<<" for actor "<<object
                             <<": "<<seconds<<" s\n";
                         return;
                     }
                 std::cout<<"SetPersonalTimer ignored for non-player GOBJ "<<object<<" (00267860: no active player controller)\n";
             };
-            mission_host->set_personal_timer([&](Word object,float seconds){route_personal_timer(object,seconds);});
+            mission_host->set_personal_timer([&](Word object,float seconds,const std::string* key){route_personal_timer(object,seconds,key);});
             // Checkpoint 132f6: with the loadout screen the level load runs only 003e20a0 (init::Init); 003e1a20's
             // init::ClientStartLevel / init::StartLevel wait for the state-0x12 done path after its Accept (00168bac).
             // Checkpoint 132ms6: a --loadout without the screen is that screen's Accept, so 003e1a20 runs after it
@@ -17149,7 +17161,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     if(const auto* r=first_remote()){
                         std::cout<<"PORT-ONLY --test-lan-personal-timer at frame "<<frame<<": game::SetPersonalTimer(actor "<<r->figure->actor_id
                             <<", "<<test_lan_personal_timer->second<<") through 00267860's target classification\n";
-                        route_personal_timer(static_cast<Word>(r->figure->actor_id),test_lan_personal_timer->second);
+                        route_personal_timer(static_cast<Word>(r->figure->actor_id),test_lan_personal_timer->second,nullptr);
                         test_lan_personal_timer.reset();
                     }
                 }

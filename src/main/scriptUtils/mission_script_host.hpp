@@ -1519,7 +1519,15 @@ public:
     // player receives cNetLocalTimerMsg, and an object without an active player network controller is a no-op.
     // The live hook classifies the GOBJ and performs that action; without it the call is deferred.
     void set_personal_timer(std::function<void(Word object, float seconds)> start) {
-        personal_timer_ = std::move(start);
+        if(!start){personal_timer_={};return;}
+        personal_timer_=[start=std::move(start)](Word object,float seconds,const std::string* key){
+            if(key)throw std::runtime_error("Labeled personal timer requires a label-aware host");
+            start(object,seconds);
+        };
+    }
+    // 00267810 additionally passes argument2's key unchanged to00267860.
+    void set_personal_timer(std::function<void(Word,float,const std::string*)> start){
+        personal_timer_=std::move(start);
     }
     // game::PlayXA(name) 0045ed80 -> 0045edb0(name, 0) and PlayXA(name, string) 0045ed40 -> 0045edb0(name,
     // argument 1's word) (registered by 004d7e20 at 0x004d7e68 / 0x004d7ea0): with *004ffc2c and its game
@@ -1690,7 +1698,7 @@ private:
     std::function<void(Word npc,Word box)> npc_interactable_send_;
     GameSoundManager* game_sound_{};
     std::function<void(float, const std::string*)> global_timer_;
-    std::function<void(Word, float)> personal_timer_;
+    std::function<void(Word, float, const std::string*)> personal_timer_;
     std::function<void(const std::string&, const std::optional<std::string>&)> play_xa_;
     std::function<void(const ChooseMenuCall&)> choose_menu_;
     std::function<bool(const std::string&)> agent_objective_complete_;
