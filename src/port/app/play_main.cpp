@@ -8147,7 +8147,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         // Checkpoint 132sx5: the cNetSpawnLightMsgs 00230660 queued to their object (003c9420 transport 0): object, f12, f13
         // (132ms8d: and whether the object is an actor, receiver 001b3b60).
         std::vector<std::tuple<Word,float,float,bool>> net_light_msgs;
-        std::vector<std::tuple<std::size_t,std::uint64_t,bool>> local_super_jump_msgs;
         bool npc_figures_added=false;   // the overlay textures follow a spawn
         std::vector<std::uint32_t> pathed_order;   // their record order (00133420 visits objects in registration order)
         std::optional<ZoneActivationMap> zone_map;std::optional<ZoneTracker> zone_tracker;std::vector<ZoneTracker> coop_zone_trackers;std::array<bool,3> coop_zone_own{};   // --mission-scripts: 001c24d0 / 0013db30; 132pt1: one tracker per CPU partner
@@ -10845,8 +10844,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     };
                     script_world->super_jump_queue=[&,script_actor](Word id,bool enabled){
                         const auto actor=script_actor(id);if(!actor)return false;
-                        local_super_jump_msgs.emplace_back(*actor,actors.incarnation(*actor),enabled);
-                        return true;
+                        actors.actor(*actor).queue_super_jump(enabled);return true;
                     };
                     script_world->remote_player_e4=[&](Word key)->std::optional<RootVector>{   // 134lt6
                         for(const auto& r:lan_remotes)if(!r.gone&&r.key==key&&r.figure)return actors.actor(r.figure->actor).position_e4();
@@ -19210,13 +19208,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 // 132ms8d: an actor's (CHECHNYA's photo flash on the player) goes to 001b3b60, which has no branch for
                 // the key and passes it to 003cea10 -> 003caca0 over the actor's +0x20 child list; what fills that list
                 // for actors is not traced (SCRIPT_HOSTING.md "Unhandled notifications"), so it is recorded.
-                if(!local_super_jump_msgs.empty()){
-                    const auto queued=std::move(local_super_jump_msgs);local_super_jump_msgs.clear();
-                    for(const auto& [actor,incarnation,enabled]:queued)
-                        if(actor<actors.size()&&!actors.destroyed(actor)&&actors.traversed(actor)&&
-                           actors.incarnation(actor)==incarnation)
-                            actors.actor(actor).receive_super_jump(enabled);
-                }
                 if(!net_light_msgs.empty()){
                     const auto queued=std::move(net_light_msgs);net_light_msgs.clear();
                     for(const auto& [object,outer,end,actor]:queued)

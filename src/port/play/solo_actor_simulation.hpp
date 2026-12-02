@@ -1381,6 +1381,7 @@ void set_byte_31b5(bool value);
     // 001b3b60: cEnableSuperJumpMsg writes human +31b1. Action 0x0f
     // subsequently latches physical edge slot 4 when this byte is set.
     bool super_jump_enabled() const;
+    void queue_super_jump(bool enabled);
     void receive_super_jump(bool enabled);
     bool super_jump_edge_requested() const;
 void set_killed_33a5(bool value);

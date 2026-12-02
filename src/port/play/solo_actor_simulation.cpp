@@ -459,7 +459,7 @@ struct SoloActorSimulation::Impl {
         SoloActorSimulation::ControllerMessageTarget controller_target;
         std::function<void()> ignition;
         SoloActorSimulation::WeaponVisChangeScriptFilter visibility_receiver;
-        enum class Kind {component,action,box,actor_hotbox,trigger,respawn,checkpoint,object_action,object_code,ai_notification,link,notify_checkpoint,death,carry_pickup,        turn_on_weapon_pickup,out_of_ammo,weapon_vis_change,running_jump,box_trigger,ignition,body_toss} kind{};
+        enum class Kind {component,action,box,actor_hotbox,trigger,respawn,checkpoint,object_action,object_code,ai_notification,link,notify_checkpoint,death,carry_pickup,        turn_on_weapon_pickup,out_of_ammo,weapon_vis_change,running_jump,box_trigger,ignition,body_toss,super_jump} kind{};
                 std::int32_t code{};                               // kind out_of_ammo: the item (+24); weapon_vis_change: the value (+24)
         std::size_t box{};std::uint8_t payload{};std::uint32_t word{};
         ActorJumpZoneMessage jump_zone;
@@ -474,7 +474,7 @@ struct SoloActorSimulation::Impl {
         SoloActorSimulation::CarryBodyResolver carry_body_resolver;
         std::uint64_t object{};                            // kind object_code (code = the CAS code); carry_pickup: the body (payload +28)
         ActorAiNotification notification;                 // kind ai_notification
-        bool enable{};                                     // kind link / body_toss
+        bool enable{};                                     // kind link / body_toss / super_jump
         HotboxType3Trigger box_trigger;                    // kind box_trigger
     };
     static bool controller_message(const QueuedMessage& m){
@@ -1949,11 +1949,12 @@ void SoloActorSimulation::Impl::deliver_queued_message(const QueuedMessage& m,st
     using K=QueuedMessage::Kind;
     if(filtering&&!joiner()&&(m.kind==K::action||m.kind==K::carry_pickup||
                    m.kind==K::running_jump||m.kind==K::object_action||
-                   m.kind==K::death||m.kind==K::ignition||m.kind==K::turn_on_weapon_pickup||m.kind==K::body_toss)){
+                   m.kind==K::death||m.kind==K::ignition||m.kind==K::turn_on_weapon_pickup||m.kind==K::body_toss||m.kind==K::super_jump)){
         const auto filter=queued_actor_action_filter;
         if(filter&&invoke_filter(filter))return;
         if(rebind())return;
     }
+    if(m.kind==K::super_jump){owner->receive_super_jump(m.enable);return;}
     if(m.kind==K::body_toss){
         if(remote_human_controller)return;
         if(player())owner->receive_player_body_toss(m.enable);
@@ -3729,6 +3730,10 @@ std::uint64_t SoloActorSimulation::controller_handle() const{return impl_->contr
 bool SoloActorSimulation::player_controller() const{return impl_->player();}
 void SoloActorSimulation::queue_body_toss(bool active){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::body_toss;m.enable=active;
+    impl_->queue.push_back(std::move(m));
+}
+void SoloActorSimulation::queue_super_jump(bool enabled){
+    Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::super_jump;m.enable=enabled;
     impl_->queue.push_back(std::move(m));
 }
 void SoloActorSimulation::receive_player_body_toss(bool active){
