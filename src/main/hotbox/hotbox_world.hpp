@@ -258,8 +258,9 @@ std::vector<HotboxTrackerEvent> update_hotbox_tracker(HotboxWorld& world, Hotbox
                                                       bool count_occupancy = true);
 
 // The event a box sends to the actor (class 004ee698, transport 0): +0x24
-// payload, +0x28 code (the box type), +0x2c word, event byte +0x20 = 8,
-// +0x1c = 0x40.
+// payload, +0x28 code (the box type), +0x2c word. Types 9/15/16 use
+// owner-only kind 8 and flags 0x40; 8/12/13/14/18 use local+broadcast kind 5.
+// Broadcast flags are 0, except type 13 enter uses 0x40.
 struct HotboxActorEvent {
     std::uint32_t code{};
     std::uint8_t payload{};

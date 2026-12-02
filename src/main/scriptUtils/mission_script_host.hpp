@@ -1053,6 +1053,8 @@ public:
         bool remote_player{};
         bool component{};
     };
+    RetainedActorReceiver capture_actor_hotbox_target(Word actor) const;
+    bool deliver_actor_hotbox(const RetainedActorReceiver& actor, Word action);
     // The resolver follows the retained native address on every script pass.
     // Its owner and class metadata must refer to that address's current lifetime.
     bool deliver_actor_message_retained(std::string type,

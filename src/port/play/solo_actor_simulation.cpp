@@ -525,6 +525,7 @@ struct SoloActorSimulation::Impl {
     SoloActorSimulation::TriggerNetworkRoute trigger_network_route;
     SoloActorSimulation::RemoteHotboxScriptFilter remote_hotbox_filter;
     SoloActorSimulation::RemoteHotboxActorSink remote_actor_sink;
+    std::function<void(const HotboxActorEvent&)> actor_hotbox_network_sink;
     SoloActorSimulation::RemoteTriggerSink remote_trigger_sink;
     SoloActorSimulation::HotboxTriggerSink box_trigger_network_sink;   // 133lt4 (batch2)
     std::function<void()> notify_network_sink;                          // 133lt4 (batch2)
@@ -1991,11 +1992,12 @@ void SoloActorSimulation::Impl::deliver_queued(){
             }
             if(const auto e=receive_hotbox_event(hotbox_world,m.box,m.payload)){
                 if(m.who){
-                    // 133lt4: the event to a remote occupant (event byte 8: 003c9420 sends it to the owner).
+                    // The adapter routes kind 5 locally and to all peers, kind 8 only to the owner.
                     if(!remote_actor_sink)throw std::runtime_error("unhosted(0x00172400): a remote occupant's actor event without the remote actor sink");
                     remote_actor_sink(*m.who,*e);
                     continue;
                 }
+                if(network_game&&actor_hotbox_network_sink)actor_hotbox_network_sink(*e);
                 QueuedMessage a;a.kind=K::actor_hotbox;a.code=static_cast<std::int32_t>(e->code);a.payload=e->payload;a.word=e->word_2c;
                 queue.push_back(a);                        // transport 0: the next pump delivers it
             }
@@ -4058,6 +4060,7 @@ void SoloActorSimulation::set_hotbox_network_sink(HotboxNetworkSink sink){impl_-
 void SoloActorSimulation::set_trigger_network_route(TriggerNetworkRoute route){impl_->trigger_network_route=std::move(route);}
 void SoloActorSimulation::set_remote_hotbox_script_filter(RemoteHotboxScriptFilter filter){impl_->remote_hotbox_filter=std::move(filter);}
 void SoloActorSimulation::set_remote_hotbox_actor_sink(RemoteHotboxActorSink sink){impl_->remote_actor_sink=std::move(sink);}
+void SoloActorSimulation::set_actor_hotbox_network_sink(std::function<void(const HotboxActorEvent&)> sink){impl_->actor_hotbox_network_sink=std::move(sink);}
 void SoloActorSimulation::set_remote_trigger_sink(RemoteTriggerSink sink){impl_->remote_trigger_sink=std::move(sink);}
 void SoloActorSimulation::set_box_trigger_network_sink(std::function<void(const HotboxType3Trigger&)> sink){impl_->box_trigger_network_sink=std::move(sink);}
 void SoloActorSimulation::set_notify_checkpoint_network_sink(std::function<void()> sink){impl_->notify_network_sink=std::move(sink);}

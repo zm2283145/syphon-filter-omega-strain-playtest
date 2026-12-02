@@ -896,6 +896,10 @@ bool MissionScriptHost::deliver_hotbox(Word box, Word action, std::optional<Word
 
 bool MissionScriptHost::deliver_actor_hotbox(Word actor, Word action) {
     if (!started_) throw std::runtime_error("HotboxMsg before the mission scripts started");
+    return deliver_actor_hotbox(capture_actor_hotbox_target(actor),action);
+}
+
+MissionScriptHost::RetainedActorReceiver MissionScriptHost::capture_actor_hotbox_target(Word actor) const {
     for(const auto& [remote,figure]:remote_player_figures_)
         if(figure==actor){actor=remote;break;}
     const auto [label,receiver]=objects_.receiver(actor);
@@ -903,10 +907,15 @@ bool MissionScriptHost::deliver_actor_hotbox(Word actor, Word action) {
         throw std::runtime_error("HotboxMsg to a non-actor record: "+std::to_string(actor));
     const auto who=objects_.objects.resolve(actor | 0x80000000U);
     const bool remote=receiver.type=="GameGobjController";
-    const StageScope scope(stage_,"HotboxMsg "+std::to_string(action)+" -> actor "+std::to_string(actor));
+    return {who,remote,true};
+}
+
+bool MissionScriptHost::deliver_actor_hotbox(const RetainedActorReceiver& actor, Word action) {
+    if (!started_) throw std::runtime_error("HotboxMsg before the mission scripts started");
+    const StageScope scope(stage_,"HotboxMsg "+std::to_string(action)+" -> actor "+std::to_string(actor.owner.id));
     return context_.deliver_resolved([&]{
-        return objects_.actor_receiver(who,remote,true);
-    },make_hotbox_message(action,who));
+        return objects_.actor_receiver(actor.owner,actor.remote_player,true);
+    },make_hotbox_message(action,actor.owner));
 }
 
 bool MissionScriptHost::deliver_trigger(Word id, Word action, std::optional<Word> who, Word data) {

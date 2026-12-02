@@ -1145,7 +1145,7 @@ public:
     // 00170200 on the host: a remote occupant's HotboxMsg (its LAN key as +30) queued to the box with transport 0,
     // and +98 updated at once for actions 0 / 2. Its pump step offers it to the remote script filter (Who = the
     // occupant), then the native receiver: 00171880's trigger (action 3) goes to the remote trigger sink and the
-    // event 00172400 / 00171ed0 send the occupant (event byte 8: to its owner) to the remote actor sink.
+    // event 00172400 / 00171ed0 send the occupant to the remote actor sink (kind 5 or 8 by box type).
     void queue_remote_hotbox(std::size_t box,std::uint8_t action,std::uint32_t who);
     // 00170200 on a joiner: the host's event for this console's occupant (+4 the local player's key) queued to the
     // player with transport 0: the actor's hotbox event (00177380 / 001a92a0), as a local box would send it.
@@ -1154,6 +1154,8 @@ public:
     void set_remote_hotbox_script_filter(RemoteHotboxScriptFilter filter);
     using RemoteHotboxActorSink=std::function<void(std::uint32_t who,const HotboxActorEvent&)>;
     void set_remote_hotbox_actor_sink(RemoteHotboxActorSink sink);
+    // Generated local actor messages only; received queue_actor_hotbox messages never echo.
+    void set_actor_hotbox_network_sink(std::function<void(const HotboxActorEvent&)> sink);
     using RemoteTriggerSink=std::function<void(std::uint32_t who,const HotboxTrigger&)>;
     void set_remote_trigger_sink(RemoteTriggerSink sink);
     // 133lt4 (batch2): the kind-5 network copies in a network game: 00172598's GOBJTriggerEventMsg to a type-3 box's

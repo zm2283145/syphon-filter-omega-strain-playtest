@@ -4,6 +4,7 @@
 #include "../play/combat_play.hpp"
 #include "agent_perks.hpp"
 #include "../net/network_message_queue.hpp"
+#include "../net/lan_transport.hpp"
 #include <bit>
 #include <array>
 #include <optional>
@@ -30,6 +31,35 @@ void queue_script_remote_player_message(World& actors,Lookup lookup,std::uint32_
     auto* slot=lookup(key);
     if(!key||!slot||slot->gone||slot->key!=key||!slot->figure||actors.destroyed(slot->figure->actor))return;
     queue(actors.actor(slot->figure->actor));
+}
+
+// 00172400/00171ed0 -> 003c9420: kind 5 broadcasts and queues locally;
+// kind 8 goes only to the owner. Receiving an actor copy does not re-emit it.
+template<class Actor,class World,class Net,class Lookup,class Owner>
+void bind_hotbox_actor_network(Actor& actor,World& actors,Net& net,Lookup lookup,Owner owner){
+    const auto owner_only=[](const HotboxActorEvent& e){return e.code==9||e.code==15||e.code==16;};
+    const auto flags=[owner_only](const HotboxActorEvent& e){
+        return owner_only(e)||(e.code==13&&e.payload==0)?0x40U:0U;
+    };
+    actor.set_actor_hotbox_network_sink([&net,owner_only,flags](const HotboxActorEvent& e){
+        if(owner_only(e))return;
+        const auto who=net.local_player_key();
+        net.send_hotbox_message(who,e.payload,e.code,e.word_2c,who,lan::kLanAll,flags(e));
+    });
+    actor.set_remote_hotbox_actor_sink([&actors,&net,lookup,owner,owner_only,flags](std::uint32_t who,const HotboxActorEvent& e){
+        const bool only=owner_only(e);
+        net.send_hotbox_message(who,e.payload,e.code,e.word_2c,who,only?owner(who):lan::kLanAll,flags(e));
+        if(!only)queue_script_remote_player_message(actors,lookup,who,[&](auto& target){target.queue_actor_hotbox(e);});
+    });
+}
+
+template<class Actor,class World,class Lookup>
+bool queue_received_hotbox_actor(Actor& local,World& actors,Lookup lookup,std::uint32_t local_key,
+                                 std::uint32_t target,const HotboxActorEvent& event){
+    if(target==local_key){local.queue_actor_hotbox(event);return true;}
+    bool queued=false;
+    queue_script_remote_player_message(actors,lookup,target,[&](auto& actor){actor.queue_actor_hotbox(event);queued=true;});
+    return queued;
 }
 
 template<class World,class Lookup,class Mission>

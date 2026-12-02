@@ -1234,7 +1234,7 @@ public:
     // the hotbox 00172ae0, the GameGOBJ 0021add0), the players' their LAN keys.
     //  - cHotboxMsg (00170160, 0x18 bytes, type 0x004ee6a0): +8 the action (+24), +c the code (+28), +10 the value
     //    (+2c), +14 the occupant's +c key (+30). recipient: nullopt = the session host (003fb020's kind-2 branch,
-    //    002ebba0) for a joiner's box event; a player's owner (kind 8) for the host's event to a remote occupant.
+    //    002ebba0) for a joiner's box event; a player's owner for kind-8 actor events, kLanAll for kind 5.
     //    Receive 00170200 (hotbox_7.c): the box or player of +4 and the occupant of +14.
     struct RemoteHotbox {
         std::uint16_t origin{};

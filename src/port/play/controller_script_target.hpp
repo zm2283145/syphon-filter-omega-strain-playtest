@@ -15,4 +15,13 @@ void bind_controller_script_target(Controller& controller, MissionScriptHost& ho
             [&host,target,remote_player]{return host.deliver_controller_base_message(target,remote_player);}};
     });
 }
+
+template<class Actor,class Controller>
+void bind_actor_script_target(Actor& actor,Controller& controller,MissionScriptHost& host,Word key,bool remote_player){
+    bind_controller_script_target(controller,host,key,remote_player);
+    const auto target=host.capture_actor_hotbox_target(key);
+    actor.set_actor_hotbox_filter([&host,target](const auto& event){
+        return host.deliver_actor_hotbox(target,event.payload);
+    });
+}
 }

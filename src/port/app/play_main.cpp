@@ -13954,7 +13954,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 // Reinstall after an appearance rebuild/rejoin: CAS tokens and queued completion triggers
                 // must reach the same native pairing as this console's player, using the live network identity.
                 const auto remote_key=h.key;
-                if(mission_host)play::bind_controller_script_target(*f.ai,*mission_host,remote_key,true);
+                if(mission_host)play::bind_actor_script_target(remote,*f.ai,*mission_host,remote_key,true);
                 remote.set_native_trigger_receiver([&,remote_key](const HotboxTrigger& t){
                     return lan_native_trigger&&lan_native_trigger(remote_key,t);
                 });
@@ -14223,11 +14223,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 std::cout<<"LAN (133lt4): HotboxMsg "<<int(payload)<<" -> box "<<id<<" with Who = player 0x"<<std::hex<<who<<std::dec
                          <<(taken?": script handler":": no script handler (native receiver)")<<"\n";
                 return taken;});
-            // 00172400 / 00171ed0 to a remote occupant: event byte 8, 003c9420 sends it to the occupant's owner.
-            sim.set_remote_hotbox_actor_sink([&](std::uint32_t who,const HotboxActorEvent& e){
-                lan_net->send_hotbox_message(who,e.payload,e.code,e.word_2c,who,lan_owner_of(who),0x40);
-                std::cout<<"LAN (133lt4): hotbox event code "<<e.code<<" payload "<<int(e.payload)<<" sent to player 0x"<<std::hex<<who<<std::dec
-                         <<"'s owner (event byte 8)\n";});
+            play::bind_hotbox_actor_network(sim,actors,*lan_net,lan_remote_of,lan_owner_of);
             sim.set_remote_trigger_sink([&](std::uint32_t who,const HotboxTrigger& t){lan_deliver_remote_trigger(who,t,lan_world_frame);});
             // 133lt4 (batch2): the kind-5 copies to every client.
             sim.set_box_trigger_network_sink([&](const HotboxType3Trigger& t){
@@ -14267,10 +14263,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             for(const auto& r:lan_net->take_remote_hotboxes()){
                 std::cout<<"LAN (133lt4): 00170200 HotboxMsg "<<int(r.action)<<" (code "<<r.code<<", +2c "<<r.value<<") to 0x"<<std::hex<<r.target_key
                          <<" occupant 0x"<<r.who_key<<std::dec<<" from client "<<r.origin<<" at frame "<<frame;
-                if(r.target_key==local_key){
-                    // The host's event for this console's occupant: queued to the player (transport 0).
-                    sim.queue_actor_hotbox({r.code,r.action,r.value});
-                    std::cout<<": queued to the local player\n";
+                if(play::queue_received_hotbox_actor(sim,actors,lan_remote_of,local_key,r.target_key,{r.code,r.action,r.value})){
+                    std::cout<<": queued to the player actor\n";
                     continue;
                 }
                 const auto b=sim.hotboxes().find(r.target_key);
