@@ -1045,6 +1045,16 @@ public:
     // Resolve current target identity and controller projection on each script pass.
     bool deliver_actor_message_resolved(std::string type,
         const std::function<std::pair<Word,bool>()>& projection, std::optional<std::int32_t> timer_value = std::nullopt);
+    struct ActorMessageReceiver {
+        Word network_key{};
+        bool component{};
+        std::optional<RuntimeObjectHandle> retained_owner;
+        bool remote_player{};
+    };
+    // Choose the current lifetime of a retained native address on each pass.
+    bool deliver_actor_message_projected(std::string type,
+        const std::function<ActorMessageReceiver()>& projection,
+        std::optional<std::int32_t> timer_value = std::nullopt);
     // Controller-targeted CAS events inherit Message. Unlike actor projection,
     // 0012ecf0 returns this exact controller on both interpreter passes.
     // A destroyed/replaced target is discarded by the queue lifetime gate.

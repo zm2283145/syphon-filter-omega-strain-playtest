@@ -53,6 +53,7 @@
 #include "hud_update.hpp"
 #include "network_personal_timer.hpp"
 #include "network_ui_receivers.hpp"
+#include "network_raw_script_filter.hpp"
 #include "profile_awards.hpp"
 #include "loading_screen_host.hpp"
 #include "host_window.hpp"
@@ -17179,11 +17180,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             lan_load_transaction([&]{
             lan::LanNetCore::WorldMessageFilter filter;
             if(mission_host)filter=[&](std::uint32_t block,std::uint32_t){
-                return mission_host->deliver_actor_message_resolved("Message",[&,block]{
-                    auto& memory=lan_net->memory();
-                    const bool component=lan_net->call(memory,memory.read(memory.read(block)+0x14),{block})!=block;
-                    return std::pair{lan_net->is_local_player_object(block)?mission_host->objects().player:memory.read(block+0xc),component};
-                });
+                return play::filter_raw_network_message(*lan_net,*mission_host,retained_remote_scripts,block);
             };
             const auto generator_delivery=[&](const lan::LanNetCore::GeneratorNotice& notice){
                 if(!generator_world)throw std::runtime_error("Generator notice without generator world");

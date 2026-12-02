@@ -1560,6 +1560,14 @@ bool MissionScriptHost::deliver_actor_message_retained(std::string type,
 }
 bool MissionScriptHost::deliver_actor_message_resolved(std::string type,
     const std::function<std::pair<Word,bool>()>& projection, std::optional<std::int32_t> timer_value) {
+    if(!projection)throw std::runtime_error("Actor Message without its script projection service");
+    return deliver_actor_message_projected(std::move(type),[&]{
+        const auto [key,component]=projection();
+        return ActorMessageReceiver{key,component,std::nullopt,false};
+    },timer_value);
+}
+bool MissionScriptHost::deliver_actor_message_projected(std::string type,
+    const std::function<ActorMessageReceiver()>& projection, std::optional<std::int32_t> timer_value) {
     if(type!="Message"&&type!="RespawnMsg"&&type!="AddCheckpointMsg"&&!(type=="TimerExpiredMsg"&&timer_value))throw std::runtime_error("Unsupported queued actor script message type");
     if (!started_) throw std::runtime_error("Actor Message before the mission scripts started");
     if (!projection) throw std::runtime_error("Actor Message without its script projection service");
@@ -1567,7 +1575,11 @@ bool MissionScriptHost::deliver_actor_message_resolved(std::string type,
     ScriptContext::Message message{type,{}};
     if(type=="TimerExpiredMsg")message.getters.emplace("IsPersonal",Value(Word{*timer_value!=0?1U:0U}));
     return context_.deliver_resolved([&] {
-        const auto [network_key,has_component]=projection();
+        const auto target=projection();
+        if(target.retained_owner)
+            return objects_.actor_receiver(*target.retained_owner,target.remote_player,target.component);
+        const auto network_key=target.network_key;
+        const auto has_component=target.component;
         Word id = network_key;
         const auto spawned = std::find_if(spawned_plus_c_.begin(), spawned_plus_c_.end(),
                                          [&](const auto& entry) { return entry.second == network_key; });
