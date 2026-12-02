@@ -778,6 +778,9 @@ std::uint32_t object_registry_value_allocator_0040d2d0(std::uint32_t map);
 // 003ea630(this): the aim base: 003cb4b0(this, 0x0055a840), +0 = 0x004e06c0, +0x20..+0x30 = 0 but +0x2c = -1, byte
 // +0x34 = 0. Returns this.
 std::uint32_t aim_base_construct_003ea630(LevelLoadMemory& m, std::uint32_t self);
+// Detach the owner backlink before retiring the receiver; signed-low16 mode controls deletion.
+std::uint32_t aim_base_destroy_003ea5b0(LevelLoadMemory& m, LevelLoadHost& host,
+                                       std::uint32_t self, std::uint32_t mode);
 // 00230240(this): the AI aim component's constructor (003ea630, the base), +0 = 0x004dba20, the skill +0x38 = 1.0f,
 // +0x3c = -1, +0x40 = 0. Returns this.
 std::uint32_t aim_component_construct_00230240(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);

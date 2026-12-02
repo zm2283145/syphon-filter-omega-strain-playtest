@@ -3735,6 +3735,19 @@ std::uint32_t aim_base_construct_003ea630(LevelLoadMemory& m, std::uint32_t self
     return self;
 }
 
+std::uint32_t aim_base_destroy_003ea5b0(LevelLoadMemory& m, LevelLoadHost& host,
+                                       std::uint32_t self, std::uint32_t mode) {
+    if (!self) return self;
+    w32(m, self, 0x4e06c0);
+    if (const auto owner = r32(m, self + 0x30)) {
+        w32(m, owner + 0x58, 0);
+        w32(m, self + 0x30, 0);
+    }
+    host.call(m, 0x3cb330, {self, 0});
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
+    return self;
+}
+
 std::uint32_t aim_component_construct_00230240(LevelLoadMemory& m, LevelLoadHost&, std::uint32_t self) {
     aim_base_construct_003ea630(m, self);
     w32(m, self, 0x4dba20);

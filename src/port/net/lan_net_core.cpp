@@ -113,6 +113,8 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4df640 + 8, 4, 0x36e600);
     m.write(0x4df640 + 0x4c, 4, 0x36f210);
     m.write(0x4df640 + 0x54, 4, 0x36f110);
+    m.write(0x4e06c0 + 8, 4, 0x3ea5b0);
+    m.write(0x4e06c0 + 0x8c, 4, 0x3ccf20);
     m.write(0x4df6a0 + 8, 4, 0x36fc80);
     m.write(0x4df6a0 + 0xc, 4, 0x131c10);
     m.write(0x4df6a0 + 0x44, 4, 0x36f190);
@@ -6652,6 +6654,9 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x36f920: { Frame f(sp_, 0xa0); xform_node_set_matrix_0036f920(m, *this, arg(0), arg(1)); return 0; }
     case 0x36ecf0: { Frame f(sp_, 0x20); xform_node_refresh_0036ecf0(m, arg(0)); return 0; }
     case 0x3cb330: { Frame f(sp_, 0x60); return object_base_destroy_003cb330(m, *this, arg(0), arg(1)); }
+    case 0x3ea630: { Frame f(sp_, 0x30); return aim_base_construct_003ea630(m, arg(0)); }
+    case 0x3ea5b0: { Frame f(sp_, 0x30); return aim_base_destroy_003ea5b0(m, *this, arg(0), arg(1)); }
+    case 0x3ccf20: m.write(arg(0) + 0x30, 4, arg(1)); return 0;
     case 0x3cb4f0: { Frame f(sp_, 0x10); object_delete_callback_003cb4f0(m, *this, arg(0)); return 0; }
     case 0x139060: return pointer_list_temporary_node_00139060(arg(0));
     case 0x139070: return pointer_list_construct_00139070(m, arg(0));
