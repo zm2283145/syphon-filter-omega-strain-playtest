@@ -23,6 +23,8 @@ struct SoundGobjHost {
     std::function<void(const PopulationSoundObject& record, std::uint32_t owner)> stop;
     // *004ffc0c != 0 (the local player), read by the stop paths of the objects that do not own their sounds.
     std::function<bool()> local_player;
+    // 00212ee0: allocate/bind the +18 holder, including an empty name, before deactivation.
+    std::function<void(std::uint32_t key, const std::string& name)> bind_script;
 };
 
 struct SoundGobjState {
@@ -38,7 +40,7 @@ public:
     // The messages 00212c80 tells apart (003c9c20 against the type words).
     enum class Message { trigger_4f5440, enable_55d4b8, disable_55d498, other };
 
-    // 00212ee0 per record in population order: a script name throws (003d9d30 is not hosted); virtual +60(1)
+    // 00212ee0 per record in population order: named scripts require the holder-binding host; virtual +60(1)
     // (the deactivation below: an autostart object sends its stop, +2d = 0); +1f0 = 0.
     SoundGobjWorld(const std::vector<PopulationSoundObject>& records, SoundGobjHost host);
 

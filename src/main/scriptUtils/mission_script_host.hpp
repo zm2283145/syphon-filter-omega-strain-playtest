@@ -1021,6 +1021,8 @@ public:
     // are bound by the constructor (the population load 0013579c precedes
     // 003e20a0); a generator's spawn when it is created.
     void bind_entity_script(Word npc, const std::string& name);
+    // 00212ee0 creates the SND object's fresh holder before its virtual +60(1).
+    void bind_sound_script(Word object, const std::string& name);
     // 003cce30 -> 002300d0: a new NPC controller gets fresh script variables.
     void reattach_npc_script(Word npc);
     bool init_run() const { return init_run_; }

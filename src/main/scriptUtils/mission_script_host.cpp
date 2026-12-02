@@ -569,6 +569,14 @@ void MissionScriptHost::bind_entity_script(Word npc, const std::string& name) {
     holder.words.assign(count.value_or(0), Value(Word{0}));
 }
 
+void MissionScriptHost::bind_sound_script(Word object, const std::string& name) {
+    if (objects_.receiver(object).first != "sound")
+        throw std::runtime_error("Sound script binding to a non-SND record: " + std::to_string(object));
+    entities_.holders[object] = {};
+    gob_entities_.insert(object);
+    bind_entity_script(object, name);
+}
+
 void MissionScriptHost::reattach_npc_script(Word npc) {
     const auto found=entities_.holders.find(npc);
     if(found==entities_.holders.end())return; // actor has no script link

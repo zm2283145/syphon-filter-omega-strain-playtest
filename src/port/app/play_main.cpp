@@ -9934,6 +9934,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     sh.play=[send](const PopulationSoundObject& r,std::uint32_t owner){send(r,owner,true);};
                     sh.stop=[send](const PopulationSoundObject& r,std::uint32_t owner){send(r,owner,false);};
                     sh.local_player=[]{return true;};   // *004ffc0c: the solo player's controller is set
+                    sh.bind_script=[&mission_host](Word id,const std::string& name){mission_host->bind_sound_script(id,name);};
                     sound_world.emplace(population.sound_objects,std::move(sh));
                     std::size_t autostart=0,owned=0;
                     for(const auto& r:population.sound_objects){autostart+=r.autostart();owned+=r.owned_1f2!=0;}

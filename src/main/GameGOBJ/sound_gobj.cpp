@@ -13,8 +13,9 @@ SoundGobjWorld::SoundGobjWorld(const std::vector<PopulationSoundObject>& records
         // 0040c9d0 registers the object under +c; a second record of a key would shadow the first.
         if (!index_.emplace(r.id, i).second) throw std::runtime_error("SoundGOBJ: duplicate key " + std::to_string(r.id) + " (0040c9d0)");
         // 00213034..002130d8: every record gets the +18 script holder {0, 0, -1}; 003d9d30(holder, name) binds a
-        // non-empty name (001294f8) to a script (003e15b0 / 003d9da0), which is not hosted.
-        if (!r.script.empty())
+        // non-empty name (001294f8) to a script (003e15b0 / 003d9da0) through the interpreter host.
+        if (host_.bind_script) host_.bind_script(r.id, r.script);
+        else if (!r.script.empty())
             throw std::runtime_error("SoundGOBJ " + std::to_string(r.id) + ": the script '" + r.script + "' (003d9d30) is not hosted");
         auto& s = states_[i];
         s.autostart_1f1 = r.autostart() ? 1 : 0;   // 001c3490..001c3498: (flag ^ 1) != 0, stored at 00213468
