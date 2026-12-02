@@ -188,6 +188,8 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x588040, 4, 33); // cActivateBodyTossMsg, 004d8c60.
     m.write(0x4f7dc8, 4, 16);
     m.write(0x4f8588, 4, 19);
+    m.write(0x4f8580,4,0x4a8480); // original cNetLocalTimerMsg type identity
+    m.copy(0x4a8480,"cNetLocalTimerMsg");
     m.write(0x4ea0a0, 4, 0);
     m.write(0x4ee938, 4, 1);  // 004c6a80: cHumanSeenMsg, generic inner ID 1.
     m.write(0x506218, 4, 23); // 004d2800: cBeamMsg out descriptor.
@@ -5559,7 +5561,10 @@ void LanNetCore::set_local_player(const std::array<float, 3>& position, const st
     const auto p = kLocalPlayer;
     const auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
     m.write(p, 4, 0x4da690);
-    if(!local_set_)pointer_list_construct_00139070(m,p+0x20);
+    if(!local_set_){
+        m.write(p+4,4,0xbebaafdeU); // 003cb4b0: local mirror must participate in native queue lifetime checks
+        pointer_list_construct_00139070(m,p+0x20);
+    }
     // 134lt16: +c is the full id (the client + 1 in the top byte), as the original player's (the joiner's 0x2000001):
     // 0015a440 / 00157800 / 003c9420 derive the client from it.
     m.write(p + 0xc, 4, local_player_key());
@@ -7355,7 +7360,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
             m.read(arg(0)) == 0x4e01e0 || m.read(arg(0)) == 0x4de4d0 ||
             m.read(arg(0)) == 0x4db5e0 || m.read(arg(0)) == 0x4d9300 ||
             m.read(arg(0)) == 0x4db620 || m.read(arg(0)) == 0x4db640 || m.read(arg(0)) == 0x4db660 ||
-            m.read(arg(0)) == 0x4e0ea0) {
+            m.read(arg(0)) == 0x4e0ea0 || m.read(arg(0)) == 0x4dcb90) {
             if (m.read(arg(0)) == 0x4d9300 || m.read(arg(0)) == 0x4e0ea0) {
                 const auto key = m.read(arg(1) + 0xc);
                 if (!npc_blocks_.contains(key) || npc_blocks_.at(key) != arg(1))
@@ -8008,6 +8013,9 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x15ac10: { Frame f(sp_); return switch_controllers_message_destroy_0015ac10(m, *this, arg(0), arg(1)); }
     case 0x15b470: { Frame f(sp_); return switch_controllers_message_clone_0015b470(m, *this, arg(0)); }
     case 0x1b3b60: {
+        // Timer class falls through human and GOBJ handlers to container children.
+        if(m.read(m.read(arg(1)+4))==m.read(0x4f8580))
+            return call(m,0x3caca0,{arg(0),arg(1)});
         if (m.read(arg(1)) != 0x4d9300 && m.read(arg(1)) != 0x4e0ea0)
             unhosted(address, "an unsupported human message-handler branch");
         return npc_notice_001b3b60(arg(0), arg(1));
@@ -8844,6 +8852,11 @@ void LanNetCore::player_network_001b53d0() {
 // (001a92a0's network branch: the stale check here, the rest in the play). The clone is released either way.
 std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32_t entry) {
     const auto clone = m.read(entry + 4), target = m.read(entry + 8);
+    if(m.read(clone)==0x4dcb90){
+        try{pending_npc_notices_.push_back({clone,target,m.read(target+0xc),reserve_actor_message_order(),0});}
+        catch(...){release_queued_message(clone);throw;}
+        return 0;
+    }
     if(m.read(clone)==0x4de510){
         try {
             RemoteNetPath path;
