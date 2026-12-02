@@ -170,11 +170,17 @@ bool filter_network_actor_message(const Event& event,Network& network,Mission* m
     const bool respawn=event.kind==Event::Kind::respawn;
     const bool death=event.kind==Event::Kind::death;
     const bool inventory=event.kind==Event::Kind::inventory_message;
-    if(!basic&&!respawn&&!death&&!inventory&&event.kind!=Event::Kind::typed_action)
+    const bool movement=event.kind==Event::Kind::move;
+    if(!basic&&!respawn&&!death&&!inventory&&!movement&&event.kind!=Event::Kind::typed_action)
         return filter_network_actor_message(event,network,mission,bindings);
-    const auto& target=inventory?event.inventory_message:basic?event.basic_action.recipient:
+    decltype(event.basic_action.recipient) movement_target;
+    if(movement){
+        movement_target.key=event.move.key;movement_target.target_object=event.move.human;
+        movement_target.target_token=event.move.target_token;
+    }
+    const auto& target=movement?movement_target:inventory?event.inventory_message:basic?event.basic_action.recipient:
         respawn?event.respawn.recipient:death?event.death.recipient:event.typed_action.recipient;
-    const auto token=inventory?event.inventory_message.target_token:basic?event.basic_action.target_token:
+    const auto token=movement?event.move.target_token:inventory?event.inventory_message.target_token:basic?event.basic_action.target_token:
         respawn?event.respawn.target_token:death?event.death.target_token:event.typed_action.target_token;
     if(!token)return filter_network_actor_message(event,network,mission,bindings);
     if(!network.queued_actor_admitted(target))return true;

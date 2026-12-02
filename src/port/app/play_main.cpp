@@ -7493,7 +7493,7 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         // LAN remote figures skip AI think; 002d83c0 drives their actions. One per other console,
         // in peer order, with the human key created by 002c6b70 (132ln5f/h).
         struct LanRemote{NpcFigure* figure=nullptr;std::uint32_t peer=0,key=0;bool gone=false;
-            std::optional<std::array<float,3>> last;unsigned shots=0;std::uint32_t los_3580=0;
+            unsigned shots=0;
             std::optional<std::uint32_t> anim_bits;   // 132ln5h4: the last applied animation fields (for the log)
             std::optional<omega::AgentPacking> dressed;   // 132ln5h6: the agent packing its figure wears
             // 132ln5h8: what its figure's constructor fixed (001b3460 / 00385d40 / 003913d0 / 0038e100): the skeleton, shape
@@ -7501,6 +7501,7 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
             std::string fixed_skeleton,fixed_preset,fixed_hard;std::uint8_t fixed_table=0;};
         std::vector<LanRemote> lan_remotes;
         std::map<std::uint32_t,std::size_t> lan_raw_remote_actors;
+        std::map<std::uint32_t,play::NetworkMovementDeliveryState> lan_movement_states;
         for(const auto& slot:lan_remote_slots){
             LanRemote r;r.peer=slot.peer;
             r.fixed_skeleton=player_skeleton_name;r.fixed_hard=player_hard_mesh_name;r.fixed_table=player_morph_table;
@@ -13790,7 +13791,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             actors.set_agent_slot(static_cast<int>(&slot-lan_remotes.data())+1,npc.actor);
             if(script_npcs_host){script_npcs_host->remove(npc.actor_id);script_npcs_host->add(npc.actor_id,npc.actor,*npc.ai);}
             if(mission_host){mission_host->delete_spawned_npc(npc.actor_id);mission_host->register_spawned_npc(npc.actor_id,std::nullopt);}
-            slot.figure=&npc;slot.gone=false;slot.dressed.reset();slot.last.reset();slot.anim_bits.reset();slot.shots=0;slot.los_3580=0;
+            slot.figure=&npc;slot.gone=false;slot.dressed.reset();slot.anim_bits.reset();slot.shots=0;
             slot.fixed_skeleton=player_skeleton_name;slot.fixed_hard=player_hard_mesh_name;slot.fixed_table=player_morph_table;slot.fixed_preset.clear();
             npc_figures_added=true;
             std::cout<<"LAN (134lt5): 002c6b70 -> 001b8130 for a returning client: "<<npc.label<<" ("<<npc.actor_id<<") constructed as actor "<<npc.actor
@@ -13827,7 +13828,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     mission_host->receive_player_max_active_npc_count(value.count);
                     break;
                 }
-                case lan::LanNetCore::RemoteHumanLifecycle::Kind::move:play::deliver_network_movement(actors,lan_remote_of,lan_remote_play_tokens,event.move,frame);break;
+                case lan::LanNetCore::RemoteHumanLifecycle::Kind::move:play::deliver_network_local_movement(actors,*lan_net,lan_actor_of_key,lan_movement_states,event.move,frame);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::respawn:
                     play::deliver_network_local_respawn(actors,*lan_net,event.respawn,lan_actor_of_key);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::basic_action:
@@ -13889,6 +13890,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             const auto actor=found->second;
             if(!actors.removed(actor))throw std::runtime_error("Remote DeleteNow before scene removal admission");
             if(!actors.destroyed(actor))actors.destroy(actor);
+            lan_movement_states.erase(raw);
             if(const auto script=retained_remote_scripts.find(raw);script!=retained_remote_scripts.end()){
                 if(mission_host)mission_host->destroy_retained_remote_player(script->second);
                 retained_remote_scripts.erase(script);
