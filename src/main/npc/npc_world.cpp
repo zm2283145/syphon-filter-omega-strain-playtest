@@ -885,6 +885,13 @@ void NpcAiController::hotbox_message_immediate(SoloActorSimulation& actor,const 
     auto h=host(actor);
     dispatch_native(m,h); // 00151d30: eligibility, state handler, base fallback
 }
+void NpcAiController::body_toss_message_immediate(SoloActorSimulation& actor,bool active){
+    if(remote_||port_remote_controlled_)return; // 001b3c38 excludes controller types 2 and 4.
+    NpcAiMessage m;m.kind=NpcAiMessage::Kind::body_toss;m.value=active?1:0;
+    frame_.delivered.push_back(m);
+    auto h=host(actor);
+    dispatch_native(m,h);
+}
 bool NpcAiController::alive_or_eligible(SoloActorSimulation& actor){
     const auto life=actor.life_state();                                       // virtual +108
     if(life==2||life==3)return !npc_corpse_removable_164(corpse_view(actor));   // !virtual +164 (0014b610)

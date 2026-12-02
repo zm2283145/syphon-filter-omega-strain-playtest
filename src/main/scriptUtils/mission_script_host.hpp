@@ -571,10 +571,9 @@ public:
 class MissionScriptWorld {
 public:
     virtual ~MissionScriptWorld() = default;
-    // cHuman_HandleMessage 001b3b60 forwards ID33 to the local cPlayer
-    // controller, whose 00177380 stores the flag at +188. A remote cNetPlayer
-    // controller returns 0 (002d83b0); the network send still goes to its owner.
-    virtual bool activate_local_player_body_toss(bool) { return false; }
+    // 00476740 queues a human Message before native forwarding. The local
+    // cPlayer stores +188; the remote cNetPlayer has no native effect.
+    virtual bool queue_body_toss(Word, bool) { return false; }
     // 00326af0/00326b80: queue cEnableSuperJumpMsg to the target GOBJ.
     virtual bool queue_super_jump(Word, bool) { return false; }
     // Enable/Disable(Hotbox) (0016fcd0/0016fbb0 -> +2c); false when the world

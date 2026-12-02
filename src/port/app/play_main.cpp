@@ -551,10 +551,9 @@ struct SimulationScriptWorld final:MissionScriptWorld{
     GeneratorWorld* generator_world{};  // the GEN: generators (their natives' field writes; ticked after the actors)
     SimulationScriptWorld(SoloActorSimulation& simulation,std::uint64_t& random_state):sim(simulation),random(random_state){}
     MissionScriptNpcs* npcs() override{return npc_hosting;}
-    bool activate_local_player_body_toss(bool active) override{
-        if(!sim.player_controller())return false;
-        sim.receive_player_body_toss(active);
-        return true;
+    std::function<bool(Word,bool)> body_toss_queue;
+    bool queue_body_toss(Word target,bool active) override{
+        return body_toss_queue?body_toss_queue(target,active):false;
     }
     std::function<bool(Word,bool)> super_jump_queue;
     bool queue_super_jump(Word target,bool enabled) override{
@@ -10828,7 +10827,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     // game::Distance of a population GOB (00267ee0: its virtual +e4, 003cd260).
                     // Checkpoint 132el8: an NIE: object's vtable 004dc050 has the same +e4 (003cd260; TOKYO's helicopter
                     // 1453573 in tokyo::TargetHelicopterCheck), NiEventWorld::position.
-                    script_world->super_jump_queue=[&](Word id,bool enabled){
+                    const auto script_actor=[&](Word id)->std::optional<std::size_t>{
                         std::optional<std::size_t> actor;
                         if(mission_host&&id==mission_host->objects().player)actor=0;
                         else for(const auto& r:lan_remotes)
@@ -10837,7 +10836,15 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             actor=script_npcs_host->actor_of(id);
                         if(!actor)for(const auto& n:npcs)
                             if(static_cast<Word>(n.actor_id)==id){actor=n.actor;break;}
-                        if(!actor||*actor>=actors.size()||actors.destroyed(*actor)||!actors.traversed(*actor))return false;
+                        if(!actor||*actor>=actors.size()||actors.destroyed(*actor)||!actors.traversed(*actor))return std::nullopt;
+                        return actor;
+                    };
+                    script_world->body_toss_queue=[&,script_actor](Word id,bool active){
+                        const auto actor=script_actor(id);if(!actor)return false;
+                        actors.actor(*actor).queue_body_toss(active);return true;
+                    };
+                    script_world->super_jump_queue=[&,script_actor](Word id,bool enabled){
+                        const auto actor=script_actor(id);if(!actor)return false;
                         local_super_jump_msgs.emplace_back(*actor,actors.incarnation(*actor),enabled);
                         return true;
                     };

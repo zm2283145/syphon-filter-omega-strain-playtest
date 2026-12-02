@@ -1159,13 +1159,10 @@ bool ActorWorldScriptNpcs::set_has_disguise(Word npc, bool value) {
 }
 
 bool ActorWorldScriptNpcs::activate_body_toss(Word object, bool flag) {
-    // Only an NPC actor is hosted as the receiver: the player component's
-    // receiver stores the byte at +188 (00177840) and other GOBJs have their
-    // own handlers.
     if (npcs_.find(object) == npcs_.end())
         throw std::runtime_error("game::ActivateBodyToss (00476740): object " + std::to_string(object) +
                                  " is not an NPC actor; its receiver (the player component's 00177840 or a GOBJ's) is not hosted");
-    entry(object).controller->script_activate_body_toss(flag);
+    world_.actor(entry(object).actor).queue_body_toss(flag);
     return true;
 }
 

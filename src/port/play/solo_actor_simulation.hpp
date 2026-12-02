@@ -759,6 +759,9 @@ public:
     // 001b3cb0 calls the actual NPC receiver synchronously for forwarded zone codes.
     virtual void hotbox_message_immediate(SoloActorSimulation&,const HotboxActorEvent&){
         throw std::runtime_error("Actor AI controller: a hotbox message is not hosted");}
+    // 001b3c38 forwards body toss directly, without another queue/filter pass.
+    virtual void body_toss_message_immediate(SoloActorSimulation&,bool){
+        throw std::runtime_error("Actor AI controller: a body toss message is not hosted");}
     virtual void controller_message_immediate(SoloActorSimulation&,std::int32_t){
         throw std::runtime_error("Actor AI controller: an immediate animation controller message is not hosted");}
     // 00186da4..00186df8 (the kill, death code 2 outside category 2 with
@@ -1265,8 +1268,8 @@ public:
     void queue_box_trigger(const HotboxType3Trigger& trigger);
     using BoxTriggerScriptFilter=std::function<bool(const HotboxType3Trigger&)>;
     void set_box_trigger_filter(BoxTriggerScriptFilter filter);
-    // Queued basic/carry/running-jump/object/death/ignition actions and weapon-pickup
-    // enablement expose Message through 003cc850 -> 003e1aa0, projecting the live
+    // Queued basic/carry/running-jump/object/death/ignition actions, body toss and
+    // weapon-pickup enablement expose Message through 003cc850 -> 003e1aa0, projecting the live
     // controller on both passes.
     // SP/host only; handled messages skip the native receiver. Immediate
     // delivery and the separate combat pump are unchanged.
@@ -1613,6 +1616,8 @@ void fire_ignite();
     std::uint64_t handle() const;
     std::uint64_t controller_handle() const;
     bool player_controller() const;
+    // 00476740 queues to the human; its Message filter precedes native forwarding.
+    void queue_body_toss(bool active);
     // The immediate local cPlayer receiver for generic ID 33. This stores
     // the byte; no further reader of +188 is matched in the player source.
     void receive_player_body_toss(bool active);

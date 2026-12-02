@@ -235,6 +235,7 @@ public:
     // The same message delivered at once (transport 1): 00151d30 now.
     void controller_message_immediate(SoloActorSimulation& actor,std::int32_t code) override;
     void hotbox_message_immediate(SoloActorSimulation& actor,const HotboxActorEvent& event) override;
+    void body_toss_message_immediate(SoloActorSimulation& actor,bool active) override;
     // Port-only (--coop-partner, coop_partner.hpp): while held, the animation
     // controller code 6 (JumpGrabLedge's token 0x14) is kept instead of being
     // answered (00151ad0 answers it at once with 0x11 / 0x13); release
@@ -586,11 +587,8 @@ public:
     // 0x2e/+1e8(a!=0,1). 0x18 writes +141 bit 2 directly, unlike 0x21.
     // This applies live state only; the caller handles packet routing.
     void receive_npc_state_effect_002d63e0(SoloActorSimulation& actor,std::uint8_t selector,std::uint32_t a);
-    // game::ActivateBodyToss (00476740: 003cc820(object), message key
-    // 00588038 with +24 = flag != 0, 003c9420 transport 0) sent to an NPC
-    // actor: its receiver (001b3bf0..001b3ca8) hands it to the controller's
-    // virtual +c when the controller's +88 is neither 2 nor 4 (the AI
-    // component's is 1), so it is queued for this controller's pump.
+    // Direct controller-queue injection. The script native targets the human
+    // queue instead, then forwards synchronously if its Message filter declines.
     void script_activate_body_toss(bool flag);
     // Checkpoint 132zf5: Teleport (00149c30 -> 0015c120 (identity) -> +10c =
     // 0014afe0, npc_teleport_to_node).

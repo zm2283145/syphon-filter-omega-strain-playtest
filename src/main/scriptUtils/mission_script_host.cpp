@@ -2743,7 +2743,7 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
     // ID counter as it was.
     // game::ActivateBodyToss(GOBJ) 00476810 / (GOBJ, bool) 00476740 (MALL's
     // OnAiActivatedMsg): s1 = 003cc820(object), the message key 00588038
-    // (vtable 004e1ae0, +24 = sltu(0, flag), +7c 0x40, +80 8) through
+    // (vtable 004e1ae0, +24 = sltu(0, flag), flags 5, priority 0) through
     // 003c9420(msg, s1, 0), returns 0. Without hosted NPCs the call is deferred.
     if (name == "game::EnableSuperJump") {
         const bool one_arg=function.parameters.size()==1;
@@ -2768,8 +2768,8 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         const bool active = one_arg || number(arguments.at(1)) != 0;
         if (multiplayer_ && body_toss_network_send_)
             body_toss_network_send_(handle->id, active);
-        if (handle->id == objects_.player) applied = world_.activate_local_player_body_toss(active);
-        else if (remote_players_.contains(handle->id)) applied = true; // 002d83b0: cNetPlayer consumes nothing.
+        if (handle->id == objects_.player || remote_players_.contains(handle->id))
+            applied = world_.queue_body_toss(handle->id, active);
         else {
             auto* npcs = world_.npcs();
             applied = npcs && npcs->activate_body_toss(handle->id, active);
