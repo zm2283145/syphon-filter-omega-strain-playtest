@@ -104,6 +104,13 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4dfe28, 4, 0x3cb530);
     m.write(0x4dfe2c, 4, 0x3cb590);
     m.write(0x4dfe30, 4, 0x3cb4f0);
+    m.write(0x4dff50 + 0x90, 4, 0x3cdff0);
+    m.write(0x4df6a0 + 8, 4, 0x36fc80);
+    m.write(0x4df6a0 + 0xc, 4, 0x131c10);
+    m.write(0x4df6a0 + 0x44, 4, 0x36f190);
+    m.write(0x4df640 + 0xc, 4, 0x36f920);
+    m.write(0x4df640 + 0x44, 4, 0x36ecd0);
+    m.write(0x4df640 + 0x58, 4, 0x36ecf0);
     // 004d7544 / 004d7574 (00431380 / 004313a0): the network object maps 0x00582700 / 0x00582720 are empty.
     m.write(0x58270c, 4, 0x582704);
     m.write(0x58272c, 4, 0x582724);
@@ -6629,6 +6636,13 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x36fcf0: { Frame f(sp_, 0x30); return xform_node_construct_0036fcf0(m, *this, arg(0), arg(1)); }
     case 0x36fda0: { Frame f(sp_, 0x30); return xform_node_construct_0036fda0(m, *this, arg(0)); }
     case 0x36fcd0: return object_vector_construct_001c29f0(m, arg(0));
+    case 0x3cdff0: { Frame f(sp_, 0x60); gobj_create_xform_003cdff0(m, *this, arg(0), arg(1), arg(2)); return 0; }
+    case 0x131c10: xform_basic_set_matrix_00131c10(m, arg(0), arg(1)); return 0;
+    case 0x36fc80: { Frame f(sp_, 0x20); return xform_base_destroy_0036fc80(m, *this, arg(0), arg(1)); }
+    case 0x36f190: return 0;
+    case 0x36ecd0: return arg(0);
+    case 0x36f920: { Frame f(sp_, 0xa0); xform_node_set_matrix_0036f920(m, *this, arg(0), arg(1)); return 0; }
+    case 0x36ecf0: { Frame f(sp_, 0x20); xform_node_refresh_0036ecf0(m, arg(0)); return 0; }
     case 0x3cb330: return object_base_destroy_003cb330(m, *this, arg(0), arg(1));
     case 0x3cb4f0: { Frame f(sp_, 0x10); object_delete_callback_003cb4f0(m, *this, arg(0)); return 0; }
     case 0x139060: return pointer_list_temporary_node_00139060(arg(0));

@@ -527,6 +527,16 @@ std::uint32_t gobj_base_construct_003cf0e0(LevelLoadMemory& m, std::uint32_t sel
 std::uint32_t xform_node_construct_0036fcf0(LevelLoadMemory& m, LevelLoadHost& host,
                                            std::uint32_t self, std::uint32_t matrix);
 std::uint32_t xform_node_construct_0036fda0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
+void xform_basic_set_matrix_00131c10(LevelLoadMemory& m, std::uint32_t self, std::uint32_t matrix);
+std::uint32_t xform_base_destroy_0036fc80(LevelLoadMemory& m, LevelLoadHost& host,
+                                         std::uint32_t self, std::uint32_t mode);
+// Arithmetic paths reject nonfinite/overflow results instead of emulating VU saturation.
+void xform_node_refresh_0036ecf0(LevelLoadMemory& m, std::uint32_t self);
+void xform_node_set_matrix_0036f920(LevelLoadMemory& m, LevelLoadHost& host,
+                                   std::uint32_t self, std::uint32_t matrix);
+// Existing borrowed components are not freed when upgraded; updates retain ownership.
+void gobj_create_xform_003cdff0(LevelLoadMemory& m, LevelLoadHost& host,
+                               std::uint32_t self, std::uint32_t matrix, std::uint32_t node);
 // Population-backed node construction only; the loader registers the completed node separately.
 // Heading uses the port's existing finite/domain safety policy.
 std::uint32_t node_population_construct_0015c390(LevelLoadMemory& m, LevelLoadHost& host,

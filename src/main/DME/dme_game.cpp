@@ -2092,6 +2092,18 @@ std::uint32_t xform_node_construct_0036fda0(LevelLoadMemory& m, LevelLoadHost& h
     return xform_node_construct_0036fcf0(m, host, self, 0x55c9f0);
 }
 
+void xform_basic_set_matrix_00131c10(LevelLoadMemory& m, std::uint32_t self, std::uint32_t matrix) {
+    xform_copy_matrix(m, self + 0x10, matrix);
+}
+
+std::uint32_t xform_base_destroy_0036fc80(LevelLoadMemory& m, LevelLoadHost& host,
+                                         std::uint32_t self, std::uint32_t mode) {
+    if (!self) return self;
+    w32(m, self, 0x4df6a0);
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
+    return self;
+}
+
 std::uint32_t object_base_destroy_003cb330(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                           std::uint32_t mode) {
     if (!self) return self;
@@ -3082,11 +3094,11 @@ void object_id_vector_reserve_00175030(LevelLoadMemory& m, LevelLoadHost& host,
 namespace {
 constexpr std::uint32_t kNodeLinkVectorLimit = 0xc00000;
 
-struct NodeVectorHeapGuard {
+struct NativeObjectHeapGuard {
     LevelLoadMemory& memory;
     LevelLoadHost& host;
-    NodeVectorHeapGuard(LevelLoadMemory& m, LevelLoadHost& h) : memory(m), host(h) { heap_enter(memory, host); }
-    ~NodeVectorHeapGuard() noexcept(false) { heap_leave(memory, host); }
+    NativeObjectHeapGuard(LevelLoadMemory& m, LevelLoadHost& h) : memory(m), host(h) { heap_enter(memory, host); }
+    ~NativeObjectHeapGuard() noexcept(false) { heap_leave(memory, host); }
 };
 
 void node_link_copy(LevelLoadMemory& m, std::uint32_t destination, std::uint32_t source) {
@@ -3143,7 +3155,7 @@ void node_link_vector_insert_0015cc70(LevelLoadMemory& m, LevelLoadHost& host,
     const auto capacity = vector_grown_capacity(r32(m, vector), r32(m, vector + 4) + count, kNodeLinkVectorLimit);
     std::uint32_t data;
     {
-        NodeVectorHeapGuard guard(m, host);
+        NativeObjectHeapGuard guard(m, host);
         data = host.call(m, 0x36b180, {0, capacity * 8U, 0x49c198, 0x5c});
     }
     w32(m, temporary + 8, data);
@@ -3160,7 +3172,7 @@ void node_link_vector_insert_0015cc70(LevelLoadMemory& m, LevelLoadHost& host,
     host.call(m, 0x15d130, {temporary, vector});
     w32(m, temporary + 4, 0);
     if (const auto old = r32(m, temporary + 8)) {
-        NodeVectorHeapGuard guard(m, host);
+        NativeObjectHeapGuard guard(m, host);
         host.call(m, 0x36b130, {0, old, 0x49c1a8, 0x64});
     }
 }
@@ -3193,11 +3205,49 @@ std::uint32_t node_link_vector_destroy_0015ca20(LevelLoadMemory& m, LevelLoadHos
     if (!vector) return vector;
     w32(m, vector + 4, 0);
     if (const auto data = r32(m, vector + 8)) {
-        NodeVectorHeapGuard guard(m, host);
+        NativeObjectHeapGuard guard(m, host);
         host.call(m, 0x36b130, {0, data, 0x49c1a8, 0x64});
     }
     if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {vector});
     return vector;
+}
+
+void gobj_create_xform_003cdff0(LevelLoadMemory& m, LevelLoadHost& host,
+                               std::uint32_t self, std::uint32_t matrix, std::uint32_t node) {
+    const auto existing = r32(m, self + 0x50);
+    if (!existing) {
+        std::uint32_t allocation;
+        {
+            NativeObjectHeapGuard guard(m, host);
+            allocation = host.call(m, 0x36b180, {0, node ? 0xc0U : 0x60U, 0x4bd228, node ? 0x151U : 0x153U});
+        }
+        if (allocation) {
+            if (node) allocation = host.call(m, 0x36fcf0, {allocation, matrix});
+            else {
+                w32(m, allocation, 0x4df6a0);
+                xform_copy_matrix(m, allocation + 0x10, matrix);
+                w8(m, allocation + 0x50, 1);
+            }
+        }
+        w32(m, self + 0x50, allocation);
+        w8(m, self + 0x48, 1);
+    } else if (node && !host.call(m, r32(m, r32(m, existing) + 0x44), {existing})) {
+        if (const auto previous = r32(m, self + 0x50)) {
+            if (r8(m, self + 0x48)) {
+                {
+                    NativeObjectHeapGuard guard(m, host);
+                    host.call(m, r32(m, r32(m, previous) + 8), {previous, 0xffffffffU});
+                    host.call(m, 0x36b130, {0, previous, 0x4bd228, 0x174});
+                }
+                w8(m, self + 0x48, 0);
+            }
+            w32(m, self + 0x50, 0);
+        }
+        host.call(m, r32(m, r32(m, self) + 0x90), {self, matrix, node});
+    } else {
+        const auto current = r32(m, self + 0x50);
+        host.call(m, r32(m, r32(m, current) + 0xc), {current, matrix});
+    }
 }
 
 std::uint32_t node_population_construct_0015c390(LevelLoadMemory& m, LevelLoadHost& host,
@@ -4746,6 +4796,69 @@ void copy16(LevelLoadMemory& m, std::uint32_t to, std::uint32_t from) {
 // The VU0 forms, row-vector convention (v' = v.x row0 + v.y row1 + v.z row2 [+ v.w row3]), in the ACC order.
 using Quad = std::array<float, 4>;
 using Matrix16 = std::array<float, 16>;
+
+float xform_vu(float value) {
+    if (!std::isfinite(value)) throw std::runtime_error("Nonfinite VU transform matrix arithmetic");
+    return std::fpclassify(value) == FP_SUBNORMAL ? std::copysign(0.0F, value) : value;
+}
+
+float xform_vu_madd(float accumulator, float a, float b) {
+    // A VU multiply-add rounds the product before the sum, but only flushes the final result.
+    volatile float product = xform_vu(a) * xform_vu(b);
+    volatile float sum = accumulator + product;
+    return xform_vu(sum);
+}
+
+Matrix16 xform_read_matrix(const LevelLoadMemory& m, std::uint32_t address) {
+    Matrix16 matrix;
+    for (std::uint32_t i = 0; i < matrix.size(); ++i) matrix[i] = rf(m, address + i * 4U);
+    return matrix;
+}
+
+void xform_write_matrix(LevelLoadMemory& m, std::uint32_t address, const Matrix16& matrix) {
+    for (std::uint32_t i = 0; i < matrix.size(); ++i) wf(m, address + i * 4U, matrix[i]);
+}
+
+Matrix16 xform_multiply(const Matrix16& a, const Matrix16& b) {
+    Matrix16 result;
+    for (std::uint32_t row = 0; row < 4; ++row) {
+        for (std::uint32_t column = 0; column < 4; ++column) {
+            auto accumulator = xform_vu(xform_vu(a[column]) * xform_vu(b[row * 4U]));
+            for (std::uint32_t axis = 1; axis < 4; ++axis)
+                accumulator = xform_vu_madd(accumulator, a[axis * 4U + column], b[row * 4U + axis]);
+            result[row * 4U + column] = accumulator;
+        }
+    }
+    return result;
+}
+
+void xform_update_self(LevelLoadMemory& m, std::uint32_t self) {
+    if (const auto parent = r32(m, self + 0xa0))
+        xform_write_matrix(m, self + 0x10,
+                           xform_multiply(xform_read_matrix(m, parent + 0x10), xform_read_matrix(m, self + 0x60)));
+    else xform_copy_matrix(m, self + 0x10, self + 0x60);
+}
+
+void xform_update_ancestors(LevelLoadMemory& m, std::uint32_t self) {
+    if (!r8(m, self + 0x50)) return;
+    if (const auto parent = r32(m, self + 0xa0); parent && r8(m, parent + 0x50))
+        xform_update_ancestors(m, parent);
+    xform_update_self(m, self);
+    w8(m, self + 0x50, 0);
+}
+
+void xform_mark_children(LevelLoadMemory& m, std::uint32_t self) {
+    const auto begin = r32(m, self + 0xac);
+    const auto end = r32(m, self + 0xac) + r32(m, self + 0xa8) * 4U;
+    for (auto at = begin; at != end; at += 4U) {
+        const auto child = r32(m, at);
+        if (!r8(m, child + 0x50)) {
+            w8(m, child + 0x50, 1);
+            xform_mark_children(m, child);
+        }
+    }
+}
+
 Quad read_quad(const LevelLoadMemory& m, std::uint32_t a) { return {rf(m, a), rf(m, a + 4), rf(m, a + 8), rf(m, a + 12)}; }
 // 00171b30 cVector_Transform_cMatrixR: vmulax / vmadday / vmaddaz / vmaddw .xyzw.
 Quad transform_00171b30(const Quad& v, const Matrix16& x) {
@@ -4855,6 +4968,40 @@ void queue_message(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t out, s
     host.call(m, 0x3ca0e0, {out, 0x5435c0, at, entry});
 }
 }  // namespace
+
+void xform_node_refresh_0036ecf0(LevelLoadMemory& m, std::uint32_t self) {
+    if (!r8(m, self + 0x50)) return;
+    if (const auto parent = r32(m, self + 0xa0)) xform_update_ancestors(m, parent);
+    xform_update_self(m, self);
+    w8(m, self + 0x50, 0);
+}
+
+void xform_node_set_matrix_0036f920(LevelLoadMemory& m, LevelLoadHost& host,
+                                   std::uint32_t self, std::uint32_t matrix) {
+    if (const auto parent = r32(m, self + 0xa0)) {
+        if (r8(m, parent + 0x50)) host.call(m, r32(m, r32(m, parent) + 0x58), {parent});
+        auto inverse = xform_read_matrix(m, parent + 0x10);
+        std::swap(inverse[1], inverse[4]);
+        std::swap(inverse[2], inverse[8]);
+        std::swap(inverse[6], inverse[9]);
+        if (!(xform_vu(inverse[12]) == 0.0F && xform_vu(inverse[13]) == 0.0F && xform_vu(inverse[14]) == 0.0F)) {
+            const Quad translation{xform_vu(0.0F - xform_vu(inverse[12])),
+                                   xform_vu(0.0F - xform_vu(inverse[13])),
+                                   xform_vu(0.0F - xform_vu(inverse[14])), xform_vu(inverse[15])};
+            for (std::uint32_t column = 0; column < 3; ++column) {
+                auto accumulator = xform_vu(xform_vu(inverse[column]) * translation[0]);
+                accumulator = xform_vu_madd(accumulator, inverse[4U + column], translation[1]);
+                inverse[12U + column] = xform_vu_madd(accumulator, inverse[8U + column], translation[2]);
+            }
+            inverse[15] = translation[3];
+        }
+        xform_write_matrix(m, self + 0x60, xform_multiply(inverse, xform_read_matrix(m, matrix)));
+    } else xform_copy_matrix(m, self + 0x60, matrix);
+    if (!r8(m, self + 0x50)) {
+        w8(m, self + 0x50, 1);
+        xform_mark_children(m, self);
+    }
+}
 
 // 003c9ca0(msg, key, .., cap t1, buf t2): the header word (the clock << 2 | the transport, 3 when above 3) and the
 // key; always -1.
