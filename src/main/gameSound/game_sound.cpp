@@ -1,5 +1,6 @@
 #include "game_sound.hpp"
 #include "file_name_equal.hpp"
+#include "message_order.hpp"
 
 #include "game_libm.hpp"
 #include "npc_alert.hpp"
@@ -9,6 +10,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace omega {
@@ -148,7 +150,9 @@ void GameSoundManager::post(GameSoundMessage message) {
     // handles the local copy. Received messages carry flag 1 and never echo.
     if ((message.flag_20 & 4) && host_.multiplayer_5721c8())
         host_.broadcast_sound(message);
+    const auto order=next_world_message_order();
     queue_.push_back(std::move(message));
+    try{queue_orders_.push_back(order);}catch(...){queue_.pop_back();throw;}
 }
 
 void GameSoundHost::send_player_music(std::uint32_t, std::string_view, bool) {
@@ -264,9 +268,27 @@ GameSoundMessage GameSoundManager::owned_stop(const GameSoundRecord& descriptor,
 }
 
 void GameSoundManager::pump() {
+    pump({});
+}
+void GameSoundManager::pump(const std::function<void(const MessagePump&)>& dispatch) {
     auto snapshot = std::move(queue_);
     queue_.clear();
-    for (const auto& m : snapshot) deliver(m);
+    auto orders=std::move(queue_orders_);queue_orders_.clear();
+    std::size_t next=0;
+    bool delivering=false;
+    const auto deliver_through=[&](std::uint64_t limit){
+        if(delivering)throw std::runtime_error("Recursive sound message snapshot delivery");
+        delivering=true;
+        struct DeliveryEnd{bool& active;~DeliveryEnd(){active=false;}} delivery_end{delivering};
+        while(next<snapshot.size()&&orders[next]<=limit){deliver(snapshot[next]);++next;}
+    };
+    if(dispatch){
+        const MessagePump pump{
+            [&]()->std::optional<std::uint64_t>{if(next==snapshot.size())return std::nullopt;return orders[next];},
+            deliver_through};
+        dispatch(pump);
+        if(next!=snapshot.size())throw std::runtime_error("Sound message dispatch returned with an undelivered snapshot");
+    }else deliver_through(std::numeric_limits<std::uint64_t>::max());
 }
 
 void GameSoundManager::deliver(const GameSoundMessage& message) {
@@ -628,7 +650,11 @@ void GameSoundManager::play(const GameSoundRecord& request) {
             // messages posted since count; a quip count of 4 implies the
             // pending count (checkpoint 132zf7).
             const auto quip = [](const GameSoundMessage& m) { return m.kind == GameSoundMessage::Kind::quip_20f2a0; };
-            if (std::count_if(queue_.begin(), queue_.end(), quip) >= 4) queue_.erase(std::find_if(queue_.begin(), queue_.end(), quip));
+            if (std::count_if(queue_.begin(), queue_.end(), quip) >= 4) {
+                const auto first=std::find_if(queue_.begin(),queue_.end(),quip);
+                queue_orders_.erase(queue_orders_.begin()+(first-queue_.begin()));
+                queue_.erase(first);
+            }
             post({GameSoundMessage::Kind::quip_20f2a0, 1, message_copy(request, false)});
             return;
         }

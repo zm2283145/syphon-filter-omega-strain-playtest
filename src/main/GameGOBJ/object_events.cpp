@@ -1,4 +1,5 @@
 #include "object_events.hpp"
+#include "message_order.hpp"
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -55,7 +56,7 @@ void PathWorld::send(std::uint32_t id, ObjectMessage message) {
     if (message.kind == ObjectMessage::Kind::pathed_notice && (message.action < 0 || message.action > 2))
         throw std::runtime_error("Unsupported pathed notice action");
     if (pending_.size() >= queue_limit_) throw std::runtime_error("Object pending queue limit exceeded");
-    pending_.push_back({id, generation, message});
+    pending_.push_back({id, generation, message,next_world_message_order()});
 }
 void PathWorld::collect(std::uint32_t id) {
     // Pose records are local publications, not PathedNotice messages.
@@ -116,6 +117,10 @@ void PathWorld::tick(std::uint32_t id, float timestep) {
     catch (...) { failed_ = true; throw; }
 }
 std::vector<ObjectDelivery> PathWorld::pump() {
+    return pump({});
+}
+std::vector<ObjectDelivery> PathWorld::pump(const std::function<void(const MessagePump&)>& dispatch,
+    const std::function<void(const ObjectDelivery&)>& delivered) {
     ready();
     if (pumping_) throw std::runtime_error("Reentrant object queue pump is unsupported");
     pumping_ = true;
@@ -123,7 +128,13 @@ std::vector<ObjectDelivery> PathWorld::pump() {
     pending_.clear();
     std::vector<ObjectDelivery> deliveries;
     try {
-        for (const auto& envelope : batch) {
+        std::size_t next=0;bool delivering=false;
+        const auto deliver_through=[&](std::uint64_t limit){
+          if(delivering)throw std::runtime_error("Recursive object message snapshot delivery");
+          delivering=true;
+          struct DeliveryEnd{bool& active;~DeliveryEnd(){active=false;}} delivery_end{delivering};
+          while(next<batch.size()&&batch[next].order<=limit){
+            const auto& envelope=batch[next++];
             auto found = objects_.find(envelope.receiver);
             auto outcome = ObjectDelivery::Outcome::stale;
             if (found != objects_.end() && found->second.generation == envelope.generation) {
@@ -143,7 +154,16 @@ std::vector<ObjectDelivery> PathWorld::pump() {
                 }
             }
             deliveries.push_back({envelope.receiver, envelope.message, outcome});
-        }
+            if(delivered)delivered(deliveries.back());
+          }
+        };
+        if(dispatch){
+            const MessagePump pump{
+                [&]()->std::optional<std::uint64_t>{if(next==batch.size())return std::nullopt;return batch[next].order;},
+                deliver_through};
+            dispatch(pump);
+            if(next!=batch.size())throw std::runtime_error("Object message dispatch returned with an undelivered snapshot");
+        }else deliver_through(std::numeric_limits<std::uint64_t>::max());
     } catch (...) {
         pumping_ = false;
         failed_ = true;

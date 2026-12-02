@@ -2,6 +2,7 @@
 #include "path_motion.hpp"
 #include <functional>
 #include <map>
+#include <optional>
 
 namespace omega {
 
@@ -55,12 +56,20 @@ public:
     void carry(std::uint32_t id, const std::array<float,16>& matrix);
     void tick(std::uint32_t id, float timestep);
     std::vector<ObjectDelivery> pump();
+    struct MessagePump {
+        std::function<std::optional<std::uint64_t>()> next_order;
+        std::function<void(std::uint64_t)> deliver_through;
+    };
+    // Borrowed snapshot; delivery effects can be consumed before the next
+    // receiver, rather than only after this subsystem's entire batch.
+    std::vector<ObjectDelivery> pump(const std::function<void(const MessagePump&)>& dispatch,
+        const std::function<void(const ObjectDelivery&)>& delivered={});
     std::vector<ObjectEffect> take_effects();
     std::size_t pending_count() const { return pending_.size(); }
     bool failed() const { return failed_; }
 private:
     struct Entry { std::uint64_t generation; PathMotion motion; };
-    struct Envelope { std::uint32_t receiver; std::uint64_t generation; ObjectMessage message; };
+    struct Envelope { std::uint32_t receiver; std::uint64_t generation; ObjectMessage message; std::uint64_t order; };
     std::map<std::uint32_t, Entry> objects_;
     std::vector<Envelope> pending_;
     std::vector<ObjectEffect> effects_;

@@ -1,4 +1,5 @@
 #include "ni_event_object.hpp"
+#include "message_order.hpp"
 #include "character_shadows.hpp"
 #include "game_libm.hpp"
 #include "hotbox_world.hpp"
@@ -516,7 +517,11 @@ int NiEventWorld::need(std::uint32_t id,const char* what) const{
 
 void NiEventWorld::queue_message(const Message& message){
     if(host_.queue_message)host_.queue_message([this,message]{receive(message);});
-    else queue_.push_back(message);
+    else {
+        auto queued=message;
+        queued.order=next_world_message_order();
+        queue_.push_back(queued);
+    }
 }
 
 void NiEventWorld::queue_shuttle(int node,int mode,bool byte_20,bool received){
@@ -627,10 +632,27 @@ std::size_t NiEventWorld::take_pending(){
     return delivering_.size();
 }
 
-void NiEventWorld::deliver(){
+void NiEventWorld::deliver(){deliver({});}
+void NiEventWorld::deliver(const std::function<void(const MessagePump&)>& dispatch){
     auto batch=std::move(delivering_);
     delivering_.clear();
-    for(const auto& m:batch)receive(m);
+    std::size_t next=0;
+    bool active=false;
+    const auto through=[&](std::uint64_t limit){
+        if(active)fail("recursive NI snapshot delivery");
+        active=true;
+        struct End{bool& active;~End(){active=false;}} end{active};
+        while(next<batch.size()&&batch[next].order<=limit)receive(batch[next++]);
+    };
+    if(dispatch){
+        const MessagePump pump{
+            [&]()->std::optional<std::uint64_t>{
+                if(next==batch.size())return std::nullopt;
+                return batch[next].order;
+            },through};
+        dispatch(pump);
+        if(next!=batch.size())fail("NI dispatch returned with an undelivered snapshot");
+    }else through(std::numeric_limits<std::uint64_t>::max());
 }
 
 void NiEventWorld::receive(const Message& m){

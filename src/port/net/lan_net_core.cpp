@@ -1,4 +1,5 @@
 #include "network_message_queue.hpp"
+#include "message_order.hpp"
 #include "lan_net_core.hpp"
 
 #include "dme_library.hpp"
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -2605,7 +2607,7 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 notice.a=std::bit_cast<std::int32_t>(m.read(data+0x10));
                 notice.b=std::bit_cast<std::int32_t>(m.read(data+0x14));
                 notice.inner_id=static_cast<std::uint8_t>(id);
-                notice.queue_order=next_actor_message_order_++;
+                notice.queue_order=reserve_actor_message_order();
                 // 002822f0 resolves the envelope target before invoking
                 // 00258b50/00258770. A preceding type-0 create in this same
                 // callback batch materializes before the notice natively.
@@ -3817,8 +3819,20 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
 void LanNetCore::pump_world_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
     const std::function<bool(std::uint32_t)>& script_filter,
     const std::function<void(const GeneratorNotice&)>& deliver_generator) {
+    pump_world_messages(deliver_path,script_filter,deliver_generator,{});
+}
+void LanNetCore::pump_world_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
+    const std::function<bool(std::uint32_t)>& script_filter,
+    const std::function<void(const GeneratorNotice&)>& deliver_generator,
+    const WorldMessageDispatch& dispatch) {
     if(!deliver_generator)throw std::runtime_error("World message pump without generator receiver");
-    pump_actor_messages(deliver_path,true,true,script_filter,deliver_generator);
+    pump_actor_messages(deliver_path,true,true,script_filter,deliver_generator,dispatch);
+}
+
+std::uint64_t LanNetCore::reserve_actor_message_order(){
+    const auto order=next_world_message_order();
+    next_actor_message_order_=order+1;
+    return order;
 }
 
 void LanNetCore::queue_world_message(const void* owner,std::function<void()> deliver,
@@ -3826,7 +3840,7 @@ void LanNetCore::queue_world_message(const void* owner,std::function<void()> del
     if(!deliver)throw std::invalid_argument("Empty queued world message");
     if(reserved_order&&*reserved_order>=next_actor_message_order_)
         throw std::invalid_argument("Unreserved world message order");
-    const auto order=reserved_order?*reserved_order:next_actor_message_order_++;
+    const auto order=reserved_order?*reserved_order:reserve_actor_message_order();
     pending_world_messages_.push_back({owner,order,std::move(deliver)});
 }
 
@@ -3868,7 +3882,8 @@ void LanNetCore::clear_actor_messages() {
 void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
                                       bool paths, bool notices,
                                       const std::function<bool(std::uint32_t)>& script_filter,
-                                      const std::function<void(const GeneratorNotice&)>& deliver_generator) {
+                                      const std::function<void(const GeneratorNotice&)>& deliver_generator,
+                                      const WorldMessageDispatch& dispatch) {
     if (pump_.joinable())
         throw std::runtime_error("LAN message access during background load pump; defer until stop_load_pump");
     if (actor_message_pump_running_) throw std::runtime_error("Recursive LAN actor message pump");
@@ -3881,6 +3896,7 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
         std::uint64_t target_token;
         std::optional<GeneratorNotice> generator;
         std::function<void()> scene;
+        std::uint64_t order;
     };
     std::deque<Active> active;
     actor_message_pump_running_ = true;
@@ -3902,13 +3918,15 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
                 (!path_count || scenes[scene_index].order<remote_net_paths_.front().order) &&
                 (!notice_count || scenes[scene_index].order<pending_npc_notices_.front().order) &&
                 (generator_index==generators.size() || scenes[scene_index].order<generators[generator_index].order)) {
-                active.push_back({0,0,{},0,0,{},std::move(scenes[scene_index++].deliver)});
+                auto& scene=scenes[scene_index++];
+                active.push_back({0,0,{},0,0,{},std::move(scene.deliver),scene.order});
                 continue;
             }
             if(generator_index<generators.size() &&
                 (!path_count || generators[generator_index].order<remote_net_paths_.front().order) &&
                 (!notice_count || generators[generator_index].order<pending_npc_notices_.front().order)) {
-                active.push_back({0,0,{},0,0,generators[generator_index++]});
+                const auto& generator=generators[generator_index++];
+                active.push_back({0,0,{},0,0,generator,{},generator.order});
                 continue;
             }
             const bool path = path_count && (!notice_count ||
@@ -3919,10 +3937,11 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
             try {
                 if (path)
                     active.push_back({clone, remote_net_paths_.front().path.target_object,
-                                      remote_net_paths_.front().path, 0, 0});
+                                      remote_net_paths_.front().path, 0, 0, {}, {}, remote_net_paths_.front().order});
                 else
                     active.push_back({clone, pending_npc_notices_.front().target, {},
-                                      pending_npc_notices_.front().key, pending_npc_notices_.front().target_token});
+                                      pending_npc_notices_.front().key, pending_npc_notices_.front().target_token,
+                                      {}, {}, pending_npc_notices_.front().order});
             } catch (...) {
                 release_queued_message(clone, 0x1ae);
                 throw;
@@ -3931,7 +3950,12 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
             else { pending_npc_notices_.pop_front(); --notice_count; }
             release_queued_message(old, 0x183);
         }
-        while (!active.empty()) {
+        bool delivering=false;
+        const auto deliver_through=[&](std::uint64_t limit){
+          if(delivering)throw std::runtime_error("Recursive LAN message snapshot delivery");
+          delivering=true;
+          struct DeliveryEnd{bool& active;~DeliveryEnd(){active=false;}} delivery_end{delivering};
+          while (!active.empty()&&active.front().order<=limit) {
             // Keep the entry owned until the receiver returns, including exceptions.
             const auto& message = active.front();
             if(message.scene){
@@ -3970,7 +3994,15 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
             const auto clone = message.clone;
             active.pop_front();
             release_queued_message(clone, 0x1ae);
-        }
+          }
+        };
+        if(dispatch){
+            const WorldMessagePump pump{
+                [&]()->std::optional<std::uint64_t>{if(active.empty())return std::nullopt;return active.front().order;},
+                deliver_through};
+            dispatch(pump);
+            if(!active.empty())throw std::runtime_error("LAN message dispatch returned with an undelivered snapshot");
+        }else deliver_through(std::numeric_limits<std::uint64_t>::max());
     } catch (...) {
         while (!active.empty()) {
             const auto clone = active.front().clone;
@@ -4315,7 +4347,7 @@ std::uint32_t LanNetCore::receive_ai_notice(std::uint32_t callback, std::uint32_
         n.receiver_object=lookup_gobj(n.receiver,false);
         if(n.receiver_object){
             n.receiver_token=shock_target_token(n.receiver);
-            n.queue_order=next_actor_message_order_++;
+            n.queue_order=reserve_actor_message_order();
             ai_notices_.push_back(n);
         }
         ++ai_notices_received_;
@@ -6141,7 +6173,7 @@ std::vector<LanNetCore::RemoteHuman> LanNetCore::take_remote_humans() {
 }
 
 void LanNetCore::append_human_lifecycle(RemoteHumanLifecycle event) {
-    event.queue_order=next_actor_message_order_++;
+    event.queue_order=reserve_actor_message_order();
     remote_human_lifecycle_.push_back(std::move(event));
 }
 
@@ -8757,7 +8789,7 @@ std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32
             path.object_key=m.read(target+0xc);
             path.target_token=shock_target_token(path.object_key);
             path.actor_incarnation=shock_actor_binding_?shock_actor_binding_(path.object_key):0;
-            remote_net_paths_.push_back({path,clone,next_actor_message_order_++});
+            remote_net_paths_.push_back({path,clone,reserve_actor_message_order()});
             ++net_paths_received_;
         }catch(...){
             release_queued_message(clone);
@@ -8818,7 +8850,7 @@ std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32
             unhosted(0x1b3b60, "a transfer notice queued to an object that is not an NPC block");
         }
         try {
-            pending_npc_notices_.push_back({clone, target, key, next_actor_message_order_++, shock_target_token(key)});
+            pending_npc_notices_.push_back({clone, target, key, reserve_actor_message_order(), shock_target_token(key)});
         } catch (...) {
             release_queued_message(clone);
             throw;
@@ -8895,7 +8927,7 @@ std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32
         // 00221a0c: lbu +0x28 (the kind), +0x24 the value; the play's generator takes them (generator_receive_data).
         generator_notices_.push_back({found->first,0,static_cast<std::uint8_t>(m.read(clone+0x28,1)),
             false,true,static_cast<std::int32_t>(m.read(clone+0x24)),0,target});
-        generator_notices_.back().order=next_actor_message_order_++;
+        generator_notices_.back().order=reserve_actor_message_order();
         m.write(clone + 8, 4, 0);
         call(m, m.read(m.read(clone) + 8), {clone, 0xffffffffU});
         call(m, 0x36b130, {0, clone, 0x4bd118, 0x132});
@@ -8911,7 +8943,7 @@ std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32
         const auto vt=m.read(clone),subject=m.read(clone+0x24);
         const std::uint8_t kind=vt==0x4db640?1:vt==0x4db620?2:vt==0x4db600?3:0;
         generator_notices_.push_back({found->first,subject?m.read(subject+0xc):0,kind,false,false,0,subject,target});
-        generator_notices_.back().order=next_actor_message_order_++;
+        generator_notices_.back().order=reserve_actor_message_order();
         m.write(clone+8,4,0);call(m,m.read(m.read(clone)+8),{clone,0xffffffffU});
         call(m,0x36b130,{0,clone,0x4bd118,0x132});return 0;
     }
@@ -8925,7 +8957,7 @@ std::uint32_t LanNetCore::queue_message_003ca0e0(LevelLoadMemory& m, std::uint32
         // Local ownership release has the same script class as received kind3,
         // but its distinct message name permits GenInfo only after an unhandled filter.
         generator_notices_.push_back({found->first,subject?m.read(subject+0xc):0,3,m.read(clone+0x28,1)==1,false,0,subject,target});
-        generator_notices_.back().order=next_actor_message_order_++;
+        generator_notices_.back().order=reserve_actor_message_order();
         m.write(clone+8,4,0);call(m,m.read(m.read(clone)+8),{clone,0xffffffffU});
         call(m,0x36b130,{0,clone,0x4bd118,0x132});return 0;
     }

@@ -192,10 +192,17 @@ public:
     // are taken as a snapshot and delivered in order; posts made meanwhile
     // wait for the next pump.
     void pump();
+    struct MessagePump {
+        std::function<std::optional<std::uint64_t>()> next_order;
+        std::function<void(std::uint64_t)> deliver_through;
+    };
+    // Borrowed active snapshot, for composition with the global dequeue.
+    // Does not advance audio/frame servicing or defer immediate deliver().
+    void pump(const std::function<void(const MessagePump&)>& dispatch);
     void deliver(const GameSoundMessage& message);
     void post(GameSoundMessage message);
     const std::vector<GameSoundMessage>& queue() const { return queue_; }
-    void discard_queue() { queue_.clear(); }
+    void discard_queue() { queue_.clear();queue_orders_.clear(); }
 
     void init();       // 001c9bf0
     bool level_load(); // 001c98d0
@@ -258,6 +265,7 @@ private:
     std::vector<GameSoundMessage> queue_;
     std::size_t transition_events_{};
     std::size_t pause_events_{};
+    std::vector<std::uint64_t> queue_orders_;
     std::uint32_t valid_owner(const GameSoundRecord& r);
     void schedule_transition_event();
 };

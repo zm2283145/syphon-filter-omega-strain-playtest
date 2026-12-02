@@ -89,6 +89,10 @@ public:
     // entries, then by its second traversal and frame-update event (not by
     // its pump); its frame follows the initial actors' in the result.
     std::vector<SoloActorFrame> step(std::span<const SoloActorFrameInput> inputs);
+    // Compose other queue snapshots after all due actor callbacks and before
+    // any actor delivery/traversal. dispatch must drain the captured actor
+    // snapshot and may not retain its borrowed pump view after returning.
+    std::vector<SoloActorFrame> step(std::span<const SoloActorFrameInput> inputs,const ActorMessageDispatch& dispatch);
     // Actor virtual +5c / +60 (SoloActorSimulation::activate / deactivate);
     // effect_slots false: +24 (001b4970).
     void activate(std::size_t index);

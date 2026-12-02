@@ -3514,6 +3514,11 @@ void SoloActorSimulation::Impl::navigation_body(){
 void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors,std::span<const SoloActorFrameInput> inputs,
     std::span<SoloActorFrame> frames,const std::function<void()>& services,const std::function<void()>& after_first_traversal,
     const std::function<std::optional<AppendedActor>()>& appended,std::span<const bool> traverse){
+    run_frame(actors,inputs,frames,services,after_first_traversal,appended,traverse,{});
+}
+void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors,std::span<const SoloActorFrameInput> inputs,
+    std::span<SoloActorFrame> frames,const std::function<void()>& services,const std::function<void()>& after_first_traversal,
+    const std::function<std::optional<AppendedActor>()>& appended,std::span<const bool> traverse,const ActorMessageDispatch& dispatch){
     if(actors.size()!=inputs.size()||actors.size()!=frames.size())throw std::runtime_error("Actor world: one input and one frame per actor");
     if(!traverse.empty()&&traverse.size()!=actors.size())throw std::runtime_error("Actor world: one traversal flag per actor");
     const auto traversed=[&](std::size_t i){return traverse.empty()||traverse[i];};
@@ -3590,12 +3595,17 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
         if(first)pending.push({*first,i,0,true});
         batches.push_back(std::move(b));
     }
-    while(!pending.empty()){
+    bool delivering=false;
+    const auto deliver_through=[&](std::uint64_t limit){
+      if(delivering)throw std::runtime_error("Recursive actor message snapshot delivery");
+      delivering=true;
+      struct DeliveryEnd{bool& active;~DeliveryEnd(){active=false;}} delivery_end{delivering};
+      while(!pending.empty()&&pending.top().order<=limit){
         const auto next=pending.top();pending.pop();
         auto& b=batches[next.actor];
         if(!b.receiver->actor)continue;
         if(next.controller){
-            const auto through=pending.empty()?std::numeric_limits<std::uint64_t>::max():pending.top().order-1;
+            const auto through=pending.empty()?limit:std::min(limit,pending.top().order-1);
             auto* a=b.receiver->actor;
             run(*a->impl_,[&]{b.controller->pump_messages_through(*a,through);});
             if(const auto order=b.controller->pending_message_order())pending.push({*order,next.actor,0,true});
@@ -3607,7 +3617,15 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
             if(next.position+1<b.messages.size())
                 pending.push({b.messages[next.position+1].order,next.actor,next.position+1,false});
         }
-    }
+      }
+    };
+    if(dispatch){
+        const ActorMessagePump pump{
+            [&]()->std::optional<std::uint64_t>{if(pending.empty())return std::nullopt;return pending.top().order;},
+            deliver_through};
+        dispatch(pump);
+        if(!pending.empty())throw std::runtime_error("Actor message dispatch returned with an undelivered snapshot");
+    }else deliver_through(std::numeric_limits<std::uint64_t>::max());
     discard_snapshots.finish();
     for(std::size_t i=0;i<actors.size();++i){
         auto* a=actors[i];

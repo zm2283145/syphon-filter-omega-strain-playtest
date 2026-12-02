@@ -44,6 +44,7 @@
 #include "pad_interact_prompt.hpp"
 #include "root_attachments.hpp"
 #include "water_effects.hpp"
+#include "message_order.hpp"
 #include "weapon_field_of_view.hpp"
 #include <array>
 #include <cstdint>
@@ -57,11 +58,19 @@
 #include <vector>
 
 namespace omega {
-// The gameplay thread owns the pending queues, including standalone actors.
+// Keep the actor-facing name for existing senders; LAN uses this same sequence.
 inline std::uint64_t next_actor_message_order(){
-    static std::uint64_t order{};
-    return ++order;
+    return next_world_message_order();
 }
+// A borrowed view of the already captured human/NPC snapshot. Only valid
+// inside ActorMessageDispatch. Other message families can interleave their
+// captured entries while actor frame/receiver lifetime guards remain active.
+// Enqueues during delivery are not added to this snapshot.
+struct ActorMessagePump {
+    std::function<std::optional<std::uint64_t>()> next_order;
+    std::function<void(std::uint64_t)> deliver_through;
+};
+using ActorMessageDispatch=std::function<void(const ActorMessagePump&)>;
 class ActorMovementWorldHost;   // actor_movement_scheduler.hpp
 
 // Live level-end services supplied by the play host. The message callback
@@ -1852,6 +1861,11 @@ private:
         const std::function<void()>& after_first_traversal={},
         const std::function<std::optional<AppendedActor>()>& appended={},
         std::span<const bool> traverse={});
+    static void run_frame(std::span<SoloActorSimulation* const> actors,std::span<const SoloActorFrameInput> inputs,
+        std::span<SoloActorFrame> frames,const std::function<void()>& services,
+        const std::function<void()>& after_first_traversal,
+        const std::function<std::optional<AppendedActor>()>& appended,
+        std::span<const bool> traverse,const ActorMessageDispatch& dispatch);
     struct Impl;
     std::unique_ptr<Impl> impl_;
     struct TimedEventReceiver{SoloActorSimulation* actor;};

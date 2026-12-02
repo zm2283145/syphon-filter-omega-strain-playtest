@@ -7784,10 +7784,9 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         // Their record references (0021b388..0021b440: +70 count, +7c the 0040c480-resolved objects): 00219070 forwards
         // a trigger to the class-0xb (SoundGOBJ) ones. Checkpoint 132sx12: hosted (the SND: objects' trigger, queued).
         std::map<std::uint32_t,std::vector<std::uint32_t>> pathed_references;
-        std::vector<std::uint32_t> sound_triggers,sound_triggers_next;   // 00219070's GOBJTriggerEventMsgs to SND: objects
+        std::vector<std::uint32_t> sound_triggers;   // 00219070's GOBJTriggerEventMsgs to SND: objects
         // Checkpoint 132ia1b: the PathedGOBJs whose 00219070 took a type-8 box's Triangle trigger in the actor pump
         // (no script handler): their +e4 sound and class-0xb reference triggers follow the actor step.
-        std::vector<std::uint32_t> pathed_direct_triggers;
         // --mission-scripts: the GOB kind-3 lifts (ElevatorGOBJ, constructor 00215700; research/ELEVATORS.md), their
         // recipient boxes (+118, sim box indices in registration order), the triggers the call buttons forward
         // (InteractGOBJ 00216580's 0xe: 003c9420(clone, lift, 0)) and the notices they send themselves (transport 0),
@@ -8134,6 +8133,47 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         // Checkpoint 132vo2: the SND: sound objects (00212ee0; built with the sound manager) and the type-1/6/7
         // boxes' EnableMsg / DisableMsg (transport 0) to them, queued for the next pump.
         std::optional<SoundGobjWorld> sound_world;
+        // Checkpoint 132el8: a lift's door extra holds the +e4 descriptor 00215b88 builds for it (00215c90:
+        // 001ca010(d, 0, "O_PASSENG_OPEN" 004a4610, the extra, 0)); every other PathedGOBJ's +e4 is 0 (00219c88).
+        // 00219070 (0021910c..00219160) and 00216cd8 play it: 0020f990(msg, +e4, the extra), +20 = 1, 003c9420(msg,
+        // 004ffb50, 1), delivered at once (EE goldens tests/pathed_mode3_goldens.hpp: the sound rows).
+        const auto door_extra_sound=[&](std::uint32_t object,const char* at){
+            bool extra=false;
+            for(const auto& o:population.objects)if(o.kind==3)for(const auto& x:o.extra_references)extra|=((x[0]<<16)|x[1])==object;
+            if(!extra)return;
+            std::cout<<"Pathed object "<<object<<" ("<<at<<"): play 0020f990 +e4 'O_PASSENG_OPEN' (lift door extra) -> 004ffb50\n";
+            if(!game_sound)return;
+            const auto desc=game_sound->request(0,"O_PASSENG_OPEN",object,0);
+            auto m=game_sound->owned_play(desc,object);
+            m.flag_20=1;
+            game_sound->deliver(m);
+        };
+        // 00219070's native effects after it restarts the motion: the +e4 sound, then the class-0xb reference
+        // triggers (queued: `queue` is the list the next pump delivers).
+        const auto pathed_native_effects=[&](std::uint32_t receiver,std::vector<std::uint32_t>& queue){
+            door_extra_sound(receiver,"00219070");
+            // Checkpoint 132sx12: 00219168..00219230: for each +7c reference in order, its class byte +49 (lbu: a
+            // null reference faults); class 0xb (an SND: SoundGOBJ, 00212ee0) gets a GOBJTriggerEventMsg (key
+            // 004f5440, vtable 004daf10, +24 / +28 / +2c / +30 = 0) by 003c9420(msg, ref, 0): queued for the next
+            // pump, where 00212c80 takes it (no script is bound to an SND: object). GOB records (0021add0: 0xf,
+            // 0xe for no_vum), nodes (0xa), NIE: objects (0x10), terrain (1) and boxes (8) are skipped.
+            if(!pathed_references.contains(receiver))return;
+            for(const auto key:pathed_references.at(receiver)){
+                if(sound_world&&sound_world->contains(key)){
+                    queue.push_back(key);
+                    std::cout<<"Pathed object "<<receiver<<" (00219070): GOBJTriggerEventMsg -> sound object "<<key<<" (queued)\n";
+                    continue;
+                }
+                const bool other_class=std::any_of(population.objects.begin(),population.objects.end(),[key](const PopulationObject& x){return x.id==key;})
+                    ||std::any_of(population.nodes.begin(),population.nodes.end(),[key](const auto& x){return x.id==key;})
+                    ||std::any_of(population.event_objects.begin(),population.event_objects.end(),[key](const auto& x){return x.id==key;})
+                    ||std::any_of(population.terrain.begin(),population.terrain.end(),[key](const auto& x){return x.id==key;})
+                    ||std::any_of(population.hotboxes.begin(),population.hotboxes.end(),[key](const auto& x){return x.id==key;});
+                if(!other_class)throw std::runtime_error("Pathed object "+std::to_string(receiver)+": 00219194 reads the class (+49) of reference "
+                    +std::to_string(key)+", which the port does not establish (a null or unhosted record)");
+            }
+        };
+
         std::vector<std::pair<std::uint32_t,bool>> sound_link_msgs;
         // Checkpoint 132fx4: the type-1/6/7 boxes' EnableMsg / DisableMsg to the InteractGOBJs (the load-time ones
         // first), queued for the next pump.
@@ -11609,7 +11649,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         // action, +28 and +30 (the agent).
                         if(std::find(pathed_order.begin(),pathed_order.end(),t.receiver)!=pathed_order.end()){
                             pathed_objects.receive_trigger(t.receiver);
-                            pathed_direct_triggers.push_back(t.receiver);
+                            pathed_native_effects(t.receiver,sound_triggers);
                             std::cout<<"GOBJTriggerEventMsg "<<t.action_24<<" (+28 "<<t.word_28<<") from agent "<<self<<" -> pathed "<<t.receiver
                                      <<": no script handler, 00219070 restarts the motion\n";
                             return true;
@@ -18504,7 +18544,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 }
                 // The frame's sound: the message pump, the receiver's frame update and the mix (also in the
                 // frames the start menu pauses: 00133420 keeps the sound pump running).
-                auto sound_step=[&](float audio_dt){
+                auto sound_step=[&](float audio_dt,const std::function<void(const GameSoundManager::MessagePump&)>& message_dispatch={}){
                     if(!game_sound)return;
                     // The natives' posts (003c9420 transport 0) are delivered by this frame's message pump 003c8de0;
                     // the receiver's frame update 001c8e10 follows; then this frame's audio is mixed.
@@ -18523,7 +18563,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         {OMEGA_ZONE("sound.pump");
                          std::unique_lock<std::recursive_mutex> g(sound_lock,std::defer_lock);
                          if(sound_lock_per_pass){OMEGA_ZONE("sound.pump.lock");g.lock();}
-                         game_sound->pump();}
+                         game_sound->pump(message_dispatch);}
                         {OMEGA_ZONE("sound.level_frame");
                          std::unique_lock<std::recursive_mutex> g(sound_lock,std::defer_lock);
                          if(sound_lock_per_pass){OMEGA_ZONE("sound.level_frame.lock");g.lock();}
@@ -18540,7 +18580,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     }
 #endif
                     sound_host->lpd_service();
-                    game_sound->pump();
+                    game_sound->pump(message_dispatch);
                     game_sound->frame();
                     sound_carry+=static_cast<double>(audio_dt)*audio::Mixer::output_rate;
                     const auto mixed=static_cast<std::size_t>(sound_carry);
@@ -19159,241 +19199,9 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     }
                 }
                 OMEGA_ZONE_LAP(step_laps,"sim.mission_script");
-                sound_step(step_dt);
                 // The blast damage events run in the event pump; the DamageMsgs their 003ccb00 queued to host
                 // objects (003c9420 transport 0) are delivered by this frame's message pump (003c8de0).
                 OMEGA_ZONE_LAP(step_laps,"sim.sound");
-                const auto script_messages_begin=std::chrono::steady_clock::now();   // --profile: the message pump (003c8de0)
-                const std::size_t ni_pending=ni_events?ni_events->take_pending():0;
-                const auto object_damage=blast_objects?blast_objects->take_object_damage():std::vector<BlastObjectDamageRecord>{};
-                if(ni_events){
-                    // The event objects' queued Play/Stop/Reset and NINotice messages (003c8de0) in this frame's pump.
-                    if(ni_pending)ni_events->deliver();
-                    for(const auto& n:ni_events->take_notices())
-                        std::cout<<"NINotice "<<n.value_24<<" -> event object "<<n.object<<" at frame "<<frame
-                            <<(n.handled?": script handler":": no script handler")<<"\n";
-                    for(const auto& bm:ni_events->take_beams())
-                        std::cout<<"BeamMsg (actor "<<bm.actor<<", 00188140 flags "<<bm.flags<<") -> event object "<<bm.object<<" at frame "<<frame
-                            <<(bm.handled?": script handler":": no script handler")<<"\n";
-                    for(const auto& hs:ni_events->take_human_seen())
-                        std::cout<<"HumanSeenMsg (actor "<<hs.actor<<") -> event object "<<hs.object<<" at frame "<<frame
-                            <<(hs.handled?": script handler":": no script handler")<<"\n";
-                }
-                // Checkpoint 132k: the cNetSpawnParticleMsgs 002307b0 queued before this pump (a script handler's, during
-                // last frame's delivery; 003c8de0 snapshots its queue). No script declares a handler; the GOB receivers
-                // (+c: 0021a930, 00216580 for kind 5, 00219070 for kind 2) take neither this key nor 003cea10's, which
-                // passes it to 003caca0 (empty +0x20 child list); an NIE's (0023b7d0 -> 0023e890) ends in the same 003cea10.
-                if(!net_particle_msgs.empty()){
-                    const auto queued=std::move(net_particle_msgs);net_particle_msgs.clear();
-                    for(const auto& [object,index]:queued)
-                        std::cout<<"cNetSpawnParticleMsg (effect "<<int(index)<<") -> object "<<object<<" at frame "<<frame
-                            <<": no script handler (the GOB receiver -> 003cea10 -> 003caca0: empty +0x20 child list, dropped)\n";
-                }
-                // Checkpoint 132sx5: the cNetSpawnLightMsgs 00230660 queued before this pump. No script declares a
-                // handler and every SpawnLight object is a kind-1 GOB (C4.vum 140470 / 140562, POWER_Supply.vum
-                // 140518), whose receiver 0021a930 is j 003cea10: the empty +0x20 child list drops it. Checkpoint 132ms2:
-                // MINSK's BlastOff lights an NIE, whose receiver 0023b7d0 -> 0023e890 ends in the same 003cea10. Checkpoint
-                // 132ms8d: an actor's (CHECHNYA's photo flash on the player) goes to 001b3b60, which has no branch for
-                // the key and passes it to 003cea10 -> 003caca0 over the actor's +0x20 child list; what fills that list
-                // for actors is not traced (SCRIPT_HOSTING.md "Unhandled notifications"), so it is recorded.
-                if(!net_light_msgs.empty()){
-                    const auto queued=std::move(net_light_msgs);net_light_msgs.clear();
-                    for(const auto& [object,outer,end,actor]:queued)
-                        std::cout<<"cNetSpawnLightMsg (outer "<<outer<<", "<<end<<") -> "<<(actor?"actor ":"object ")<<object<<" at frame "<<frame
-                            <<(actor?": no script handler (001b3b60 -> 003cea10 -> 003caca0: the actor's +0x20 child list, not forwarded)\n"
-                                    :": no script handler (the GOB receiver -> 003cea10 -> 003caca0: empty +0x20 child list, dropped)\n");
-                }
-                // Checkpoint 133gp1 (review2 F1): the AI Sound System messages (key 004ee5c8) queued to 004ee5c0 with
-                // transport 0 since the last pump (003c9420 -> the queue 003c9350), in send order: this pump hands each
-                // to cAISoundSystem::HandleMessage 0016adb0 (ai_11.c:376), which looks the sender up by ID (0040c540) and
-                // reads the positions now. Kinds 0 / 1 reach the think-list NPCs within the radius (cause 5 also the
-                // listeners that sense the projectile's present owner); kind 2 (cause 7) reaches the directed NPC.
-                if(!ai_sound_msgs.empty()){
-                    const auto queued=std::move(ai_sound_msgs);ai_sound_msgs.clear();
-                    if(!combat_session)throw std::runtime_error("0016adb0: AI Sound System messages without the combat session");
-                    auto* throws=combat_session->throws();
-                    const auto actor_of_handle=[&](std::uint64_t h)->std::optional<std::size_t>{
-                        for(std::size_t k=0;k<actors.size();++k)if(actors.actor(k).handle()==h)return k;
-                        return std::nullopt;};
-                    const auto npc_of_handle=[&](std::uint64_t h)->NpcFigure*{
-                        for(auto& npc:npcs)if(actors.actor(npc.actor).handle()==h)return &npc;
-                        return nullptr;};
-                    NpcSoundWorld sound;
-                    // 0040c540: an actor still in the traversal tree (a despawned NPC leaves it at the flush 0040c5c0), or
-                    // a live thrown projectile. 0016adb0 skips an absent source;
-                    // a live class without an actor/projectile sound host stays explicit.
-                    sound.object_by_id=[&](std::int32_t id)->std::uint64_t{
-                        for(std::size_t k=0;k<combat_ids.size()&&k<actors.size();++k)
-                            if(combat_session->object_key(actors.actor(k).handle())==id)
-                                return actors.removed(k)&&!actors.traversed(k)?0:actors.actor(k).handle();
-                        if(throws){
-                            if(const auto p=throws->projectile_by_id(id))return *p;
-                            if(id>=throws->config().first_id)return 0;   // a projectile already deleted
-                        }
-                        if(combat_session->object_by_key(id)||
-                           (mission_host&&mission_host->has_receiver(static_cast<std::uint32_t>(id))))
-                            throw std::runtime_error("0016adb0: live AI sound object "+std::to_string(id)+", not an actor or projectile of the play");
-                        return 0; // native null lookup: a removed source does not make listeners hear it
-                    };
-                    // Virtual +e8 row 3: an actor's floor-root placement (as the listeners'), a projectile's +bc.
-                    sound.position=[&](std::uint64_t q)->RootVector{
-                        if(const auto k=actor_of_handle(q)){
-                            const auto m=root_placement_matrix(actors.actor(*k).floor_root_placement());
-                            return {m[12],m[13],m[14],m[15]};
-                        }
-                        if(throws)if(const auto p=throws->projectile_view(q))return p->point_bc;
-                        throw std::runtime_error("0016adb0: the position (+e8) of an object that is neither an actor nor a projectile");
-                    };
-                    sound.projectile_owner=[&](std::uint64_t q)->std::uint64_t{
-                        if(!throws)return 0;
-                        const auto p=throws->projectile_view(q);
-                        return p?p->owner:0;};
-                    // Kind 2: IsNpc(target) || IsOther(target) -> the controller's virtual Hear (the AI component's +d0, 00152fd0).
-                    // PORT: a LAN remote NPC (another console's) is not heard here; its owner console runs its AI.
-                    sound.ai_controlled=[&](std::uint64_t q){
-                        const auto* npc=npc_of_handle(q);
-                        // 134lt6: IsOther (+5c): a LAN remote NPC's controller is cNetNPC, whose IsNetNPC 002d2b20 answers 1.
-                        if(lan_net&&npc&&npc->ai&&npc->ai->is_remote())return true;
-                        return npc&&npc->ai&&!npc->ai->is_remote()&&!npc->ai->port_is_remote_controlled()&&npc->ai->perception_hosted();};
-                    sound.hear_directed=[&](std::uint64_t q,std::uint8_t cause,std::uint64_t source,float value){
-                        auto* npc=npc_of_handle(q);
-                        if(!npc||!npc->ai)throw std::runtime_error("0016adb0: a directed sound to an object without an AI controller");
-                        if(lan_net&&npc->ai->is_remote()){
-                            // 134lt6: the remote controller's Hear is cNetNPC_Sound 002d4680: while +154 <= 0 it sends
-                            // cNetNPCMsgs 0x3b (len 8: to the owner) with the cause and the source's +c, then +154 = 2.0.
-                            if(!npc->ai->remote_sound_002d4680()){std::cout<<"AI sound: 002d4680 held by +154 for actor "<<npc->actor<<"\n";return;}
-                            const auto key_of=[&](std::size_t a)->std::optional<std::uint32_t>{
-                                if(a==0)return lan_net->local_player_key();
-                                for(const auto& r:lan_remotes)if(!r.gone&&r.key&&r.figure&&r.figure->actor==a)return r.key;
-                                if(const auto n=lan_named_npcs.find(a);n!=lan_named_npcs.end())return npcs.at(n->second).actor_id;
-                                if(const auto s=spawned_npcs.find(static_cast<std::uint32_t>(a));s!=spawned_npcs.end())return s->second.c;
-                                return std::nullopt;};
-                            const auto from=actor_of_handle(source);
-                            const auto to=key_of(npc->actor);
-                            const auto from_key=from?key_of(*from):std::nullopt;
-                            if(!to||!from_key)throw std::runtime_error("002d4680: the +c of a directed sound's NPC or source is not a LAN key");
-                            lan_net->send_npc_message(*to,0x3b,8,cause,*from_key,0);
-                            std::cout<<"LAN (134lt6): 002d4680 cNetNPCMsgs 0x3b to the owner of +c 0x"<<std::hex<<*to<<" (cause "<<std::dec
-                                <<int(cause)<<", source +c 0x"<<std::hex<<*from_key<<std::dec<<")\n";
-                            return;
-                        }
-                        npc->ai->hear(actors.actor(npc->actor),cause,source,value);};
-                    sound.listeners=[&]{
-                        std::vector<std::optional<NpcSoundListener>> out;
-                        for(auto& npc:npcs){
-                            if(!npc.active||!npc.ai||npc.ai->is_remote()||npc.ai->port_is_remote_controlled()||!npc.ai->perception_hosted())continue;
-                            auto& actor=actors.actor(npc.actor);
-                            const auto m=root_placement_matrix(actor.floor_root_placement());
-                            NpcSoundListener l;
-                            l.actor=actor.handle();l.id=combat_session->object_key(actor.handle());l.life_108=actor.life_state();l.ai_58=true;
-                            l.deafness_33ac=throws?throws->senses(npc.actor).flash_33ac:0.0F;   // +33ac: 0 without the throw flow
-                            l.position={m[12],m[13],m[14],m[15]};
-                            auto* ai=npc.ai.get();const auto a=npc.actor;
-                            l.hear=[&actors,ai,a](std::uint8_t cause,std::uint64_t source,float value){
-                                ai->hear(actors.actor(a),cause,source,value);};
-                            l.sees=[&actors,ai,a](std::uint64_t seen){return ai->senses(actors.actor(a),seen);};
-                            out.emplace_back(std::move(l));
-                        }
-                        return out;
-                    };
-                    for(const auto& m:queued){
-                        npc_ai_sound_event(m,sound);
-                        std::cout<<"AI sound at frame "<<frame<<": kind "<<int(m.kind_24)<<", cause "<<int(m.cause_25)<<", from "<<m.source_id_30;
-                        if(m.kind_24==2)std::cout<<" to "<<m.target_id_34;
-                        else std::cout<<", radius "<<m.radius_2c;
-                        std::cout<<" (0016adb0)\n";
-                    }
-                }
-                for(const auto& d:object_damage){
-                    const auto id=static_cast<Word>(blast_objects->host_object(d.object).id_c);
-                    std::cout<<"Object damage at frame "<<frame<<": "<<id<<" type "<<int(d.call.type)<<" amount "<<d.call.amount
-                        <<" health "<<d.health_40<<(d.outcome.destroyed?" (destroyed: +40 = 0, +10c without a controller)":"")
-                        <<(d.outcome.message?"":", no DamageMsg (+40 was <= 0)")<<"\n"<<std::flush;
-                    if(d.outcome.network&&lan_net){
-                        // 134lt5: 003ccb00's network branch on a client: the DamageMsg (+20 2) goes to the session host,
-                        // whose 004081e0 runs the GOB's +100 (its script's DamageMsg is the host's).
-                        const auto& m=*d.outcome.network;
-                        std::uint32_t source_key=0;
-                        for(std::size_t s=0;s<actors.size();++s)
-                            if(!actors.destroyed(s)&&actors.actor(s).handle()==m.source_28){source_key=lan_actor_key(s);break;}
-                        if(!source_key&&blast_objects)
-                            source_key=blast_objects->nonactor_source_key(m.source_28).value_or(0);
-                        lan::LanNetCore::DamageSend send;
-                        send.victim_key=id;send.source_key=source_key;send.flags_20=2;send.type_2c=m.type_2c;
-                        send.category_2d=m.category_2d;send.byte_2e=d.outcome.byte_2e;send.value=m.damage_24;
-                        const bool queued=lan_net->send_damage_message(send);
-                        std::cout<<"LAN (134lt5): 003ccb00 network DamageMsg "<<m.damage_24<<" of object "<<id<<" (source 0x"<<std::hex
-                            <<source_key<<std::dec<<", +20 2, +2e "<<int(d.outcome.byte_2e)<<"): "<<(queued?"queued here":"sent to the host")
-                            <<" at frame "<<frame<<"\n";
-                    }
-                    if(!d.outcome.message)continue;
-                    const auto& m=*d.outcome.message;
-                    // Attacker: 003cc800(+28), the source's record.
-                    std::optional<Word> attacker;
-                    if(const auto h=blast_objects->host_object_index(m.source_28))attacker=static_cast<Word>(blast_objects->host_object(*h).id_c);
-                    else{
-                        std::size_t a=0;
-                        while(a<actors.size()&&actors.actor(a).handle()!=m.source_28)++a;
-                        if(a==actors.size())throw std::runtime_error("Object DamageMsg: a source that is neither an actor nor a host object");
-                        // The object-registry key: a spawned NPC's +c without its high byte (00393760 registers
-                        // id, +c = id | 1 << 24), as ActorWorldScriptNpcs::record_of_actor answers for actor damage.
-                        // 134lt10: only a spawned NPC drops the byte (its script word is the generator's ID). 004081e0
-                        // resolves a client's source key to that human's object (0040c540), whose script word here is
-                        // its full ID (002c6b70's figure: (peer + 1) << 24 | the player's ID), not the host player's.
-                        const auto spawned=spawned_npcs.find(static_cast<std::uint32_t>(a));
-                        attacker=spawned!=spawned_npcs.end()?static_cast<Word>(spawned->second.id)
-                                                             :static_cast<Word>(combat_ids.at(a));
-                    }
-                    const bool handled=mission_host->deliver_object_damage(id,attacker,m.damage_24,m.type_2c,m.category_2d);
-                    std::cout<<"DamageMsg "<<m.damage_24<<" from "<<*attacker<<" -> object "<<id<<" at frame "<<frame
-                        <<(handled?": script handler":": no script handler (003cea10 -> 003caca0: empty +0x20 child list, dropped)")<<"\n";
-                }
-                if(blast_objects)for(const auto& b:blast_objects->take_damage()){
-                    std::cout<<"Blast damage at frame "<<frame<<": "<<combat_ids.at(b.actor)<<" type "<<int(b.call.type)<<" amount "<<b.call.amount
-                        <<" health "<<actors.actor(b.actor).health().health_40;
-                    if(b.outcome.record.death_code)std::cout<<" (death code "<<*b.outcome.record.death_code<<")";
-                    std::cout<<"\n";
-                }
-                // Checkpoint 132el8: a lift's door extra holds the +e4 descriptor 00215b88 builds for it (00215c90:
-                // 001ca010(d, 0, "O_PASSENG_OPEN" 004a4610, the extra, 0)); every other PathedGOBJ's +e4 is 0 (00219c88).
-                // 00219070 (0021910c..00219160) and 00216cd8 play it: 0020f990(msg, +e4, the extra), +20 = 1, 003c9420(msg,
-                // 004ffb50, 1), delivered at once (EE goldens tests/pathed_mode3_goldens.hpp: the sound rows).
-                const auto door_extra_sound=[&](std::uint32_t object,const char* at){
-                    bool extra=false;
-                    for(const auto& o:population.objects)if(o.kind==3)for(const auto& x:o.extra_references)extra|=((x[0]<<16)|x[1])==object;
-                    if(!extra)return;
-                    std::cout<<"Pathed object "<<object<<" ("<<at<<"): play 0020f990 +e4 'O_PASSENG_OPEN' (lift door extra) -> 004ffb50 at frame "<<frame<<"\n";
-                    if(!game_sound)return;
-                    const auto desc=game_sound->request(0,"O_PASSENG_OPEN",object,0);
-                    auto m=game_sound->owned_play(desc,object);
-                    m.flag_20=1;
-                    game_sound->deliver(m);
-                };
-                // 00219070's native effects after it restarts the motion: the +e4 sound, then the class-0xb reference
-                // triggers (queued: `queue` is the list the next pump delivers).
-                const auto pathed_native_effects=[&](std::uint32_t receiver,std::vector<std::uint32_t>& queue){
-                    door_extra_sound(receiver,"00219070");
-                    // Checkpoint 132sx12: 00219168..00219230: for each +7c reference in order, its class byte +49 (lbu: a
-                    // null reference faults); class 0xb (an SND: SoundGOBJ, 00212ee0) gets a GOBJTriggerEventMsg (key
-                    // 004f5440, vtable 004daf10, +24 / +28 / +2c / +30 = 0) by 003c9420(msg, ref, 0): queued for the next
-                    // pump, where 00212c80 takes it (no script is bound to an SND: object). GOB records (0021add0: 0xf,
-                    // 0xe for no_vum), nodes (0xa), NIE: objects (0x10), terrain (1) and boxes (8) are skipped.
-                    if(!pathed_references.contains(receiver))return;
-                    for(const auto key:pathed_references.at(receiver)){
-                        if(sound_world&&sound_world->contains(key)){
-                            queue.push_back(key);
-                            std::cout<<"Pathed object "<<receiver<<" (00219070): GOBJTriggerEventMsg -> sound object "<<key<<" (queued)\n";
-                            continue;
-                        }
-                        const bool other_class=std::any_of(population.objects.begin(),population.objects.end(),[key](const PopulationObject& x){return x.id==key;})
-                            ||std::any_of(population.nodes.begin(),population.nodes.end(),[key](const auto& x){return x.id==key;})
-                            ||std::any_of(population.event_objects.begin(),population.event_objects.end(),[key](const auto& x){return x.id==key;})
-                            ||std::any_of(population.terrain.begin(),population.terrain.end(),[key](const auto& x){return x.id==key;})
-                            ||std::any_of(population.hotboxes.begin(),population.hotboxes.end(),[key](const auto& x){return x.id==key;});
-                        if(!other_class)throw std::runtime_error("Pathed object "+std::to_string(receiver)+": 00219194 reads the class (+49) of reference "
-                            +std::to_string(key)+", which the port does not establish (a null or unhosted record)");
-                    }
-                };
                 // The lifts' events (ElevatorGOBJ, research/ELEVATORS.md): a pose moves the COL and the drawn model as a
                 // pathed object's does; vt+64 / vt+68 on the +118 recipient boxes; the sounds go to 004ffb50 with
                 // transport 1 (delivered at once); the notices to itself are posted (transport 0) for the next pump.
@@ -19559,10 +19367,236 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         break;
                     }
                 };
+                const auto script_messages_begin=std::chrono::steady_clock::now();   // --profile: the message pump (003c8de0)
+                const auto pathed_completed=[&](const ObjectDelivery& d){
+                    if(d.message.kind==ObjectMessage::Kind::trigger){
+                        // Trigger(PathedGOBJ) 00211350's GOBJTriggerEventMsg; untaken, the receiver 00219070 restarts the
+                        // motion (+dc 0, +e0 0, PathedNotice 1 to itself), plays its +e4 sound (0 for kind 2: 00219c88; a lift door extra's O_PASSENG_OPEN, 132el8)
+                        // and forwards a trigger to its class-0xb references.
+                        if(d.outcome==ObjectDelivery::Outcome::native_consumed)pathed_native_effects(d.receiver,sound_triggers);
+                        std::cout<<"GOBJTriggerEventMsg "<<d.message.action<<" -> pathed "<<d.receiver<<" at frame "<<frame
+                            <<(d.outcome==ObjectDelivery::Outcome::intercepted?": script handler"
+                              :d.outcome==ObjectDelivery::Outcome::native_consumed?": no script handler, 00219070 restarts the motion"
+                              :": stale")<<"\n";
+                        return;
+                    }
+                    std::cout<<"PathedNotice "<<d.message.action<<" (waypoint "<<d.message.waypoint<<") -> "<<d.receiver<<" at frame "<<frame
+                        <<(d.outcome==ObjectDelivery::Outcome::intercepted?": script handler"
+                            :": no script handler (00219070 -> 003cea10 -> 003caca0: empty +0x20 child list, dropped)")<<"\n";
+                };
+                const auto deliver_local_messages=[&](const PathWorld::MessagePump* pathed_batch,const GameSoundManager::MessagePump* sound_batch){
+                // 003c8de0 snapshots before any receiver: nested SND triggers
+                // stay pending and must not be overwritten at the end of delivery.
+                const auto lift_reply_batch=gui_overlay_draw?std::exchange(gui_overlay_draw->lift_replies,{}):decltype(gui_overlay_draw->lift_replies){};
+                const auto sound_trigger_batch=std::exchange(sound_triggers,{});
+                const auto net_particle_msgs_batch=std::exchange(net_particle_msgs,{});
+                const auto net_light_msgs_batch=std::exchange(net_light_msgs,{});
+                const auto ai_sound_msgs_batch=std::exchange(ai_sound_msgs,{});
+                const auto generator_link_msgs_batch=bool(mission_host)?std::exchange(generator_link_msgs,{}):decltype(generator_link_msgs){};
+                const auto sound_link_msgs_batch=bool(sound_world)?std::exchange(sound_link_msgs,{}):decltype(sound_link_msgs){};
+                const auto gob_link_msgs_batch=bool(mission_host)?std::exchange(gob_link_msgs,{}):decltype(gob_link_msgs){};
+                const auto crate_msgs_batch=bool(mission_host)&&bool(combat_session)?std::exchange(crate_msgs,{}):decltype(crate_msgs){};
+                const auto inventory_msgs_batch=bool(mission_host)&&bool(combat_session)?std::exchange(inventory_msgs,{}):decltype(inventory_msgs){};
+                const auto local_generator_notices_batch=std::exchange(local_generator_notices,{});
+                const auto lift_notices_batch=bool(mission_host)?std::exchange(lift_notices,{}):decltype(lift_notices){};
+                const auto lift_triggers_batch=bool(mission_host)?std::exchange(lift_triggers,{}):decltype(lift_triggers){};
+                const std::size_t ni_pending=ni_events?ni_events->take_pending():0;
+                const auto object_damage=blast_objects?blast_objects->take_object_damage():std::vector<BlastObjectDamageRecord>{};
+                // All local snapshots are now captured. Queued sound receivers
+                // may post local messages, but those belong to the next pass.
+                if(sound_batch)sound_batch->deliver_through(std::numeric_limits<std::uint64_t>::max());
+                if(ni_events){
+                    // The event objects' queued Play/Stop/Reset and NINotice messages (003c8de0) in this frame's pump.
+                    if(ni_pending)ni_events->deliver();
+                    for(const auto& n:ni_events->take_notices())
+                        std::cout<<"NINotice "<<n.value_24<<" -> event object "<<n.object<<" at frame "<<frame
+                            <<(n.handled?": script handler":": no script handler")<<"\n";
+                    for(const auto& bm:ni_events->take_beams())
+                        std::cout<<"BeamMsg (actor "<<bm.actor<<", 00188140 flags "<<bm.flags<<") -> event object "<<bm.object<<" at frame "<<frame
+                            <<(bm.handled?": script handler":": no script handler")<<"\n";
+                    for(const auto& hs:ni_events->take_human_seen())
+                        std::cout<<"HumanSeenMsg (actor "<<hs.actor<<") -> event object "<<hs.object<<" at frame "<<frame
+                            <<(hs.handled?": script handler":": no script handler")<<"\n";
+                }
+                // Checkpoint 132k: the cNetSpawnParticleMsgs 002307b0 queued before this pump (a script handler's, during
+                // last frame's delivery; 003c8de0 snapshots its queue). No script declares a handler; the GOB receivers
+                // (+c: 0021a930, 00216580 for kind 5, 00219070 for kind 2) take neither this key nor 003cea10's, which
+                // passes it to 003caca0 (empty +0x20 child list); an NIE's (0023b7d0 -> 0023e890) ends in the same 003cea10.
+                if(!net_particle_msgs_batch.empty()){
+                    const auto& queued=net_particle_msgs_batch;
+                    for(const auto& [object,index]:queued)
+                        std::cout<<"cNetSpawnParticleMsg (effect "<<int(index)<<") -> object "<<object<<" at frame "<<frame
+                            <<": no script handler (the GOB receiver -> 003cea10 -> 003caca0: empty +0x20 child list, dropped)\n";
+                }
+                // Checkpoint 132sx5: the cNetSpawnLightMsgs 00230660 queued before this pump. No script declares a
+                // handler and every SpawnLight object is a kind-1 GOB (C4.vum 140470 / 140562, POWER_Supply.vum
+                // 140518), whose receiver 0021a930 is j 003cea10: the empty +0x20 child list drops it. Checkpoint 132ms2:
+                // MINSK's BlastOff lights an NIE, whose receiver 0023b7d0 -> 0023e890 ends in the same 003cea10. Checkpoint
+                // 132ms8d: an actor's (CHECHNYA's photo flash on the player) goes to 001b3b60, which has no branch for
+                // the key and passes it to 003cea10 -> 003caca0 over the actor's +0x20 child list; what fills that list
+                // for actors is not traced (SCRIPT_HOSTING.md "Unhandled notifications"), so it is recorded.
+                if(!net_light_msgs_batch.empty()){
+                    const auto& queued=net_light_msgs_batch;
+                    for(const auto& [object,outer,end,actor]:queued)
+                        std::cout<<"cNetSpawnLightMsg (outer "<<outer<<", "<<end<<") -> "<<(actor?"actor ":"object ")<<object<<" at frame "<<frame
+                            <<(actor?": no script handler (001b3b60 -> 003cea10 -> 003caca0: the actor's +0x20 child list, not forwarded)\n"
+                                    :": no script handler (the GOB receiver -> 003cea10 -> 003caca0: empty +0x20 child list, dropped)\n");
+                }
+                // Checkpoint 133gp1 (review2 F1): the AI Sound System messages (key 004ee5c8) queued to 004ee5c0 with
+                // transport 0 since the last pump (003c9420 -> the queue 003c9350), in send order: this pump hands each
+                // to cAISoundSystem::HandleMessage 0016adb0 (ai_11.c:376), which looks the sender up by ID (0040c540) and
+                // reads the positions now. Kinds 0 / 1 reach the think-list NPCs within the radius (cause 5 also the
+                // listeners that sense the projectile's present owner); kind 2 (cause 7) reaches the directed NPC.
+                if(!ai_sound_msgs_batch.empty()){
+                    const auto& queued=ai_sound_msgs_batch;
+                    if(!combat_session)throw std::runtime_error("0016adb0: AI Sound System messages without the combat session");
+                    auto* throws=combat_session->throws();
+                    const auto actor_of_handle=[&](std::uint64_t h)->std::optional<std::size_t>{
+                        for(std::size_t k=0;k<actors.size();++k)if(actors.actor(k).handle()==h)return k;
+                        return std::nullopt;};
+                    const auto npc_of_handle=[&](std::uint64_t h)->NpcFigure*{
+                        for(auto& npc:npcs)if(actors.actor(npc.actor).handle()==h)return &npc;
+                        return nullptr;};
+                    NpcSoundWorld sound;
+                    // 0040c540: an actor still in the traversal tree (a despawned NPC leaves it at the flush 0040c5c0), or
+                    // a live thrown projectile. 0016adb0 skips an absent source;
+                    // a live class without an actor/projectile sound host stays explicit.
+                    sound.object_by_id=[&](std::int32_t id)->std::uint64_t{
+                        for(std::size_t k=0;k<combat_ids.size()&&k<actors.size();++k)
+                            if(combat_session->object_key(actors.actor(k).handle())==id)
+                                return actors.removed(k)&&!actors.traversed(k)?0:actors.actor(k).handle();
+                        if(throws){
+                            if(const auto p=throws->projectile_by_id(id))return *p;
+                            if(id>=throws->config().first_id)return 0;   // a projectile already deleted
+                        }
+                        if(combat_session->object_by_key(id)||
+                           (mission_host&&mission_host->has_receiver(static_cast<std::uint32_t>(id))))
+                            throw std::runtime_error("0016adb0: live AI sound object "+std::to_string(id)+", not an actor or projectile of the play");
+                        return 0; // native null lookup: a removed source does not make listeners hear it
+                    };
+                    // Virtual +e8 row 3: an actor's floor-root placement (as the listeners'), a projectile's +bc.
+                    sound.position=[&](std::uint64_t q)->RootVector{
+                        if(const auto k=actor_of_handle(q)){
+                            const auto m=root_placement_matrix(actors.actor(*k).floor_root_placement());
+                            return {m[12],m[13],m[14],m[15]};
+                        }
+                        if(throws)if(const auto p=throws->projectile_view(q))return p->point_bc;
+                        throw std::runtime_error("0016adb0: the position (+e8) of an object that is neither an actor nor a projectile");
+                    };
+                    sound.projectile_owner=[&](std::uint64_t q)->std::uint64_t{
+                        if(!throws)return 0;
+                        const auto p=throws->projectile_view(q);
+                        return p?p->owner:0;};
+                    // Kind 2: IsNpc(target) || IsOther(target) -> the controller's virtual Hear (the AI component's +d0, 00152fd0).
+                    // PORT: a LAN remote NPC (another console's) is not heard here; its owner console runs its AI.
+                    sound.ai_controlled=[&](std::uint64_t q){
+                        const auto* npc=npc_of_handle(q);
+                        // 134lt6: IsOther (+5c): a LAN remote NPC's controller is cNetNPC, whose IsNetNPC 002d2b20 answers 1.
+                        if(lan_net&&npc&&npc->ai&&npc->ai->is_remote())return true;
+                        return npc&&npc->ai&&!npc->ai->is_remote()&&!npc->ai->port_is_remote_controlled()&&npc->ai->perception_hosted();};
+                    sound.hear_directed=[&](std::uint64_t q,std::uint8_t cause,std::uint64_t source,float value){
+                        auto* npc=npc_of_handle(q);
+                        if(!npc||!npc->ai)throw std::runtime_error("0016adb0: a directed sound to an object without an AI controller");
+                        if(lan_net&&npc->ai->is_remote()){
+                            // 134lt6: the remote controller's Hear is cNetNPC_Sound 002d4680: while +154 <= 0 it sends
+                            // cNetNPCMsgs 0x3b (len 8: to the owner) with the cause and the source's +c, then +154 = 2.0.
+                            if(!npc->ai->remote_sound_002d4680()){std::cout<<"AI sound: 002d4680 held by +154 for actor "<<npc->actor<<"\n";return;}
+                            const auto key_of=[&](std::size_t a)->std::optional<std::uint32_t>{
+                                if(a==0)return lan_net->local_player_key();
+                                for(const auto& r:lan_remotes)if(!r.gone&&r.key&&r.figure&&r.figure->actor==a)return r.key;
+                                if(const auto n=lan_named_npcs.find(a);n!=lan_named_npcs.end())return npcs.at(n->second).actor_id;
+                                if(const auto s=spawned_npcs.find(static_cast<std::uint32_t>(a));s!=spawned_npcs.end())return s->second.c;
+                                return std::nullopt;};
+                            const auto from=actor_of_handle(source);
+                            const auto to=key_of(npc->actor);
+                            const auto from_key=from?key_of(*from):std::nullopt;
+                            if(!to||!from_key)throw std::runtime_error("002d4680: the +c of a directed sound's NPC or source is not a LAN key");
+                            lan_net->send_npc_message(*to,0x3b,8,cause,*from_key,0);
+                            std::cout<<"LAN (134lt6): 002d4680 cNetNPCMsgs 0x3b to the owner of +c 0x"<<std::hex<<*to<<" (cause "<<std::dec
+                                <<int(cause)<<", source +c 0x"<<std::hex<<*from_key<<std::dec<<")\n";
+                            return;
+                        }
+                        npc->ai->hear(actors.actor(npc->actor),cause,source,value);};
+                    sound.listeners=[&]{
+                        std::vector<std::optional<NpcSoundListener>> out;
+                        for(auto& npc:npcs){
+                            if(!npc.active||!npc.ai||npc.ai->is_remote()||npc.ai->port_is_remote_controlled()||!npc.ai->perception_hosted())continue;
+                            auto& actor=actors.actor(npc.actor);
+                            const auto m=root_placement_matrix(actor.floor_root_placement());
+                            NpcSoundListener l;
+                            l.actor=actor.handle();l.id=combat_session->object_key(actor.handle());l.life_108=actor.life_state();l.ai_58=true;
+                            l.deafness_33ac=throws?throws->senses(npc.actor).flash_33ac:0.0F;   // +33ac: 0 without the throw flow
+                            l.position={m[12],m[13],m[14],m[15]};
+                            auto* ai=npc.ai.get();const auto a=npc.actor;
+                            l.hear=[&actors,ai,a](std::uint8_t cause,std::uint64_t source,float value){
+                                ai->hear(actors.actor(a),cause,source,value);};
+                            l.sees=[&actors,ai,a](std::uint64_t seen){return ai->senses(actors.actor(a),seen);};
+                            out.emplace_back(std::move(l));
+                        }
+                        return out;
+                    };
+                    for(const auto& m:queued){
+                        npc_ai_sound_event(m,sound);
+                        std::cout<<"AI sound at frame "<<frame<<": kind "<<int(m.kind_24)<<", cause "<<int(m.cause_25)<<", from "<<m.source_id_30;
+                        if(m.kind_24==2)std::cout<<" to "<<m.target_id_34;
+                        else std::cout<<", radius "<<m.radius_2c;
+                        std::cout<<" (0016adb0)\n";
+                    }
+                }
+                for(const auto& d:object_damage){
+                    const auto id=static_cast<Word>(blast_objects->host_object(d.object).id_c);
+                    std::cout<<"Object damage at frame "<<frame<<": "<<id<<" type "<<int(d.call.type)<<" amount "<<d.call.amount
+                        <<" health "<<d.health_40<<(d.outcome.destroyed?" (destroyed: +40 = 0, +10c without a controller)":"")
+                        <<(d.outcome.message?"":", no DamageMsg (+40 was <= 0)")<<"\n"<<std::flush;
+                    if(d.outcome.network&&lan_net){
+                        // 134lt5: 003ccb00's network branch on a client: the DamageMsg (+20 2) goes to the session host,
+                        // whose 004081e0 runs the GOB's +100 (its script's DamageMsg is the host's).
+                        const auto& m=*d.outcome.network;
+                        std::uint32_t source_key=0;
+                        for(std::size_t s=0;s<actors.size();++s)
+                            if(!actors.destroyed(s)&&actors.actor(s).handle()==m.source_28){source_key=lan_actor_key(s);break;}
+                        if(!source_key&&blast_objects)
+                            source_key=blast_objects->nonactor_source_key(m.source_28).value_or(0);
+                        lan::LanNetCore::DamageSend send;
+                        send.victim_key=id;send.source_key=source_key;send.flags_20=2;send.type_2c=m.type_2c;
+                        send.category_2d=m.category_2d;send.byte_2e=d.outcome.byte_2e;send.value=m.damage_24;
+                        const bool queued=lan_net->send_damage_message(send);
+                        std::cout<<"LAN (134lt5): 003ccb00 network DamageMsg "<<m.damage_24<<" of object "<<id<<" (source 0x"<<std::hex
+                            <<source_key<<std::dec<<", +20 2, +2e "<<int(d.outcome.byte_2e)<<"): "<<(queued?"queued here":"sent to the host")
+                            <<" at frame "<<frame<<"\n";
+                    }
+                    if(!d.outcome.message)continue;
+                    const auto& m=*d.outcome.message;
+                    // Attacker: 003cc800(+28), the source's record.
+                    std::optional<Word> attacker;
+                    if(const auto h=blast_objects->host_object_index(m.source_28))attacker=static_cast<Word>(blast_objects->host_object(*h).id_c);
+                    else{
+                        std::size_t a=0;
+                        while(a<actors.size()&&actors.actor(a).handle()!=m.source_28)++a;
+                        if(a==actors.size())throw std::runtime_error("Object DamageMsg: a source that is neither an actor nor a host object");
+                        // The object-registry key: a spawned NPC's +c without its high byte (00393760 registers
+                        // id, +c = id | 1 << 24), as ActorWorldScriptNpcs::record_of_actor answers for actor damage.
+                        // 134lt10: only a spawned NPC drops the byte (its script word is the generator's ID). 004081e0
+                        // resolves a client's source key to that human's object (0040c540), whose script word here is
+                        // its full ID (002c6b70's figure: (peer + 1) << 24 | the player's ID), not the host player's.
+                        const auto spawned=spawned_npcs.find(static_cast<std::uint32_t>(a));
+                        attacker=spawned!=spawned_npcs.end()?static_cast<Word>(spawned->second.id)
+                                                             :static_cast<Word>(combat_ids.at(a));
+                    }
+                    const bool handled=mission_host->deliver_object_damage(id,attacker,m.damage_24,m.type_2c,m.category_2d);
+                    std::cout<<"DamageMsg "<<m.damage_24<<" from "<<*attacker<<" -> object "<<id<<" at frame "<<frame
+                        <<(handled?": script handler":": no script handler (003cea10 -> 003caca0: empty +0x20 child list, dropped)")<<"\n";
+                }
+                if(blast_objects)for(const auto& b:blast_objects->take_damage()){
+                    std::cout<<"Blast damage at frame "<<frame<<": "<<combat_ids.at(b.actor)<<" type "<<int(b.call.type)<<" amount "<<b.call.amount
+                        <<" health "<<actors.actor(b.actor).health().health_40;
+                    if(b.outcome.record.death_code)std::cout<<" (death code "<<*b.outcome.record.death_code<<")";
+                    std::cout<<"\n";
+                }
                 // The floor chooser's replies (MSGGAME_MENU_CHOICE, posted by 0045bdf0 / 0045bf80) to the lifts' 00214640
                 // -> 00214aa0, then the lifts' notices to themselves and the call buttons' forwarded triggers, as posted.
-                if(gui_overlay_draw&&!gui_overlay_draw->lift_replies.empty()){
-                    const auto replies=std::move(gui_overlay_draw->lift_replies);gui_overlay_draw->lift_replies.clear();
+                if(gui_overlay_draw&&!lift_reply_batch.empty()){
+                    const auto& replies=lift_reply_batch;
                     for(const auto& r:replies){
                         // A script's SetMenuReceiver (00175d60) can name any GOBJ; only the lifts' 00214640 is hosted.
                         if(!lift_world.find(r.lift))throw std::runtime_error("MSGGAME_MENU_CHOICE "+std::to_string(r.row)+" (003c9420 from 0045be68 / 0045bfe8) to GOBJ "
@@ -19575,9 +19609,9 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         drain_lift(r.lift,lift,false);
                     }
                 }
-                if(mission_host&&(!lift_notices.empty()||!lift_triggers.empty())){
-                    const auto notices=std::move(lift_notices);lift_notices.clear();
-                    const auto triggers=std::move(lift_triggers);lift_triggers.clear();
+                if(mission_host&&(!lift_notices_batch.empty()||!lift_triggers_batch.empty())){
+                    const auto& notices=lift_notices_batch;
+                    const auto& triggers=lift_triggers_batch;
                     for(const auto& n:notices){
                         const bool handled=play::filter_queued_message(lan_net,[&]{return mission_host->deliver_lift_notice(n.lift,n.elevator,n.action,n.data);});
                         auto& lift=lift_world.at(n.lift);
@@ -19603,33 +19637,18 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             // (SND:) references (queued for the next pump).
                             std::cout<<"Lift "<<t.lift<<": trigger "<<t.clone.action<<" forwarded to 00219070 (restart, PathedNotice 1)\n";
                             lift.receive_forwarded_trigger();
-                            pathed_native_effects(t.lift,sound_triggers_next);
+                            pathed_native_effects(t.lift,sound_triggers);
                         }
                         drain_lift(t.lift,lift,!taken);
                     }
                 }
                 // The pathed objects' queued notices in this frame's message pump (before the actors' messages).
-                if(mission_host)for(const auto& d:pathed_objects.pump()){
-                    if(d.message.kind==ObjectMessage::Kind::trigger){
-                        // Trigger(PathedGOBJ) 00211350's GOBJTriggerEventMsg; untaken, the receiver 00219070 restarts the
-                        // motion (+dc 0, +e0 0, PathedNotice 1 to itself), plays its +e4 sound (0 for kind 2: 00219c88; a lift door extra's O_PASSENG_OPEN, 132el8)
-                        // and forwards a trigger to its class-0xb references.
-                        if(d.outcome==ObjectDelivery::Outcome::native_consumed)pathed_native_effects(d.receiver,sound_triggers_next);
-                        std::cout<<"GOBJTriggerEventMsg "<<d.message.action<<" -> pathed "<<d.receiver<<" at frame "<<frame
-                            <<(d.outcome==ObjectDelivery::Outcome::intercepted?": script handler"
-                              :d.outcome==ObjectDelivery::Outcome::native_consumed?": no script handler, 00219070 restarts the motion"
-                              :": stale")<<"\n";
-                        continue;
-                    }
-                    std::cout<<"PathedNotice "<<d.message.action<<" (waypoint "<<d.message.waypoint<<") -> "<<d.receiver<<" at frame "<<frame
-                        <<(d.outcome==ObjectDelivery::Outcome::intercepted?": script handler"
-                            :": no script handler (00219070 -> 003cea10 -> 003caca0: empty +0x20 child list, dropped)")<<"\n";
-                }
+                if(pathed_batch)pathed_batch->deliver_through(std::numeric_limits<std::uint64_t>::max());
                 // The boxes' EnableMsg / DisableMsg to generators queued since the last pump (the load-time ones at frame 0;
                 // a box event's during the actor step, before the generators' prelogic queues its SpawnedNPCMsgs). Each is offered
                 // to the generator's script filter first (003c8de0); unhandled, its receiver 00221610 dispatches by authority.
-                if(mission_host&&!generator_link_msgs.empty()){
-                    const auto queued=std::move(generator_link_msgs);generator_link_msgs.clear();
+                if(mission_host&&!generator_link_msgs_batch.empty()){
+                    const auto& queued=generator_link_msgs_batch;
                     for(const auto& [generator,enable,occupant]:queued){
                         const bool load_time=generator_load_links_left>0;
                         if(load_time)--generator_load_links_left;
@@ -19663,14 +19682,13 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 // still permits generic handlers; 00210a30 filters before 00212c80 native play / stop.
                 // Checkpoint 132sx12: 00219070's triggers queued in the last pump go first (they were posted before this
                 // frame's box messages); 00212c80's trigger branch 00212cb4..00212d44.
-                if(sound_world)for(const auto key:std::exchange(sound_triggers,{})){
+                if(sound_world)for(const auto key:sound_trigger_batch){
                     std::cout<<"GOBJTriggerEventMsg -> sound object "<<key<<" "<<sound_world->record(key).name<<" at frame "<<frame<<": 00212c80 trigger\n";
                     if(mission_host&&play::filter_queued_message(lan_net,[&]{return mission_host->deliver_sound_message(key,std::nullopt);}))continue;
                     sound_world->message(key,SoundGobjWorld::Message::trigger_4f5440);
                 }
-                sound_triggers=std::exchange(sound_triggers_next,{});
-                if(sound_world&&!sound_link_msgs.empty()){
-                    const auto queued=std::move(sound_link_msgs);sound_link_msgs.clear();
+                if(sound_world&&!sound_link_msgs_batch.empty()){
+                    const auto& queued=sound_link_msgs_batch;
                     for(const auto& [key,enable]:queued){
                         const auto& r=sound_world->record(key);
                         std::cout<<(enable?"EnableMsg":"DisableMsg")<<" -> sound object "<<key<<" "<<r.name<<" at frame "<<frame
@@ -19686,8 +19704,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 // then +2c = 0. The load loop's (cHotbox_ctor 00172ae0) reach the object before any zone activation, while
                 // +2d is cGOBJ_ctor's 0: only +2c is written. Runtime deactivation also removes the
                 // existing hosted GOB identity from the target manager (0021abc0 -> 0022c720).
-                if(mission_host&&!gob_link_msgs.empty()){
-                    const auto queued=std::move(gob_link_msgs);gob_link_msgs.clear();
+                if(mission_host&&!gob_link_msgs_batch.empty()){
+                    const auto& queued=gob_link_msgs_batch;
                     for(const auto& [key,enable]:queued){
                         const bool load_time=gob_load_links_left>0;
                         if(load_time)--gob_load_links_left;
@@ -19707,8 +19725,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 // Checkpoint 132bp: the CrateInteractMsgs the pickup menu sent last frame. The script handler is selected
                 // first (003c8de0); unhandled, the backpack receiver 00254600 passes it to 003cea10, whose 003caca0 walks
                 // the crate's +20 child list (empty: 00257f30 leaves +20 = 0, +24 = +28 = bp + 24).
-                if(mission_host&&combat_session&&!crate_msgs.empty()){
-                    const auto queued=std::move(crate_msgs);crate_msgs.clear();
+                if(mission_host&&combat_session&&!crate_msgs_batch.empty()){
+                    const auto& queued=crate_msgs_batch;
                     for(const auto& m:queued){
                         const auto& b=combat_session->backpacks().at(m.backpack);
                         if(!play::backpack_notice_target_live(b))continue;
@@ -19724,8 +19742,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 // Checkpoint 132zf5: the InventoryMsgs the kind-5 take (002523b0) sent last frame, selected like the
                 // CrateInteractMsg: the script handler first (003c8de0), else 00254600 -> 003cea10 -> 003caca0 over
                 // the backpack's +20 child list (empty for an NPC's dead drop: 00257640 leaves +20 = 0).
-                if(mission_host&&combat_session&&!inventory_msgs.empty()){
-                    const auto queued=std::move(inventory_msgs);inventory_msgs.clear();
+                if(mission_host&&combat_session&&!inventory_msgs_batch.empty()){
+                    const auto& queued=inventory_msgs_batch;
                     for(const auto& m:queued){
                         const auto& b=combat_session->backpacks().at(m.backpack);
                         if(!play::backpack_notice_target_live(b))continue;
@@ -19738,8 +19756,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     }
                 }
                 // SP local generator notices retain lazy GetNPC; network notices use the shared pump above.
-                if(!local_generator_notices.empty()){
-                    const auto queued=std::move(local_generator_notices);local_generator_notices.clear();
+                if(!local_generator_notices_batch.empty()){
+                    const auto& queued=local_generator_notices_batch;
                     for(const auto& notice:queued){
                         const bool handled=mission_host&&mission_host->deliver_generator_notice_resolved(notice.generator,notice.kind,
                             [&,actor=notice.actor]()->std::optional<std::uint32_t>{return spawned_npcs.at(actor).id;});
@@ -19747,6 +19765,20 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             <<" (actor slot "<<notice.actor<<") at frame "<<frame<<(handled?": script handler":": no script handler")<<"\n";
                     }
                 }
+                };
+                // Hold the pathed snapshot while the other local families take
+                // theirs and deliver. Lift/NI-generated door messages stay pending.
+                const auto dispatch_local=[&](const GameSoundManager::MessagePump* sound_batch){
+                    if(mission_host)pathed_objects.pump(
+                        [&](const PathWorld::MessagePump& batch){deliver_local_messages(&batch,sound_batch);},pathed_completed);
+                    else deliver_local_messages(nullptr,sound_batch);
+                };
+                // The sound frame/mix follows the composed message delivery.
+                // The Vita pump keeps its existing recursive host lock while
+                // the borrowed snapshot is live; paused/debrief calls use the
+                // original sound-only path via the default dispatch argument.
+                if(game_sound)sound_step(step_dt,[&](const GameSoundManager::MessagePump& batch){dispatch_local(&batch);});
+                else dispatch_local(nullptr);
                 if(prof)prof->add(FrameProfile::script,std::chrono::duration<double>(std::chrono::steady_clock::now()-script_messages_begin).count());
                 // 00133420: every registered object's update in registration order; the pathed objects precede the actors.
                 OMEGA_ZONE_LAP(step_laps,"sim.messages");
@@ -21674,19 +21706,12 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     }
                 }
                 actor_contacts.clear();
-                // Checkpoint 132ia1b: the effects of the 00219070 runs in this step's actor pump (type-8 box triggers);
-                // the SND: references' triggers go to the next pump's list. Port: the +e4 sound is played here, after
-                // the step, rather than inside the actor's pump.
                 OMEGA_ZONE_LAP(step_laps,"sim.actors");
 #if defined(OMEGA_VITA_DEBUG_PROFILER)
                 for(const auto& npc:npcs)
                     if(npc.ai&&npc.ai->generator_spawned()&&!actors.destroyed(npc.actor)&&actors.actor(npc.actor).eligible())
                         npc.ai->debug_observe_startup_motion(actors.actor(npc.actor));
 #endif
-                for(const auto receiver:std::exchange(pathed_direct_triggers,{})){
-                    std::cout<<"Pathed object "<<receiver<<": type-8 box trigger taken by 00219070 at frame "<<frame<<"\n";
-                    pathed_native_effects(receiver,sound_triggers);
-                }
                 // 00187e8c / 00187eb8: the player's damage pair 0026bde0(0, 1, 0, 1, n / 30) and
                 // 0026bde0(0, 0, 0x7f or 0xe1, 1, (n + 5) / 30) (actor_damage.cpp), in event order.
                 for(const auto& f:world_frames)for(const auto& e:f.damage_events)

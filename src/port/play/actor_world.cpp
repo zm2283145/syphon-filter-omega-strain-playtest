@@ -211,6 +211,9 @@ void ActorWorld::set_collision_owner(std::uint64_t handle,const CollisionMatrix&
     else world_->set_owner_velocity(handle,velocity);
 }
 std::vector<SoloActorFrame> ActorWorld::step(std::span<const SoloActorFrameInput> inputs){
+    return step(inputs,{});
+}
+std::vector<SoloActorFrame> ActorWorld::step(std::span<const SoloActorFrameInput> inputs,const ActorMessageDispatch& dispatch){
     if(inputs.size()!=actors_.size())throw std::runtime_error("Actor world: one input per actor");
     stepping_=true;
     struct StepEnd{bool& b;~StepEnd(){b=false;}} step_end{stepping_};
@@ -256,7 +259,7 @@ std::vector<SoloActorFrame> ActorWorld::step(std::span<const SoloActorFrameInput
             late_indices.push_back(next);
             return SoloActorSimulation::AppendedActor{actors_[next++].get(),&late_frames.back(),&late_input};
         };
-    SoloActorSimulation::run_frame(list,live_inputs,live_frames,services,later,appended,std::span<const bool>(traverse.get(),live.size()));
+    SoloActorSimulation::run_frame(list,live_inputs,live_frames,services,later,appended,std::span<const bool>(traverse.get(),live.size()),dispatch);
     world_->clear_owner_velocities();
     ++frame_counter_;
     std::vector<SoloActorFrame> frames(actors_.size());

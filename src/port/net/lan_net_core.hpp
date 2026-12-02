@@ -1853,9 +1853,22 @@ public:
     void queue_world_message(const void* owner, std::function<void()> deliver,
                              std::optional<std::uint64_t> reserved_order = {});
     void clear_world_messages(const void* owner);
+    // Borrowed only during WorldMessageDispatch, after all LAN entries have
+    // been cloned into one active snapshot. Pending sends remain separate.
+    // The caller must drain this snapshot before returning; load-pump and
+    // recursive-pump guards remain active throughout the callback.
+    struct WorldMessagePump {
+        std::function<std::optional<std::uint64_t>()> next_order;
+        std::function<void(std::uint64_t)> deliver_through;
+    };
+    using WorldMessageDispatch=std::function<void(const WorldMessagePump&)>;
     void pump_world_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
         const std::function<bool(std::uint32_t)>& script_filter,
         const std::function<void(const GeneratorNotice&)>& deliver_generator);
+    void pump_world_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
+        const std::function<bool(std::uint32_t)>& script_filter,
+        const std::function<void(const GeneratorNotice&)>& deliver_generator,
+        const WorldMessageDispatch& dispatch);
     std::optional<std::uint32_t> generator_notice_subject(const GeneratorNotice& notice);
     std::optional<std::uint32_t> generator_notice_target(const GeneratorNotice& notice) const;
     // After an unhandled filter: current native virtual and ID; no second magic check.
@@ -2095,8 +2108,10 @@ private:
     void release_queued_message(std::uint32_t clone, std::uint32_t line = 0x132);
     void pump_actor_messages(const std::function<void(const RemoteNetPath&)>& deliver_path, bool paths, bool notices,
                              const std::function<bool(std::uint32_t)>& script_filter = {},
-                             const std::function<void(const GeneratorNotice&)>& deliver_generator = {});
+                             const std::function<void(const GeneratorNotice&)>& deliver_generator = {},
+                             const WorldMessageDispatch& dispatch = {});
     std::uint64_t next_actor_message_order_{};
+    std::uint64_t reserve_actor_message_order();
     void append_human_lifecycle(RemoteHumanLifecycle event);
     struct QueuedWorldMessage {
         const void* owner;

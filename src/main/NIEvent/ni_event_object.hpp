@@ -329,6 +329,13 @@ public:
     // 003c8c70: discard pending values; an active delivery snapshot survives.
     void clear_pending();
     void deliver();
+    // Borrowed view of the already-taken standalone snapshot. Dispatch must
+    // drain it before returning; newly queued child messages remain pending.
+    struct MessagePump {
+        std::function<std::optional<std::uint64_t>()> next_order;
+        std::function<void(std::uint64_t)> deliver_through;
+    };
+    void deliver(const std::function<void(const MessagePump&)>& dispatch);
     // 0023a560 / 00237b50 for every object in load order (roots only).
     void update(float dt);
     // 00224330 / 00224180 on a member: virtual +5c(1/0) -> 0023c100 walks to
@@ -444,7 +451,7 @@ private:
         std::int32_t camera_ce0{};
         bool camera_ce4{true};
     };
-    struct Message { int node{}; bool notice{}; int mode{}; bool byte_20{}; std::int32_t value_24{}; bool beam{}; bool received_beam{}; std::uint64_t actor{}; std::uint32_t flags{}; bool human_seen{}; bool received_human_seen{}; std::optional<std::uint32_t> who{}; std::uint64_t who_generation{},target_generation{}; };
+    struct Message { int node{}; bool notice{}; int mode{}; bool byte_20{}; std::int32_t value_24{}; bool beam{}; bool received_beam{}; std::uint64_t actor{}; std::uint32_t flags{}; bool human_seen{}; bool received_human_seen{}; std::optional<std::uint32_t> who{}; std::uint64_t who_generation{},target_generation{},order{}; };
     int find(std::uint32_t id) const;
     int need(std::uint32_t id, const char* what) const;
     void queue_message(const Message& message);
