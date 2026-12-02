@@ -2475,7 +2475,8 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                     if (!byte) unhosted(0x245750, "an embedded NUL in cNetTimerMsg's localization key");
                     timer.label_key.push_back(byte);
                 }
-                global_timers_.push_back(std::move(timer));
+                if(auto receiver=global_timer_receiver_)receiver(timer);
+                else global_timers_.push_back(std::move(timer));
                 ++global_timers_received_;
             } else if (id == static_cast<std::int32_t>(m.read(0x4f8588))) {
                 if (len != 8) unhosted(0x2679f0, "an invalid cNetLocalTimerMsg payload size");
@@ -2778,12 +2779,16 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 ++quick_chats_received_;
             } else if (id == static_cast<std::int32_t>(m.read(0x586160))) {
                 if (len != 8) unhosted(0x45ebc0, "an invalid cDisplayClientInteractMsg payload size");
-                client_interacts_.push_back({static_cast<std::uint16_t>(origin), m.read(data) >> 2,
-                    false, static_cast<std::int32_t>(m.read(data + 0xc)), m.read(data + 0x10)});
+                const RemoteClientInteract prompt{static_cast<std::uint16_t>(origin), m.read(data) >> 2,
+                    false, static_cast<std::int32_t>(m.read(data + 0xc)), m.read(data + 0x10)};
+                if(auto receiver=client_interact_receiver_)receiver(prompt);
+                else client_interacts_.push_back(prompt);
             } else if (id == static_cast<std::int32_t>(m.read(0x586178))) {
                 if (len != 0) unhosted(0x45eb70, "an invalid cClearClientInteractMsg payload size");
-                client_interacts_.push_back({static_cast<std::uint16_t>(origin), m.read(data) >> 2,
-                    true, -1, 0});
+                const RemoteClientInteract prompt{static_cast<std::uint16_t>(origin), m.read(data) >> 2,
+                    true, -1, 0};
+                if(auto receiver=client_interact_receiver_)receiver(prompt);
+                else client_interacts_.push_back(prompt);
             } else if (id == static_cast<std::int32_t>(m.read(0x587fc8))) {
                 if (len != 4) unhosted(0x470b20, "an invalid cNetInventoryMsg payload size");
                 // 002822f0 resolves cNetObj_GetNetSystem before 00470b20 applies
@@ -8296,6 +8301,8 @@ void LanNetCore::finish_level_teardown(bool retain_session) {
     end_level_receiver_ = {};
     agent_update_receiver_ = {};
     kick_receiver_ = {};
+    global_timer_receiver_ = {};
+    client_interact_receiver_ = {};
     personal_timer_receiver_ = {};
     generator_receiver_ = {};
     generator_activation_receiver_ = {};
@@ -8492,6 +8499,16 @@ bool LanNetCore::take_quit_request() {
     if (!memory_.read(dme::kQuitRequest, 1)) return false;
     memory_.write(dme::kQuitRequest, 1, 0);
     return true;
+}
+
+void LanNetCore::set_global_timer_receiver(std::function<void(const RemoteGlobalTimer&)> receiver){
+    if(pump_.joinable())throw std::logic_error("UI receiver binding during background load pump");
+    global_timer_receiver_=std::move(receiver);
+}
+
+void LanNetCore::set_client_interact_receiver(std::function<void(const RemoteClientInteract&)> receiver){
+    if(pump_.joinable())throw std::logic_error("UI receiver binding during background load pump");
+    client_interact_receiver_=std::move(receiver);
 }
 
 void LanNetCore::set_personal_timer_receiver(std::function<void(const RemotePersonalTimer&)> receiver){
@@ -9143,6 +9160,8 @@ void LanNetCore::start_load_pump() {
 }
 
 void LanNetCore::resume_load_pump() {
+    if(global_timer_receiver_)throw std::logic_error("Background load pump cannot run a bound UI gameplay receiver");
+    if(client_interact_receiver_)throw std::logic_error("Background load pump cannot run a bound UI gameplay receiver");
     if(personal_timer_receiver_)throw std::logic_error("Background load pump cannot run a bound personal timer gameplay receiver");
     if(kick_receiver_)throw std::logic_error("Background load pump cannot run a bound kick gameplay receiver");
     if(agent_update_receiver_)throw std::logic_error("Background load pump cannot run a bound AgentData gameplay receiver");

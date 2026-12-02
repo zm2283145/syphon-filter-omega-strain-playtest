@@ -624,6 +624,7 @@ public:
     };
     void send_global_timer(float end, std::string_view label_key);
     std::vector<RemoteGlobalTimer> take_global_timers();
+    void set_global_timer_receiver(std::function<void(const RemoteGlobalTimer&)> receiver);
     std::uint32_t global_timers_sent() const { return global_timers_sent_; }
     std::uint32_t global_timers_received() const { return global_timers_received_; }
     // 00267860 / 00269880 / 002679f0: cNetLocalTimerMsg is generic cNetMsg
@@ -656,6 +657,7 @@ public:
                                       std::uint8_t button);
     void send_clear_client_interact(std::uint32_t recipient);
     std::vector<RemoteClientInteract> take_client_interacts();
+    void set_client_interact_receiver(std::function<void(const RemoteClientInteract&)> receiver);
     std::uint32_t personal_timers_sent() const { return personal_timers_sent_; }
     std::uint32_t personal_timers_received() const { return personal_timers_received_; }
     // 00186f30 / 001ba510 / 00187230: cNetUpdateStatsMsg is generic inner ID
@@ -2381,6 +2383,8 @@ private:
     std::function<void(const RemoteEndLevel&)> end_level_receiver_;
     std::vector<RemoteKick> kicks_;
     std::function<void(const RemoteKick&)> kick_receiver_;
+    std::function<void(const RemoteGlobalTimer&)> global_timer_receiver_;
+    std::function<void(const RemoteClientInteract&)> client_interact_receiver_;
     std::function<void(const RemotePersonalTimer&)> personal_timer_receiver_;
     std::uint32_t end_levels_sent_ = 0, end_levels_received_ = 0;
     std::vector<RemoteBlast> remote_blasts_;

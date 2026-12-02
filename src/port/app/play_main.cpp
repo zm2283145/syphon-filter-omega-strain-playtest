@@ -52,6 +52,7 @@
 #include "objectives_overlay.hpp"
 #include "hud_update.hpp"
 #include "network_personal_timer.hpp"
+#include "network_ui_receivers.hpp"
 #include "profile_awards.hpp"
 #include "loading_screen_host.hpp"
 #include "host_window.hpp"
@@ -16920,10 +16921,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         std::optional<std::uint8_t> level_end_next;   // 001690f0's next state at the level end
         bool level_end_retain_network=false;
         if(lan_net&&frontend_app&&gui_overlay_draw&&gui_overlay_draw->menu&&!native_flow)lan_end_results=true;
-        struct EndLevelBinding {
-            lan::LanNetCore* net;
-            ~EndLevelBinding(){if(net){net->set_end_level_receiver({});net->set_agent_update_receiver({});net->set_kick_receiver({});net->set_personal_timer_receiver({});net->set_lobby_exit({});}}
-        } end_level_binding{nullptr};
+        NetworkUiReceiverBinding end_level_binding{nullptr};
         if(lan_net){
             end_level_binding.net=lan_net;
             const auto receive_timer=[&](const lan::LanNetCore::RemotePersonalTimer& timer){
@@ -16939,6 +16937,38 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             };
             for(const auto& timer:lan_net->take_personal_timers())receive_timer(timer);
             lan_net->set_personal_timer_receiver(receive_timer);
+            const auto receive_global_timer=[&](const lan::LanNetCore::RemoteGlobalTimer& timer){
+                        if(!timer_host||!mission_host)
+                            throw std::runtime_error("00245750: cNetTimerMsg received without the mission HUD timer host");
+                        std::optional<std::string> label;
+                        if(!timer.label_key.empty()){
+                            const auto& loc=mission_host->objectives().inputs().localization;
+                            if(!loc)throw std::runtime_error("00245750: cNetTimerMsg GetString needs the localization");
+                            if(const auto r=loc->resolve(timer.label_key))label=std::string(*r);
+                        }
+                        hud_timer_start(timer_host->fields.timer_6c4,timer.end,label?label->c_str():nullptr,*timer_host);
+                        std::cout<<"LAN cNetTimerMsg ID 16 from client "<<timer.origin<<" applied at frame "<<frame
+                            <<": absolute end "<<timer.end<<(timer.label_key.empty()?std::string(", no label"):
+                                ", label "+timer.label_key+" -> "+(label?"\""+*label+"\"":std::string("(null)")))
+                            <<" (received, no E_TIMER echo)\n";
+            };
+            for(const auto& timer:lan_net->take_global_timers())receive_global_timer(timer);
+            lan_net->set_global_timer_receiver(receive_global_timer);
+            const auto receive_prompt=[&](const lan::LanNetCore::RemoteClientInteract& prompt){
+                        // The original callbacks 0045ebc0/0045eb70 act on the
+                        // receiving console's HUD only; no network echo.
+                        if(prompt.clear){
+                            game_screen_clear_interact(game_screen_interact?&*game_screen_interact:nullptr,static_cast<bool>(hud_object));
+                        }else if(prompt.localization_index!=-1){
+                            if(!mission_host)throw std::runtime_error("0045ebc0: client interact without mission host");
+                            const auto& loc=mission_host->objectives().inputs().localization;
+                            if(!loc)throw std::runtime_error("0045ebc0: client interact without localization");
+                            game_screen_receive_client_interact(game_screen_interact?&*game_screen_interact:nullptr,static_cast<bool>(hud_object),
+                                prompt.localization_index,prompt.button,*loc);
+                        }
+            };
+            for(const auto& prompt:lan_net->take_client_interacts())receive_prompt(prompt);
+            lan_net->set_client_interact_receiver(receive_prompt);
         }
         if(lan_net&&frontend_app){
             end_level_binding.net=lan_net;
@@ -17414,34 +17444,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         std::cout<<"LAN "<<(sound.stop?"StopMusic":"PlayMusic")<<" received from client "<<sound.origin
                             <<" at frame "<<frame<<": "<<sound.name<<" (+20 = 1)\n";
                     });
-                    for(const auto& timer:lan_net->take_global_timers()){
-                        if(!timer_host||!mission_host)
-                            throw std::runtime_error("00245750: cNetTimerMsg received without the mission HUD timer host");
-                        std::optional<std::string> label;
-                        if(!timer.label_key.empty()){
-                            const auto& loc=mission_host->objectives().inputs().localization;
-                            if(!loc)throw std::runtime_error("00245750: cNetTimerMsg GetString needs the localization");
-                            if(const auto r=loc->resolve(timer.label_key))label=std::string(*r);
-                        }
-                        hud_timer_start(timer_host->fields.timer_6c4,timer.end,label?label->c_str():nullptr,*timer_host);
-                        std::cout<<"LAN cNetTimerMsg ID 16 from client "<<timer.origin<<" applied at frame "<<frame
-                            <<": absolute end "<<timer.end<<(timer.label_key.empty()?std::string(", no label"):
-                                ", label "+timer.label_key+" -> "+(label?"\""+*label+"\"":std::string("(null)")))
-                            <<" (received, no E_TIMER echo)\n";
-                    }
-                    for(const auto& prompt:lan_net->take_client_interacts()){
-                        // The original callbacks 0045ebc0/0045eb70 act on the
-                        // receiving console's HUD only; no network echo.
-                        if(!hud_object||!game_screen_interact)continue;
-                        if(prompt.clear){
-                            game_screen_clear_interact(&*game_screen_interact,true);
-                        }else if(prompt.localization_index!=-1){
-                            const auto& loc=mission_host->objectives().inputs().localization;
-                            if(!loc)throw std::runtime_error("0045ebc0: client interact without localization");
-                            game_screen_receive_client_interact(&*game_screen_interact,true,
-                                prompt.localization_index,prompt.button,*loc);
-                        }
-                    }
                     lan_backpacks(frame);
                     // 134lt13: 0015a440's network half for every NPC figure with an AI controller (LanNetCore's block, by
                     // the figure's LAN key; nothing for a key without a block or an enabled item).
