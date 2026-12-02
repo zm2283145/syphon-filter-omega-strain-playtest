@@ -13854,12 +13854,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     break;
                 }
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::typed_action:
-                    if(event.typed_action.target_token)play::deliver_network_typed_action(actors,lan_remote_play_tokens,event.typed_action,
-                        [&]{return combat_session?combat_session->throws():nullptr;},lan_actor_of_key,
-                        play::network_object_resolver([&]{return mission_host.get();}),
-                        lan_combat_receive,
-                        play::network_support_resolver(gob_collision_handle));
-                    else play::deliver_network_local_typed_action(actors,*lan_net,event.typed_action,
+                    play::deliver_network_local_typed_action(actors,*lan_net,event.typed_action,
                         [&]{return combat_session?combat_session->throws():nullptr;},lan_actor_of_key,
                         play::network_object_resolver([&]{return mission_host.get();}),lan_combat_receive,
                         play::network_support_resolver(gob_collision_handle));break;
