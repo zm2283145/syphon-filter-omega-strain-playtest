@@ -5902,7 +5902,7 @@ void LanNetCore::mirror_actor_team_0016f490(std::uint32_t key, std::int32_t valu
     if (!actor) actor = npc_block(key); // unknown identity remains an explicit boundary
     // Unlike invulnerability/speed, 0016f490 does NOT test actor +14.
     if (const auto link = memory_.read(actor + 0x3584))
-        memory_.write(link + 0x30, 4, std::bit_cast<std::uint32_t>(value));
+        memory_.write(link + 0x30, 2, std::bit_cast<std::uint32_t>(value));
 }
 
 void LanNetCore::mirror_actor_invulnerability(std::uint32_t key, bool value, std::uint8_t actual_byte_14) {
