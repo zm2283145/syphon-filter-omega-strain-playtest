@@ -16949,15 +16949,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 if(ready)std::cout<<"LAN ending: all present remote AgentData ready at frame "<<frame<<"\n";
                 return ready;
             };
-            services.host_left_game=[&]{
-                lan_net->memory().write(0x5721d8,1,1);
-                lan_net->memory().write(0x5723b0,1,2);
-                if(hud_object){
-                    const auto message=gui_overlay_draw->strings.resolve("HOST_LEFTGAME");
-                    if(!message)throw std::runtime_error("0020e350: missing HOST_LEFTGAME string");
-                    hud_object->notice(std::string(*message));
-                }
-            };
+            services.host_left_game=[&]{lan_net->set_host_left_game_notice();};
             sim.set_level_end_network(std::move(services));
             end_level_binding.net=lan_net;
             lan_net->set_end_level_receiver([&](const lan::LanNetCore::RemoteEndLevel& end){

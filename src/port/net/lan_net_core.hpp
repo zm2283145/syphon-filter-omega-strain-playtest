@@ -1216,6 +1216,7 @@ public:
     void send_kick(std::int32_t victim_client);
     std::vector<RemoteKick> take_kicks();
     void set_kick_quit_notice(const std::optional<std::string>& message);
+    void set_host_left_game_notice();
     // 0021a200 / 002c6370: direct category-2 cNetCreateBlastMsg (ID 22).
     // A received record is consumed by the play only if its source GOBJ is
     // still present; Blast_Prepare there runs with quiet=1.

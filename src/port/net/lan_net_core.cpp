@@ -8462,6 +8462,17 @@ void LanNetCore::set_kick_quit_notice(const std::optional<std::string>& message)
         memory_.write(0x5721f0+i,1,message&&i<message->size()?static_cast<std::uint8_t>((*message)[i]):0);
 }
 
+void LanNetCore::set_host_left_game_notice() {
+    if(pump_.joinable())throw std::runtime_error("LAN host-left notice during background load pump");
+    // 0020e350, after its in-level/state/quit==1 gates and before Restart.
+    memory_.write(dme::kQuitRequest,1,1);
+    memory_.write(0x5723b0,1,2);
+    constexpr std::string_view key="HOST_LEFTGAME";
+    for(std::uint32_t i=0;i<16;++i)
+        memory_.write(dme::kQuitText+i,1,i<key.size()?static_cast<std::uint8_t>(key[i]):0);
+    memory_.write(0x5721f0,1,0); // only the terminator; later inline bytes survive
+}
+
 std::string LanNetCore::quit_text() {
     std::string text;
     for (std::uint32_t k = 0; k < 16; ++k) {
