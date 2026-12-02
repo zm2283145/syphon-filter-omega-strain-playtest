@@ -93,6 +93,7 @@
 #include "ni_event_object.hpp"
 #include "sound_gobj.hpp"
 #include "sound_gobj_message.hpp"
+#include "pathed_sound_effects.hpp"
 #include "queued_script_filter.hpp"
 #include "mission_script_npcs.hpp"
 #include "generated_body_target.hpp"
@@ -8133,45 +8134,12 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         // Checkpoint 132vo2: the SND: sound objects (00212ee0; built with the sound manager) and the type-1/6/7
         // boxes' EnableMsg / DisableMsg (transport 0) to them, queued for the next pump.
         std::optional<SoundGobjWorld> sound_world;
-        // Checkpoint 132el8: a lift's door extra holds the +e4 descriptor 00215b88 builds for it (00215c90:
-        // 001ca010(d, 0, "O_PASSENG_OPEN" 004a4610, the extra, 0)); every other PathedGOBJ's +e4 is 0 (00219c88).
-        // 00219070 (0021910c..00219160) and 00216cd8 play it: 0020f990(msg, +e4, the extra), +20 = 1, 003c9420(msg,
-        // 004ffb50, 1), delivered at once (EE goldens tests/pathed_mode3_goldens.hpp: the sound rows).
         const auto door_extra_sound=[&](std::uint32_t object,const char* at){
-            bool extra=false;
-            for(const auto& o:population.objects)if(o.kind==3)for(const auto& x:o.extra_references)extra|=((x[0]<<16)|x[1])==object;
-            if(!extra)return;
-            std::cout<<"Pathed object "<<object<<" ("<<at<<"): play 0020f990 +e4 'O_PASSENG_OPEN' (lift door extra) -> 004ffb50\n";
-            if(!game_sound)return;
-            const auto desc=game_sound->request(0,"O_PASSENG_OPEN",object,0);
-            auto m=game_sound->owned_play(desc,object);
-            m.flag_20=1;
-            game_sound->deliver(m);
+            play::pathed_door_extra_sound(population,game_sound.get(),object,at,std::cout);
         };
-        // 00219070's native effects after it restarts the motion: the +e4 sound, then the class-0xb reference
-        // triggers (queued: `queue` is the list the next pump delivers).
         const auto pathed_native_effects=[&](std::uint32_t receiver,std::vector<std::uint32_t>& queue){
-            door_extra_sound(receiver,"00219070");
-            // Checkpoint 132sx12: 00219168..00219230: for each +7c reference in order, its class byte +49 (lbu: a
-            // null reference faults); class 0xb (an SND: SoundGOBJ, 00212ee0) gets a GOBJTriggerEventMsg (key
-            // 004f5440, vtable 004daf10, +24 / +28 / +2c / +30 = 0) by 003c9420(msg, ref, 0): queued for the next
-            // pump, where 00212c80 takes it (no script is bound to an SND: object). GOB records (0021add0: 0xf,
-            // 0xe for no_vum), nodes (0xa), NIE: objects (0x10), terrain (1) and boxes (8) are skipped.
-            if(!pathed_references.contains(receiver))return;
-            for(const auto key:pathed_references.at(receiver)){
-                if(sound_world&&sound_world->contains(key)){
-                    queue.push_back(key);
-                    std::cout<<"Pathed object "<<receiver<<" (00219070): GOBJTriggerEventMsg -> sound object "<<key<<" (queued)\n";
-                    continue;
-                }
-                const bool other_class=std::any_of(population.objects.begin(),population.objects.end(),[key](const PopulationObject& x){return x.id==key;})
-                    ||std::any_of(population.nodes.begin(),population.nodes.end(),[key](const auto& x){return x.id==key;})
-                    ||std::any_of(population.event_objects.begin(),population.event_objects.end(),[key](const auto& x){return x.id==key;})
-                    ||std::any_of(population.terrain.begin(),population.terrain.end(),[key](const auto& x){return x.id==key;})
-                    ||std::any_of(population.hotboxes.begin(),population.hotboxes.end(),[key](const auto& x){return x.id==key;});
-                if(!other_class)throw std::runtime_error("Pathed object "+std::to_string(receiver)+": 00219194 reads the class (+49) of reference "
-                    +std::to_string(key)+", which the port does not establish (a null or unhosted record)");
-            }
+            play::pathed_native_sound_effects(population,game_sound.get(),sound_world?&*sound_world:nullptr,
+                pathed_references,receiver,queue,std::cout);
         };
 
         std::vector<std::pair<std::uint32_t,bool>> sound_link_msgs;
@@ -19199,6 +19167,10 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     }
                 }
                 OMEGA_ZONE_LAP(step_laps,"sim.mission_script");
+                // Capture actor/NPC messages before any local receiver. Keep
+                // frame outputs and retired receivers alive through traversal.
+                const auto world_frames=actors.step_staged(world_inputs,
+                    [&](const ActorMessagePump& actor_batch,const std::function<void()>& advance_actors){
                 // The blast damage events run in the event pump; the DamageMsgs their 003ccb00 queued to host
                 // objects (003c9420 transport 0) are delivered by this frame's message pump (003c8de0).
                 OMEGA_ZONE_LAP(step_laps,"sim.sound");
@@ -19392,14 +19364,14 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 const auto net_particle_msgs_batch=std::exchange(net_particle_msgs,{});
                 const auto net_light_msgs_batch=std::exchange(net_light_msgs,{});
                 const auto ai_sound_msgs_batch=std::exchange(ai_sound_msgs,{});
-                const auto generator_link_msgs_batch=bool(mission_host)?std::exchange(generator_link_msgs,{}):decltype(generator_link_msgs){};
-                const auto sound_link_msgs_batch=bool(sound_world)?std::exchange(sound_link_msgs,{}):decltype(sound_link_msgs){};
-                const auto gob_link_msgs_batch=bool(mission_host)?std::exchange(gob_link_msgs,{}):decltype(gob_link_msgs){};
-                const auto crate_msgs_batch=bool(mission_host)&&bool(combat_session)?std::exchange(crate_msgs,{}):decltype(crate_msgs){};
-                const auto inventory_msgs_batch=bool(mission_host)&&bool(combat_session)?std::exchange(inventory_msgs,{}):decltype(inventory_msgs){};
+                const auto generator_link_msgs_batch=bool(mission_host)?std::exchange(generator_link_msgs,{}):std::remove_cvref_t<decltype(generator_link_msgs)>{};
+                const auto sound_link_msgs_batch=bool(sound_world)?std::exchange(sound_link_msgs,{}):std::remove_cvref_t<decltype(sound_link_msgs)>{};
+                const auto gob_link_msgs_batch=bool(mission_host)?std::exchange(gob_link_msgs,{}):std::remove_cvref_t<decltype(gob_link_msgs)>{};
+                const auto crate_msgs_batch=bool(mission_host)&&bool(combat_session)?std::exchange(crate_msgs,{}):std::remove_cvref_t<decltype(crate_msgs)>{};
+                const auto inventory_msgs_batch=bool(mission_host)&&bool(combat_session)?std::exchange(inventory_msgs,{}):std::remove_cvref_t<decltype(inventory_msgs)>{};
                 const auto local_generator_notices_batch=std::exchange(local_generator_notices,{});
-                const auto lift_notices_batch=bool(mission_host)?std::exchange(lift_notices,{}):decltype(lift_notices){};
-                const auto lift_triggers_batch=bool(mission_host)?std::exchange(lift_triggers,{}):decltype(lift_triggers){};
+                const auto lift_notices_batch=bool(mission_host)?std::exchange(lift_notices,{}):std::remove_cvref_t<decltype(lift_notices)>{};
+                const auto lift_triggers_batch=bool(mission_host)?std::exchange(lift_triggers,{}):std::remove_cvref_t<decltype(lift_triggers)>{};
                 const std::size_t ni_pending=ni_events?ni_events->take_pending():0;
                 const auto object_damage=blast_objects?blast_objects->take_object_damage():std::vector<BlastObjectDamageRecord>{};
                 // All local snapshots are now captured. Queued sound receivers
@@ -19765,6 +19737,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             <<" (actor slot "<<notice.actor<<") at frame "<<frame<<(handled?": script handler":": no script handler")<<"\n";
                     }
                 }
+                actor_batch.deliver_through(std::numeric_limits<std::uint64_t>::max());
                 };
                 // Hold the pathed snapshot while the other local families take
                 // theirs and deliver. Lift/NI-generated door messages stay pending.
@@ -21683,7 +21656,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 OMEGA_ZONE_LAP(step_laps,"sim.partners");
                 world_inputs.resize(actors.size());
                 actor_contacts.clear();
-                const auto world_frames=actors.step(world_inputs);
+                advance_actors();
+                },[&]()->std::span<const SoloActorFrameInput>{return world_inputs;});
                 // Checkpoint 133gp1: the step's AI Sound System sends, each queued for the next pump (003c9420 transport 0),
                 // per actor in step order: the running footsteps of 00199f30 (human_62.c:772, every 16 video frames while
                 // the run slider is above 0.5: 0016b4f0(msg, actor +c, cause 3, 1.0, +31f8), FireNoise) and then the

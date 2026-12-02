@@ -71,6 +71,9 @@ struct ActorMessagePump {
     std::function<void(std::uint64_t)> deliver_through;
 };
 using ActorMessageDispatch=std::function<void(const ActorMessagePump&)>;
+// Both callbacks are borrowed for this invocation. Drain the captured messages
+// before advancing traversal, and advance exactly once before returning.
+using ActorFrameDispatch=std::function<void(const ActorMessagePump&,const std::function<void()>&)>;
 class ActorMovementWorldHost;   // actor_movement_scheduler.hpp
 
 // Live level-end services supplied by the play host. The message callback
@@ -1866,6 +1869,12 @@ private:
         const std::function<void()>& after_first_traversal,
         const std::function<std::optional<AppendedActor>()>& appended,
         std::span<const bool> traverse,const ActorMessageDispatch& dispatch);
+    void refresh_frame_input(const SoloActorFrameInput& input);
+    static void run_frame_staged(std::span<SoloActorSimulation* const> actors,std::span<const SoloActorFrameInput> inputs,
+        std::span<SoloActorFrame> frames,const std::function<void()>& services,
+        const std::function<void()>& after_first_traversal,
+        const std::function<std::optional<AppendedActor>()>& appended,
+        std::span<const bool> traverse,const ActorFrameDispatch& dispatch);
     struct Impl;
     std::unique_ptr<Impl> impl_;
     struct TimedEventReceiver{SoloActorSimulation* actor;};

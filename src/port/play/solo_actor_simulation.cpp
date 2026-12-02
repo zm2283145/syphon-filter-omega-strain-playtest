@@ -3519,6 +3519,19 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
 void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors,std::span<const SoloActorFrameInput> inputs,
     std::span<SoloActorFrame> frames,const std::function<void()>& services,const std::function<void()>& after_first_traversal,
     const std::function<std::optional<AppendedActor>()>& appended,std::span<const bool> traverse,const ActorMessageDispatch& dispatch){
+    run_frame_staged(actors,inputs,frames,services,after_first_traversal,appended,traverse,
+        [&](const ActorMessagePump& pump,const std::function<void()>& advance){
+            if(dispatch)dispatch(pump);
+            else pump.deliver_through(std::numeric_limits<std::uint64_t>::max());
+            advance();
+        });
+}
+void SoloActorSimulation::refresh_frame_input(const SoloActorFrameInput& input){
+    if(!impl_->footsteps.materials)impl_->lead_foot_31dd=input.lead_foot_31dd;
+}
+void SoloActorSimulation::run_frame_staged(std::span<SoloActorSimulation* const> actors,std::span<const SoloActorFrameInput> inputs,
+    std::span<SoloActorFrame> frames,const std::function<void()>& services,const std::function<void()>& after_first_traversal,
+    const std::function<std::optional<AppendedActor>()>& appended,std::span<const bool> traverse,const ActorFrameDispatch& dispatch){
     if(actors.size()!=inputs.size()||actors.size()!=frames.size())throw std::runtime_error("Actor world: one input and one frame per actor");
     if(!traverse.empty()&&traverse.size()!=actors.size())throw std::runtime_error("Actor world: one traversal flag per actor");
     const auto traversed=[&](std::size_t i){return traverse.empty()||traverse[i];};
@@ -3619,13 +3632,14 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
         }
       }
     };
-    if(dispatch){
-        const ActorMessagePump pump{
-            [&]()->std::optional<std::uint64_t>{if(pending.empty())return std::nullopt;return pending.top().order;},
-            deliver_through};
-        dispatch(pump);
-        if(!pending.empty())throw std::runtime_error("Actor message dispatch returned with an undelivered snapshot");
-    }else deliver_through(std::numeric_limits<std::uint64_t>::max());
+    const ActorMessagePump pump{
+        [&]()->std::optional<std::uint64_t>{if(pending.empty())return std::nullopt;return pending.top().order;},
+        deliver_through};
+    bool advanced=false,completed=false;
+    const std::function<void()> advance=[&]{
+        if(advanced)throw std::runtime_error("Actor traversal advanced twice");
+        if(!pending.empty())throw std::runtime_error("Actor traversal with an undelivered snapshot");
+        advanced=true;
     discard_snapshots.finish();
     for(std::size_t i=0;i<actors.size();++i){
         auto* a=actors[i];
@@ -3675,6 +3689,12 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
     for(std::size_t i=0;i<actors.size();++i)if(traversed(i)&&actors[i]->eligible())run(*actors[i]->impl_,[&]{actors[i]->impl_->frame_event();});
     for(const auto& a:late)if(a.actor->eligible())run(*a.actor->impl_,[&]{a.actor->impl_->frame_event();});
     OMEGA_ZONE_LAP(actor_laps,"actor.frame_event");
+    completed=true;
+    };
+    if(!dispatch)throw std::runtime_error("Actor staged frame requires dispatch");
+    dispatch(pump,advance);
+    if(!advanced)throw std::runtime_error("Actor staged dispatch omitted traversal");
+    if(!completed)throw std::runtime_error("Actor staged dispatch caught failed traversal");
 }
 
 void SoloActorSimulation::reuse_receiver(SoloActorSimulation& receiver,SoloActorSimulation& rebuilt){

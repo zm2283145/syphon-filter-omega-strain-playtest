@@ -93,6 +93,13 @@ public:
     // any actor delivery/traversal. dispatch must drain the captured actor
     // snapshot and may not retain its borrowed pump view after returning.
     std::vector<SoloActorFrame> step(std::span<const SoloActorFrameInput> inputs,const ActorMessageDispatch& dispatch);
+    // Retains frame/receiver storage across a caller-controlled delivery and
+    // traversal boundary. The borrowed advance callback must run exactly once.
+    std::vector<SoloActorFrame> step_staged(std::span<const SoloActorFrameInput> inputs,const ActorFrameDispatch& dispatch);
+    // Fetch a fresh input span just before traversal; callers may resize their
+    // input storage during dispatch. Nothing retains the returned span.
+    std::vector<SoloActorFrame> step_staged(std::span<const SoloActorFrameInput> inputs,const ActorFrameDispatch& dispatch,
+        const std::function<std::span<const SoloActorFrameInput>()>& refresh_inputs);
     // Actor virtual +5c / +60 (SoloActorSimulation::activate / deactivate);
     // effect_slots false: +24 (001b4970).
     void activate(std::size_t index);

@@ -1,3 +1,4 @@
+#include <limits>
 #include "actor_world.hpp"
 #include "actor_movement_scheduler.hpp"
 #include "morph_resources.hpp"
@@ -214,6 +215,17 @@ std::vector<SoloActorFrame> ActorWorld::step(std::span<const SoloActorFrameInput
     return step(inputs,{});
 }
 std::vector<SoloActorFrame> ActorWorld::step(std::span<const SoloActorFrameInput> inputs,const ActorMessageDispatch& dispatch){
+    return step_staged(inputs,[&](const ActorMessagePump& pump,const std::function<void()>& advance){
+        if(dispatch)dispatch(pump);
+        else pump.deliver_through(std::numeric_limits<std::uint64_t>::max());
+        advance();
+    });
+}
+std::vector<SoloActorFrame> ActorWorld::step_staged(std::span<const SoloActorFrameInput> inputs,const ActorFrameDispatch& dispatch){
+    return step_staged(inputs,dispatch,{});
+}
+std::vector<SoloActorFrame> ActorWorld::step_staged(std::span<const SoloActorFrameInput> inputs,const ActorFrameDispatch& dispatch,
+    const std::function<std::span<const SoloActorFrameInput>()>& refresh_inputs){
     if(inputs.size()!=actors_.size())throw std::runtime_error("Actor world: one input per actor");
     stepping_=true;
     struct StepEnd{bool& b;~StepEnd(){b=false;}} step_end{stepping_};
@@ -259,7 +271,25 @@ std::vector<SoloActorFrame> ActorWorld::step(std::span<const SoloActorFrameInput
             late_indices.push_back(next);
             return SoloActorSimulation::AppendedActor{actors_[next++].get(),&late_frames.back(),&late_input};
         };
-    SoloActorSimulation::run_frame(list,live_inputs,live_frames,services,later,appended,std::span<const bool>(traverse.get(),live.size()),dispatch);
+    const ActorFrameDispatch staged=[&](const ActorMessagePump& pump,const std::function<void()>& advance){
+        if(!dispatch)throw std::runtime_error("Actor staged frame requires dispatch");
+        bool started=false;
+        dispatch(pump,[&]{
+            if(started)throw std::runtime_error("Actor traversal advanced twice");
+            if(pump.next_order())throw std::runtime_error("Actor traversal with an undelivered snapshot");
+            started=true;
+            if(refresh_inputs){
+                const auto refreshed=refresh_inputs();
+                if(refreshed.size()!=actors_.size())throw std::runtime_error("Actor world: one refreshed input per actor");
+                for(std::size_t k=0;k<live.size();++k){
+                    live_inputs[k]=refreshed[live[k]];
+                    list[k]->refresh_frame_input(live_inputs[k]);
+                }
+            }
+            advance();
+        });
+    };
+    SoloActorSimulation::run_frame_staged(list,live_inputs,live_frames,services,later,appended,std::span<const bool>(traverse.get(),live.size()),staged);
     world_->clear_owner_velocities();
     ++frame_counter_;
     std::vector<SoloActorFrame> frames(actors_.size());
