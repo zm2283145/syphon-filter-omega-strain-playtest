@@ -698,6 +698,7 @@ public:
         std::uint16_t origin{};
         std::uint32_t timestamp{}, target_key{};
         std::int32_t tag_id{-1}, argument{};
+        std::uint64_t receipt_order{};
     };
     std::vector<RemoteQuipEffect> take_quip_effects();
     // 002307b0 / 00230660: generic IDs 14/15. The envelope names the
@@ -1106,6 +1107,7 @@ public:
         std::uint32_t owner_key = 0;
         std::uint8_t flags = 0;
         std::string name;
+        std::uint64_t receipt_order{};
     };
     void send_player_sound(std::uint16_t recipient, bool stop, std::int32_t type, std::string_view name,
                            std::int32_t priority = 0, std::uint32_t owner_key = 0, std::uint8_t flags = 0);

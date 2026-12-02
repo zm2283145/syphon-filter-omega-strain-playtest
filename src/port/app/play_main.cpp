@@ -17266,7 +17266,9 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     // 001c7500 / 001c7340: these generic receivers ignore
                     // their header target. The shared sound workers retain
                     // their original stop and multiplayer-host behavior.
-                    for(const auto& q:lan_net->take_quip_effects()){
+                    const auto quip_receipts=lan_net->take_quip_effects();
+                    const auto sound_receipts=lan_net->take_player_sounds();
+                    deliver_received_sounds(quip_receipts,sound_receipts,[&](const auto& q){
                         if(!game_sound)throw std::runtime_error("001c7500/001c7340: quip receipt without gameSound");
                         const auto before=game_sound->queue().size();
                         std::string tag;
@@ -17285,8 +17287,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                                  <<(q.stop_all?" StopAllQuips": " PlayQuip tag "+std::to_string(q.tag_id)+
                                    " ("+tag+") argument "+std::to_string(q.argument))
                                  <<", queued "<<(game_sound->queue().size()-before)<<" gameSound message(s)\n";
-                    }
-                    for(const auto& sound:lan_net->take_player_sounds()){
+                    },
+                    /* sound receipt */ [&](const auto& sound){
                         if(!game_sound)throw std::runtime_error("0020edd0/0020e8b0: player sound received without gameSound");
                         if(sound.type!=5||sound.priority!=0||sound.owner_key!=0||sound.flags!=(sound.stop?1:0)){
                             // 134x3d: any other record (a PS2 stops its ambient streams at the level start: type 0
@@ -17304,12 +17306,12 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             std::cout<<"LAN (134x3d): "<<(sound.stop?"netStopSoundMsg":"netPlaySoundMsg")<<" from client "<<sound.origin<<" at frame "
                                 <<frame<<": type "<<sound.type<<" "<<sound.name<<" priority "<<sound.priority<<" owner 0x"<<std::hex<<sound.owner_key
                                 <<std::dec<<" (object "<<owner<<") flags "<<int(sound.flags)<<": queued to gameSound (001c9d00)\n";
-                            continue;
+                            return;
                         }
                         game_sound->receive_player_music(sound.name,sound.stop);
                         std::cout<<"LAN "<<(sound.stop?"StopMusic":"PlayMusic")<<" received from client "<<sound.origin
                             <<" at frame "<<frame<<": "<<sound.name<<" (+20 = 1)\n";
-                    }
+                    });
                     for(const auto& timer:lan_net->take_global_timers()){
                         if(!timer_host||!mission_host)
                             throw std::runtime_error("00245750: cNetTimerMsg received without the mission HUD timer host");

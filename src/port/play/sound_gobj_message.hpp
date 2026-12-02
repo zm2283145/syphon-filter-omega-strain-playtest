@@ -5,6 +5,19 @@
 #include <iostream>
 #include <stdexcept>
 namespace omega {
+// Generic quip commands and category-2 sound records reach the original
+// callbacks in packet order. Their separate projections must not reorder them.
+template<class Quips,class Sounds,class QuipReceiver,class SoundReceiver>
+void deliver_received_sounds(const Quips& quips,const Sounds& sounds,
+                             QuipReceiver quip,SoundReceiver sound){
+    std::size_t q=0,s=0;
+    while(q<quips.size()||s<sounds.size()){
+        if(q<quips.size()&&(s==sounds.size()||quips[q].receipt_order<sounds[s].receipt_order))
+            quip(quips[q++]);
+        else sound(sounds[s++]);
+    }
+}
+
 // 0020f060 resolves an incoming owner through the general GOBJ registry.
 // Authored SND objects retain their own key; actor-key translation is separate.
 inline std::uint32_t received_sound_gobj_owner(const SoundGobjWorld* world,std::uint32_t key){

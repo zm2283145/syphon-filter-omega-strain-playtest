@@ -2180,6 +2180,7 @@ std::uint32_t LanNetCore::receive_player_sound(std::uint32_t origin, std::uint32
         sound.owner_key = m.read(data + 0x24);
         sound.flags = static_cast<std::uint8_t>(m.read(data + 0x28, 1));
     }
+    sound.receipt_order=next_world_message_order();
     player_sounds_.push_back(std::move(sound));
     ++player_sounds_received_;
     return size;
@@ -2535,14 +2536,14 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 // 001c7500: empty body; the target in the generic header is unused.
                 if (len != 0) unhosted(0x1c7500, "an invalid cStopAllQuipsMsg payload size");
                 quip_effects_.push_back({true, static_cast<std::uint16_t>(origin),
-                    m.read(data) >> 2, m.read(data + 4), -1, 0});
+                    m.read(data) >> 2, m.read(data + 4), -1, 0, next_world_message_order()});
             } else if (id == static_cast<std::int32_t>(m.read(0x4f2d08))) {
                 // 001c7340: signed tag ID and argument, no target lookup.
                 if (len != 8) unhosted(0x1c7340, "an invalid cPlayQuipMsg payload size");
                 quip_effects_.push_back({false, static_cast<std::uint16_t>(origin),
                     m.read(data) >> 2, m.read(data + 4),
                     static_cast<std::int32_t>(m.read(data + 0xc)),
-                    static_cast<std::int32_t>(m.read(data + 0x10))});
+                    static_cast<std::int32_t>(m.read(data + 0x10)), next_world_message_order()});
             } else if (id == static_cast<std::int32_t>(m.read(0x4f7bf0)) ||
                        id == static_cast<std::int32_t>(m.read(0x4f7c08))) {
                 const bool particle=id==static_cast<std::int32_t>(m.read(0x4f7bf0));
