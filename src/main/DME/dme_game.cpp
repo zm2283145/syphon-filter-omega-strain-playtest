@@ -2827,9 +2827,10 @@ std::uint32_t vector_word_distance(std::uint32_t bytes) {
     return static_cast<std::uint32_t>(s32(bytes) / 4);
 }
 
-std::uint32_t vector_grown_capacity(std::uint32_t capacity, std::uint32_t needed) {
+std::uint32_t vector_grown_capacity(std::uint32_t capacity, std::uint32_t needed,
+                                    std::uint32_t limit = kObjectVectorLimit) {
     if (!capacity) capacity = 1;
-    while (capacity < needed) capacity = capacity < 0xc00000 ? capacity * 2U : kObjectVectorLimit;
+    while (capacity < needed) capacity = capacity < limit / 2U ? capacity * 2U : limit;
     return capacity;
 }
 
@@ -3038,6 +3039,127 @@ void object_id_vector_reserve_00175030(LevelLoadMemory& m, LevelLoadHost& host,
     host.call(m, 0x174ff0, {temporary, vector});
     w32(m, temporary + 4, 0);
     vector_release(m, host, r32(m, temporary + 8), 0x49cac8);
+}
+
+namespace {
+constexpr std::uint32_t kNodeLinkVectorLimit = 0xc00000;
+
+struct NodeVectorHeapGuard {
+    LevelLoadMemory& memory;
+    LevelLoadHost& host;
+    NodeVectorHeapGuard(LevelLoadMemory& m, LevelLoadHost& h) : memory(m), host(h) { heap_enter(memory, host); }
+    ~NodeVectorHeapGuard() noexcept(false) { heap_leave(memory, host); }
+};
+
+void node_link_copy(LevelLoadMemory& m, std::uint32_t destination, std::uint32_t source) {
+    const auto first = r32(m, source), second = r32(m, source + 4);
+    w32(m, destination, first);
+    w32(m, destination + 4, second);
+}
+
+void node_link_construct(LevelLoadMemory& m, std::uint32_t destination,
+                          std::uint32_t source, std::uint32_t count) {
+    if (destination) node_link_copy(m, destination, source);
+    w32(m, count, r32(m, count) + 1U);
+}
+}  // namespace
+
+void node_link_vector_insert_0015cc70(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t vector, std::uint32_t position,
+                                      std::uint32_t count, std::uint32_t value, std::uint32_t stack) {
+    if (!count) return;
+    if (count > kNodeLinkVectorLimit || r32(m, vector + 4) > kNodeLinkVectorLimit - count)
+        container_length_error(m, host, 0x49c150);
+    const auto size = r32(m, vector + 4);
+    if (size + count <= r32(m, vector)) {
+        auto end = r32(m, vector + 8) + size * 8U;
+        const auto after = static_cast<std::uint32_t>(s32(end - position) / 8);
+        auto destination = end;
+        if (after < count) {
+            while (after < count) {
+                node_link_construct(m, destination, value, vector + 4);
+                --count;
+                destination += 8;
+            }
+            for (auto source = position; source < end; source += 8, destination += 8)
+                node_link_construct(m, destination, source, vector + 4);
+        } else {
+            for (auto source = end - count * 8U; source < end; source += 8, destination += 8)
+                node_link_construct(m, destination, source, vector + 4);
+            const auto shifted = (after - count) * 8U;
+            if (value >= end - shifted && value < end) value += count * 8U;
+            auto source = position + shifted;
+            while (position < source) {
+                source -= 8;
+                end -= 8;
+                node_link_copy(m, end, source);
+            }
+        }
+        for (; count; --count, position += 8) node_link_copy(m, position, value);
+        return;
+    }
+    const auto temporary = stack - 0xb0 + 0x98;
+    w32(m, temporary, 0);
+    w32(m, temporary + 4, 0);
+    w32(m, temporary + 8, 0);
+    const auto capacity = vector_grown_capacity(r32(m, vector), r32(m, vector + 4) + count, kNodeLinkVectorLimit);
+    std::uint32_t data;
+    {
+        NodeVectorHeapGuard guard(m, host);
+        data = host.call(m, 0x36b180, {0, capacity * 8U, 0x49c198, 0x5c});
+    }
+    w32(m, temporary + 8, data);
+    w32(m, temporary, capacity);
+    auto source = r32(m, vector + 8);
+    const auto end = source + r32(m, vector + 4) * 8U;
+    auto destination = r32(m, temporary + 8);
+    for (; source < position; source += 8, destination += 8)
+        node_link_construct(m, destination, source, temporary + 4);
+    for (; count; --count, destination += 8)
+        node_link_construct(m, destination, value, temporary + 4);
+    for (; source < end; source += 8, destination += 8)
+        node_link_construct(m, destination, source, temporary + 4);
+    host.call(m, 0x15d130, {temporary, vector});
+    w32(m, temporary + 4, 0);
+    if (const auto old = r32(m, temporary + 8)) {
+        NodeVectorHeapGuard guard(m, host);
+        host.call(m, 0x36b130, {0, old, 0x49c1a8, 0x64});
+    }
+}
+
+void node_link_vector_resize_0015c9a0(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t vector, std::uint32_t count, std::uint32_t value) {
+    const auto size = r32(m, vector + 4);
+    if (size < count) {
+        const auto data = r32(m, vector + 8), end = r32(m, vector + 4);
+        host.call(m, 0x15cc70, {vector, data + end * 8U, count - size, value});
+    } else if (count < size) {
+        const auto data = r32(m, vector + 8), end = r32(m, vector + 4);
+        host.call(m, 0x15cb10, {vector, data + count * 8U, data + end * 8U});
+    }
+}
+
+std::uint32_t node_link_vector_erase_0015cb10(LevelLoadMemory& m, std::uint32_t vector,
+                                            std::uint32_t first, std::uint32_t last) {
+    if (first == last) return first;
+    const auto end = r32(m, vector + 8) + r32(m, vector + 4) * 8U;
+    for (auto source = last, destination = first; source < end; source += 8, destination += 8)
+        node_link_copy(m, destination, source);
+    const auto removed = static_cast<std::uint32_t>(s32(last - first) / 8);
+    w32(m, vector + 4, r32(m, vector + 4) - removed);
+    return first;
+}
+
+std::uint32_t node_link_vector_destroy_0015ca20(LevelLoadMemory& m, LevelLoadHost& host,
+                                              std::uint32_t vector, std::uint32_t mode) {
+    if (!vector) return vector;
+    w32(m, vector + 4, 0);
+    if (const auto data = r32(m, vector + 8)) {
+        NodeVectorHeapGuard guard(m, host);
+        host.call(m, 0x36b130, {0, data, 0x49c1a8, 0x64});
+    }
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {vector});
+    return vector;
 }
 
 std::uint32_t object_vector_construct_001c29f0(LevelLoadMemory& m, std::uint32_t vector) {

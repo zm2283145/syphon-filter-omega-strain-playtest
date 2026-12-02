@@ -6750,6 +6750,13 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x139200: object_pointer_vector_insert_00139200(m, *this, arg(0), arg(1), arg(2), arg(3)); return 0;
     case 0x1396d0: object_pointer_vector_reserve_001396d0(m, *this, arg(0), arg(1)); return 0;
     case 0x1bac40: object_pointer_vector_resize_001bac40(m, *this, arg(0), arg(1), arg(2)); return 0;
+    case 0x15c9a0: { Frame f(sp_, 0x10); node_link_vector_resize_0015c9a0(m, *this, arg(0), arg(1), arg(2)); return 0; }
+    case 0x15cc70: { Frame f(sp_, 0xb0); node_link_vector_insert_0015cc70(m, *this, arg(0), arg(1), arg(2), arg(3), f.caller); return 0; }
+    case 0x15cb10: return node_link_vector_erase_0015cb10(m, arg(0), arg(1), arg(2));
+    case 0x15ca20: { Frame f(sp_, 0x50); return node_link_vector_destroy_0015ca20(m, *this, arg(0), arg(1)); }
+    case 0x15ca10: m.write(arg(0) + 4, 4, 0); return 0;
+    case 0x15d130: object_id_vector_swap_00174ff0(m, arg(0), arg(1)); return 0;
+    case 0x15c860: return object_vector_construct_001c29f0(m, arg(0));
     case 0x1bd860: return object_pointer_vector_erase_001bd860(m, arg(0), arg(1), arg(2));
     case 0x174b60: { Frame f(sp_); object_id_vector_insert_00174b60(m, *this, arg(0), arg(1), arg(2), arg(3), f.caller); return 0; }
     case 0x174ff0: object_id_vector_swap_00174ff0(m, arg(0), arg(1)); return 0;

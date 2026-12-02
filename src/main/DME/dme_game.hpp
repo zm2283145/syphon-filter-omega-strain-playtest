@@ -640,6 +640,16 @@ void object_pointer_vector_reserve_001396d0(LevelLoadMemory& m, LevelLoadHost& h
                                             std::uint32_t vector, std::uint32_t capacity);
 void object_pointer_vector_resize_001bac40(LevelLoadMemory& m, LevelLoadHost& host,
                                            std::uint32_t vector, std::uint32_t count, std::uint32_t value);
+// Native tNodeLink vectors have two-word POD elements and the same three-word vector header.
+void node_link_vector_insert_0015cc70(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t vector, std::uint32_t position,
+                                      std::uint32_t count, std::uint32_t value, std::uint32_t stack);
+void node_link_vector_resize_0015c9a0(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t vector, std::uint32_t count, std::uint32_t value);
+std::uint32_t node_link_vector_erase_0015cb10(LevelLoadMemory& m, std::uint32_t vector,
+                                            std::uint32_t first, std::uint32_t last);
+std::uint32_t node_link_vector_destroy_0015ca20(LevelLoadMemory& m, LevelLoadHost& host,
+                                              std::uint32_t vector, std::uint32_t mode);
 std::uint32_t object_pointer_vector_erase_001bd860(LevelLoadMemory& m, std::uint32_t vector,
                                                   std::uint32_t first, std::uint32_t last);
 void object_id_vector_insert_00174b60(LevelLoadMemory& m, LevelLoadHost& host,
