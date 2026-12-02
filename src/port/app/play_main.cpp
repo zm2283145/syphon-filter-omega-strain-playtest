@@ -9861,13 +9861,10 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     return v;};
                 install_projectile_sound_owners(*sound_host,[&combat_session]()->const ThrowWorld*{
                     const auto* t=combat_session?combat_session->throws():nullptr;return t?&t->world():nullptr;});
-                // The owner's virtual +108 (001872f0 for actors: 3 is dead; 00141850 on the +40 for GOBs and nodes,
-                // vtable 004d95b0 +108), read by 001c8e10 for quips.
+                // Quips read virtual +108: actor life state or the static GOBJ's +40 (00141850).
                 sound_host->owner_state_hook=[&actors,&mission_host,sound_actor,sound_gob,sound_nie,sound_snd,sound_node,sound_fire](std::uint32_t id)->std::uint8_t{
-                    if(sound_gob(id)||sound_node(id))return object_life_state(mission_host->object_health_40(id).value_or(0.0F));
-                    if(sound_nie(id))throw std::runtime_error("gameSound: virtual +108 (001c8e10) of NIE "+std::to_string(id)+" is not hosted");
-                    if(sound_snd(id))throw std::runtime_error("gameSound: virtual +108 (001c8e10) of SND "+std::to_string(id)+" is not hosted");
-                    if(sound_fire(id))throw std::runtime_error("gameSound: virtual +108 (001c8e10) of FIR: "+std::to_string(id)+" is not hosted");
+                    if(sound_gob(id)||sound_node(id)||sound_nie(id)||sound_snd(id)||sound_fire(id))
+                        return object_life_state(mission_host->object_health_40(id).value_or(0.0F));
                     return actors.actor(sound_actor(id,"virtual +108 (001c8e10)").first).life_state();};
                 // 00391810(owner + 60, the LPD's bytes, 0): the owner's morph host takes the speech tracks (decode_morph_speech)
                 // and the start clock +2d6c (speech_clock_ms); 003915b0 then weights its face parts' shapes each step
