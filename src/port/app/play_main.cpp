@@ -13832,8 +13832,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     if(event.respawn.target_token)play::deliver_network_respawn(actors,lan_remote_of,lan_remote_play_tokens,event.respawn);
                     else play::deliver_network_local_respawn(actors,*lan_net,event.respawn,lan_actor_of_key);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::basic_action:
-                    if(event.basic_action.target_token)play::deliver_network_basic_action(actors,lan_remote_play_tokens,event.basic_action,lan_actor_of_key,lan_combat_receive);
-                    else play::deliver_network_local_basic_action(actors,*lan_net,event.basic_action,lan_actor_of_key,lan_combat_receive);break;
+                    play::deliver_network_local_basic_action(actors,*lan_net,event.basic_action,lan_actor_of_key,lan_combat_receive);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::inventory_message:
                     if(event.inventory_message.target_token)
                         play::deliver_network_inventory(actors,lan_remote_play_tokens,event.inventory_message,
@@ -13912,7 +13911,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         if(lan_net)lan_gameplay_pump.set_shared_queue([&](lan::LanNetCore::RemoteHumanLifecycle event){
             const auto order=event.queue_order;
             lan_net->queue_world_message(&lan_gameplay_pump,[&,event=std::move(event)]{
-                if(!play::filter_network_actor_message(event,*lan_net,mission_host.get(),lan_remote_play_tokens))
+                if(!play::filter_network_actor_message(event,*lan_net,mission_host.get(),lan_remote_play_tokens,retained_remote_scripts))
                     lan_deliver_queued(event,lan_message_frame);
             },order);
         });

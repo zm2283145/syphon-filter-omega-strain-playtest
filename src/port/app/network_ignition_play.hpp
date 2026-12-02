@@ -163,6 +163,30 @@ bool filter_network_actor_message(const Event& event,Network& network,Mission* m
     });
 }
 
+template<class Event,class Network,class Mission,class Bindings,class Retained>
+bool filter_network_actor_message(const Event& event,Network& network,Mission* mission,
+    const Bindings& bindings,const Retained& retained){
+    if(event.kind!=Event::Kind::basic_action||!event.basic_action.target_token)
+        return filter_network_actor_message(event,network,mission,bindings);
+    const auto& target=event.basic_action.recipient;
+    if(!network.queued_actor_admitted(target))return true;
+    auto& memory=network.memory();
+    if(memory.read(0x5721c8,1)&&!memory.read(0x5721c0,1))return false;
+    if(!mission)return false;
+    return mission->deliver_actor_message_retained("Message",[&]{
+        const auto [id,component]=network.queued_actor_script_projection(target);
+        // Leave retires the play token before the original100ms destructor.
+        // That interval still belongs to this raw human, not a rejoined key.
+        if(const auto old=retained.find(target.target_object);old!=retained.end())
+            return typename Mission::RetainedActorReceiver{old->second,true,component};
+        if(!network.remote_human_script_component(id,event.basic_action.target_token))
+            throw std::runtime_error("Retained remote basic action has no script owner");
+        auto receiver=mission->capture_actor_hotbox_target(id);
+        receiver.component=component;
+        return receiver;
+    });
+}
+
 template<class Frontend>
 bool network_agent_ammo_perk(Frontend frontend,std::uint8_t client){
     if(auto* app=frontend())if(const auto agent=app->session().agent_for_client(client))
@@ -358,7 +382,7 @@ void deliver_network_local_basic_action(World& actors,Network& network,const Mes
     const auto key=network.queued_actor_native_key(message.recipient);if(!key)return;
     const auto actor=lookup(*key,false,true,message.recipient.target_object);
     if(!actor||actors.destroyed(*actor))return;
-    if(message.kind!=0)throw std::runtime_error("Unclassified retained local basic action");
+    if(message.kind!=0)throw std::runtime_error("Unclassified retained basic action");
     if(message.action==0x3a||message.action==0x3c||message.action==0x3f){
         NpcAiSend action;action.kind=NpcAiSend::Kind::action;action.transport=0;
         action.action=message.action;action.action_kind=0;combat(*actor,action);
