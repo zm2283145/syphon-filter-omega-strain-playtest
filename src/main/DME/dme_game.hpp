@@ -516,6 +516,13 @@ void remote_controller_update_002d83c0(LevelLoadMemory& m, LevelLoadHost& host, 
 // 003cb4b0(this, type): the game object base: +0 = 0x004dfde0, +4 = 0xbebaafde (the live tag), +8 = type, +0xc and
 // +0x10 = -1, byte +0x14 = 1, +0x18 = 0. Returns this.
 std::uint32_t object_base_construct_003cb4b0(LevelLoadMemory& m, std::uint32_t self, std::uint32_t type);
+// 003cb090: receiver with the supplied +c and an empty inline pointer list.
+std::uint32_t system_container_construct_003cb090(LevelLoadMemory& m, std::uint32_t self,
+                                                  std::uint32_t id);
+// 003cf0e0: base GOBJ over that container; id and type are reference addresses.
+// Does not register a derived object or allocate a transform/controller.
+std::uint32_t gobj_base_construct_003cf0e0(LevelLoadMemory& m, std::uint32_t self,
+                                          std::uint32_t id, std::uint32_t kind, std::uint32_t type);
 // 003cb330(this, flags): invalidate before releasing +18's data/buffer under nested heap guards;
 // delete this only when (s16)flags > 0. Leaves +18 untouched and returns this, including null.
 std::uint32_t object_base_destroy_003cb330(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,

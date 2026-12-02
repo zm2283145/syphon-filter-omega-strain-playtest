@@ -2014,6 +2014,46 @@ std::uint32_t object_base_construct_003cb4b0(LevelLoadMemory& m, std::uint32_t s
     return self;
 }
 
+std::uint32_t system_container_construct_003cb090(LevelLoadMemory& m, std::uint32_t self,
+                                                  std::uint32_t id) {
+    w32(m, self, 0x4dfde0);
+    w32(m, self + 4, 0xbebaafdeU);
+    w32(m, self + 8, 0x543650);
+    // The descriptor can alias +10, which must be read before its reset.
+    w32(m, self + 0xc, r32(m, id));
+    w32(m, self + 0x10, 0xffffffffU);
+    w8(m, self + 0x14, 1);
+    w32(m, self + 0x18, 0);
+    w32(m, self, 0x4dfda0);
+    pointer_list_construct_00139070(m, self + 0x20);
+    return self;
+}
+
+std::uint32_t gobj_base_construct_003cf0e0(LevelLoadMemory& m, std::uint32_t self,
+                                          std::uint32_t id, std::uint32_t kind, std::uint32_t type) {
+    system_container_construct_003cb090(m, self, id);
+    w32(m, self, 0x4dff50);
+    w8(m, self + 0x2c, 1);
+    w8(m, self + 0x2d, 0);
+    w8(m, self + 0x2e, 0);
+    w8(m, self + 0x2f, 0);
+    w32(m, self + 0x30, 0xffffffffU);
+    w32(m, self + 0x38, 0x80);
+    w32(m, self + 0x3c, 0);
+    w32(m, self + 0x40, 0);
+    w32(m, self + 0x44, 0);
+    w8(m, self + 0x48, 0);
+    w8(m, self + 0x49, kind);
+    w32(m, self + 0x4c, r32(m, type));
+    w32(m, self + 0x50, 0);
+    w32(m, self + 0x54, 0);
+    w32(m, self + 0x58, 0);
+    w32(m, self + 0x5c, 0);
+    // Re-read after initialization: an aliased list/header descriptor can have changed.
+    w32(m, self + 0x10, r32(m, id));
+    return self;
+}
+
 std::uint32_t object_base_destroy_003cb330(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                           std::uint32_t mode) {
     if (!self) return self;
