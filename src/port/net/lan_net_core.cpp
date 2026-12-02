@@ -2191,6 +2191,13 @@ void LanNetCore::send_ni_camera(std::uint32_t object, bool remove) {
 
 std::uint32_t LanNetCore::receive_player_sound(std::uint32_t origin, std::uint32_t data, bool stop) {
     auto& m = memory_;
+    // 0020edd0 / 0020e8b0 / 0020f4a0 always clear the receive guard,
+    // including already-busy and out-of-level entry. Exceptions are port-only.
+    if(!m.read(dme::kBusy,1))m.write(dme::kBusy,1,1);
+    struct ReceiveEnd {
+        LevelLoadMemory& memory;
+        ~ReceiveEnd(){memory.write(dme::kBusy,1,0);}
+    } receive_end{m};
     // 134x3c: DEFINE_QUEUE_TWO_MEMBER_MSG (0020edd0 / 0020e8b0) consumes 0x30: the record send_player_sound writes.
     const auto size = 0x30U;
     const auto available = dme_->incoming_message_remaining();
