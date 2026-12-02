@@ -16922,8 +16922,47 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         if(lan_net&&frontend_app&&gui_overlay_draw&&gui_overlay_draw->menu&&!native_flow)lan_end_results=true;
         struct EndLevelBinding {
             lan::LanNetCore* net;
-            ~EndLevelBinding(){if(net){net->set_end_level_receiver({});net->set_lobby_exit({});}}
+            ~EndLevelBinding(){if(net){net->set_end_level_receiver({});net->set_agent_update_receiver({});net->set_lobby_exit({});}}
         } end_level_binding{nullptr};
+        if(lan_net&&frontend_app){
+            end_level_binding.net=lan_net;
+            const auto receive_agent=[&](const lan::LanNetCore::RemoteAgentUpdate& update){
+            auto& session=frontend_app->session();
+            session.receive_agent_update(update.inner,[&](std::uint8_t client){
+                // 0012f0d0: a full update refreshes the present human's
+                // name callout. Client labels are localized PlayerNameN,
+                // not the transport's lobby names (00135148 / 0012f5d0).
+                if(!hud_object||!gui_overlay_draw)return;
+                std::optional<std::int32_t> id;
+                if(client==lan_net->local_client_index()){
+                    if(gui_overlay_draw->host.player_id)
+                        id=static_cast<std::int32_t>(*gui_overlay_draw->host.player_id);
+                }else for(const auto& remote:lan_remotes)
+                    if(remote.peer==client&&remote.key&&!remote.gone&&remote.figure)
+                        id=static_cast<std::int32_t>(remote.figure->actor_id);
+                if(!id)return;
+                const auto agent=session.agent_for_client(client);
+                std::optional<std::string> name;
+                if(agent&&(*agent)[0xb70]){
+                    const auto first=agent->begin()+0x8ac;
+                    name=std::string(first,std::find(first,first+16,std::uint8_t{0}));
+                }
+                const auto slot=gui_overlay_draw->strings.resolve("PlayerName"+std::to_string(client));
+                if(!slot)throw std::runtime_error("00135178: missing localized LAN player name slot");
+                const auto text=hud_player_callout_name(name,*slot,true);
+                hud_object->callout_set(*id,text,0,false,false,-1.0F,0.0F);
+                std::cout<<"LAN AgentData full name refreshed for client "<<int(client)<<" actor "<<*id<<"\n";
+            });
+            std::cout<<"LAN AgentData "<<(update.inner[1]?"stats":"full")<<" from client "<<int(update.client)
+                <<" (origin "<<update.origin<<", "<<update.inner.size()<<" bytes) applied at frame "<<frame
+                <<" (received, no echo; ready "<<int((*session.agent_for_client(update.client))[0xb70])<<")\n";
+            if(!update.inner[1]&&update.inner[2])
+                std::cout<<"LAN AgentData final awards received from client "<<int(update.client)<<" at frame "<<frame<<"\n";
+            };
+            // Finish load-phase buffered receipts before accepting new packets.
+            for(const auto& update:lan_net->take_agent_updates())receive_agent(update);
+            lan_net->set_agent_update_receiver(receive_agent);
+        }
         if(lan_end_results&&lan_net){
             if(!frontend_app||!gui_overlay_draw||!gui_overlay_draw->menu||native_flow)
                 throw std::runtime_error("--lan-end-results requires the front end and GUI canvas, without --native-flow");
@@ -17363,39 +17402,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                                 text?std::optional<std::string>(std::string(*text)):std::nullopt,
                                 static_cast<std::uint8_t>(prompt.button));
                         }
-                    }
-                    for(const auto& update:lan_net->take_agent_updates()){
-                        auto& session=frontend_app->session();
-                        session.receive_agent_update(update.inner,[&](std::uint8_t client){
-                            // 0012f0d0: a full update refreshes the present human's
-                            // name callout. Client labels are localized PlayerNameN,
-                            // not the transport's lobby names (00135148 / 0012f5d0).
-                            if(!hud_object||!gui_overlay_draw)return;
-                            std::optional<std::int32_t> id;
-                            if(client==lan_net->local_client_index()){
-                                if(gui_overlay_draw->host.player_id)
-                                    id=static_cast<std::int32_t>(*gui_overlay_draw->host.player_id);
-                            }else for(const auto& remote:lan_remotes)
-                                if(remote.peer==client&&remote.key&&!remote.gone&&remote.figure)
-                                    id=static_cast<std::int32_t>(remote.figure->actor_id);
-                            if(!id)return;
-                            const auto agent=session.agent_for_client(client);
-                            std::optional<std::string> name;
-                            if(agent&&(*agent)[0xb70]){
-                                const auto first=agent->begin()+0x8ac;
-                                name=std::string(first,std::find(first,first+16,std::uint8_t{0}));
-                            }
-                            const auto slot=gui_overlay_draw->strings.resolve("PlayerName"+std::to_string(client));
-                            if(!slot)throw std::runtime_error("00135178: missing localized LAN player name slot");
-                            const auto text=hud_player_callout_name(name,*slot,true);
-                            hud_object->callout_set(*id,text,0,false,false,-1.0F,0.0F);
-                            std::cout<<"LAN AgentData full name refreshed for client "<<int(client)<<" actor "<<*id<<"\n";
-                        });
-                        std::cout<<"LAN AgentData "<<(update.inner[1]?"stats":"full")<<" from client "<<int(update.client)
-                            <<" (origin "<<update.origin<<", "<<update.inner.size()<<" bytes) applied at frame "<<frame
-                            <<" (received, no echo; ready "<<int((*session.agent_for_client(update.client))[0xb70])<<")\n";
-                        if(!update.inner[1]&&update.inner[2])
-                            std::cout<<"LAN AgentData final awards received from client "<<int(update.client)<<" at frame "<<frame<<"\n";
                     }
                     for(const auto& kick:lan_net->take_kicks()){
                         // 0029bba0 runs only for the addressed local human:

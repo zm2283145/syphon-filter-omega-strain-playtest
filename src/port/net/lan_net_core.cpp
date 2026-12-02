@@ -2250,7 +2250,8 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 if (update.client >= 4) unhosted(0x12f0d0, "an AgentUpdate client outside four slots");
                 // 0012f0d0 indexes G+0x1c8 with the declared client byte. It
                 // may differ from the immediate origin when the host forwards.
-                agent_updates_.push_back(std::move(update));
+                if(auto receiver=agent_update_receiver_)receiver(update);
+                else agent_updates_.push_back(std::move(update));
                 ++agent_updates_received_;
             } else if (id == static_cast<std::int32_t>(m.read(0x4ee938))) {
                 // 0017a080 reads cNetMsg_GetGOBJ into +24, sets +20=1,
@@ -2781,6 +2782,11 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
     }
     m.write(dme::kBusy, 1, 0);
     return consumed;
+}
+
+void LanNetCore::set_agent_update_receiver(std::function<void(const RemoteAgentUpdate&)> receiver) {
+    if(pump_.joinable())throw std::logic_error("Cannot bind AgentData gameplay during background load pump");
+    agent_update_receiver_=std::move(receiver);
 }
 
 std::vector<LanNetCore::RemoteAgentUpdate> LanNetCore::take_agent_updates() {
@@ -8236,6 +8242,7 @@ void LanNetCore::finish_level_teardown(bool retain_session) {
     level_ = nullptr;
     lobby_exit_ = {};
     end_level_receiver_ = {};
+    agent_update_receiver_ = {};
     generator_receiver_ = {};
     generator_activation_receiver_ = {};
     generator_created_reader_ = {};
@@ -9061,6 +9068,7 @@ void LanNetCore::start_load_pump() {
 }
 
 void LanNetCore::resume_load_pump() {
+    if(agent_update_receiver_)throw std::logic_error("Background load pump cannot run a bound AgentData gameplay receiver");
     if(end_level_receiver_)throw std::logic_error("Background load pump cannot run a bound ENDLEVEL gameplay receiver");
     if(npc_method_receiver_)throw std::logic_error("Background load pump cannot run a bound NPC gameplay receiver");
     pump_stop_ = false;

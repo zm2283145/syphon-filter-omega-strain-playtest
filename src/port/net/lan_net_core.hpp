@@ -1184,6 +1184,7 @@ public:
         std::vector<std::uint8_t> inner;
     };
     void send_agent_update(std::span<const std::uint8_t> inner);
+    void set_agent_update_receiver(std::function<void(const RemoteAgentUpdate&)> receiver);
     std::vector<RemoteAgentUpdate> take_agent_updates();
     std::uint32_t agent_updates_sent() const { return agent_updates_sent_; }
     std::uint32_t agent_updates_received() const { return agent_updates_received_; }
@@ -2327,6 +2328,7 @@ private:
     std::uint32_t receive_system_enabled(std::uint32_t data, bool enabled);
     std::uint32_t lookup_gobj(std::uint32_t id, bool allow_transform);
     std::vector<RemoteAgentUpdate> agent_updates_;
+    std::function<void(const RemoteAgentUpdate&)> agent_update_receiver_;
     std::uint32_t agent_updates_sent_ = 0, agent_updates_received_ = 0;
     std::vector<RemoteGlobalTimer> global_timers_;
     std::uint32_t global_timers_sent_ = 0, global_timers_received_ = 0;
