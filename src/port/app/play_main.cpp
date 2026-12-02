@@ -17177,13 +17177,12 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         // its current call site remains unchanged until all receipt effects move.
         const auto lan_message_snapshot=[&](unsigned frame,const lan::LanNetCore::WorldMessageDispatch& dispatch){
             lan_load_transaction([&]{
-            std::function<bool(std::uint32_t)> filter;
-            if(mission_host)filter=[&](std::uint32_t key){
-                const auto block=lan_net->npc_block_address(key);
+            lan::LanNetCore::WorldMessageFilter filter;
+            if(mission_host)filter=[&](std::uint32_t block,std::uint32_t){
                 return mission_host->deliver_actor_message_resolved("Message",[&,block]{
                     auto& memory=lan_net->memory();
                     const bool component=lan_net->call(memory,memory.read(memory.read(block)+0x14),{block})!=block;
-                    return std::pair{memory.read(block+0xc),component};
+                    return std::pair{lan_net->is_local_player_object(block)?mission_host->objects().player:memory.read(block+0xc),component};
                 });
             };
             const auto generator_delivery=[&](const lan::LanNetCore::GeneratorNotice& notice){

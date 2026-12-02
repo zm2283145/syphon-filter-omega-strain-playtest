@@ -3873,16 +3873,18 @@ void LanNetCore::pump_npc_notices() {
 
 void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
                                      const std::function<bool(std::uint32_t)>& script_filter) {
-    pump_actor_messages(deliver_path, true, true, script_filter);
+    WorldMessageFilter filter;
+    if(script_filter)filter=[&](auto target,auto){return script_filter(memory_.read(target+0xc));};
+    pump_actor_messages(deliver_path, true, true, filter);
 }
 
 void LanNetCore::pump_world_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
-    const std::function<bool(std::uint32_t)>& script_filter,
+    const WorldMessageFilter& script_filter,
     const std::function<void(const GeneratorNotice&)>& deliver_generator) {
     pump_world_messages(deliver_path,script_filter,deliver_generator,{});
 }
 void LanNetCore::pump_world_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
-    const std::function<bool(std::uint32_t)>& script_filter,
+    const WorldMessageFilter& script_filter,
     const std::function<void(const GeneratorNotice&)>& deliver_generator,
     const WorldMessageDispatch& dispatch) {
     if(!deliver_generator)throw std::runtime_error("World message pump without generator receiver");
@@ -3941,7 +3943,7 @@ void LanNetCore::clear_actor_messages() {
 
 void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
                                       bool paths, bool notices,
-                                      const std::function<bool(std::uint32_t)>& script_filter,
+                                      const WorldMessageFilter& script_filter,
                                       const std::function<void(const GeneratorNotice&)>& deliver_generator,
                                       const WorldMessageDispatch& dispatch) {
     if (pump_.joinable())
@@ -4028,14 +4030,13 @@ void LanNetCore::pump_actor_messages(const std::function<void(const RemoteNetPat
                 active.pop_front();
                 continue;
             }
-            const auto key = memory_.read(message.target+0xc);
             // 003c8de0 retains a raw target for every message family. A live
             // object at that address is not rejected using a receipt epoch.
             const bool current = message.target && memory_.read(message.target+4)==0xbebaafdeU;
             const bool network = memory_.read(dme::kNetworkGame, 1) != 0;
             const bool valid_message = !network || memory_.read(message.clone + 8) == 0xbebaafdeU;
             if (current && valid_message) {
-                const bool filtered = script_filter && (!network || memory_.read(dme::kHostRole, 1)) && script_filter(key);
+                const bool filtered = script_filter && (!network || memory_.read(dme::kHostRole, 1)) && script_filter(message.target,message.clone);
                 // 003c8de0 validates before Filter only. An unhandled filter
                 // proceeds to Handle even when it changes the target's marker
                 // or registration; the virtual handler is read after Filter.

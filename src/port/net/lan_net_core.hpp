@@ -1875,11 +1875,14 @@ public:
         std::function<void(std::uint64_t)> deliver_through;
     };
     using WorldMessageDispatch=std::function<void(const WorldMessagePump&)>;
+    // Borrowed raw target and active clone; valid only during this filter call.
+    using WorldMessageFilter=std::function<bool(std::uint32_t,std::uint32_t)>;
+    bool is_local_player_object(std::uint32_t target) const { return target==kLocalPlayer; }
     void pump_world_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
-        const std::function<bool(std::uint32_t)>& script_filter,
+        const WorldMessageFilter& script_filter,
         const std::function<void(const GeneratorNotice&)>& deliver_generator);
     void pump_world_messages(const std::function<void(const RemoteNetPath&)>& deliver_path,
-        const std::function<bool(std::uint32_t)>& script_filter,
+        const WorldMessageFilter& script_filter,
         const std::function<void(const GeneratorNotice&)>& deliver_generator,
         const WorldMessageDispatch& dispatch);
     std::optional<std::uint32_t> generator_notice_subject(const GeneratorNotice& notice);
@@ -2120,7 +2123,7 @@ private:
     std::deque<QueuedNpcNotice> pending_npc_notices_;
     void release_queued_message(std::uint32_t clone, std::uint32_t line = 0x132);
     void pump_actor_messages(const std::function<void(const RemoteNetPath&)>& deliver_path, bool paths, bool notices,
-                             const std::function<bool(std::uint32_t)>& script_filter = {},
+                             const WorldMessageFilter& script_filter = {},
                              const std::function<void(const GeneratorNotice&)>& deliver_generator = {},
                              const WorldMessageDispatch& dispatch = {});
     std::uint64_t next_actor_message_order_{};
