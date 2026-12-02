@@ -3791,6 +3791,29 @@ std::uint32_t remote_controller_construct_002d85d0(LevelLoadMemory& m, LevelLoad
     return self;
 }
 
+void ai_set_team_0016f490(LevelLoadMemory& m, std::uint32_t self, std::uint32_t team) {
+    w32(m, self + 0x54, team);
+    if (r8(m, dme::kNetworkGame))
+        if (const auto owner = r32(m, self + 0x30))
+            if (const auto link = r32(m, owner + 0x3584))
+                w16(m, link + 0x30, team);
+}
+
+std::uint32_t gobj_team_003cc950(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self) {
+    const auto controller = r32(m, self + 0x58);
+    return controller ? host.call(m, r32(m, r32(m, controller) + 0x68), {controller}) : 0xffffffffU;
+}
+
+std::uint32_t remote_controller_team_002d7c80(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self) {
+    const auto network = r8(m, dme::kNetworkGame);
+    const auto owner = r32(m, self + 0x30);
+    if (!network) return 0;
+    const auto controller = r32(m, owner + 0x58);
+    if (!controller || !host.call(m, r32(m, r32(m, controller) + 0x54), {controller}))
+        return 0xffffffffU;
+    return ((r32(m, owner + 0xc) & 0x7f000000U) >> 24) - 1U;
+}
+
 std::uint32_t remote_controller_destroy_002d8570(LevelLoadMemory& m, LevelLoadHost& host,
                                                 std::uint32_t self, std::uint32_t mode) {
     if (!self) return self;

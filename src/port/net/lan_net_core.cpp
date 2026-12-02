@@ -8,6 +8,7 @@
 #include "npc_generator.hpp"
 #include "spawned_npc_msg.hpp"
 #include "ai_component_bind.hpp"
+#include "spawned_actor_ai_base.hpp"
 #include "player_camera.hpp"
 #include "static_instance.hpp"
 #include "team_setup.hpp"
@@ -120,8 +121,12 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4dba20 + 0x8c, 4, 0x2300d0);
     m.write(0x4d9890 + 8, 4, 0x16f550);
     m.write(0x4d9890 + 0x8c, 4, 0x2300d0);
+    m.write(0x4d9890 + 0x54, 4, 0x12f370);
+    m.write(0x4d9890 + 0x68, 4, 0x15b800);
+    m.write(0x4d9890 + 0xa0, 4, 0x16f490);
     m.write(0x4de530 + 8, 4, 0x2d8570);
     m.write(0x4de530 + 0x8c, 4, 0x2300d0);
+    m.write(0x4de530 + 0x68, 4, 0x2d7c80);
     m.write(0x4df6a0 + 8, 4, 0x36fc80);
     m.write(0x4df6a0 + 0xc, 4, 0x131c10);
     m.write(0x4df6a0 + 0x44, 4, 0x36f190);
@@ -6666,6 +6671,11 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x3ccf20: m.write(arg(0) + 0x30, 4, arg(1)); return 0;
     case 0x2301e0: { Frame f(sp_, 0x30); return aim_component_destroy_002301e0(m, *this, arg(0), arg(1)); }
     case 0x16f550: { Frame f(sp_, 0x30); return ai_base_destroy_0016f550(m, *this, arg(0), arg(1)); }
+    case 0x16f5b0: { Frame f(sp_, 0x40); return construct_ai_base(m, *this, arg(0), arg(1)); }
+    case 0x16f490: ai_set_team_0016f490(m, arg(0), arg(1)); return 0;
+    case 0x15b800: return m.read(arg(0) + 0x54);
+    case 0x3cc950: { Frame f(sp_, 0x10); return gobj_team_003cc950(m, *this, arg(0)); }
+    case 0x2d7c80: { Frame f(sp_, 0x30); return remote_controller_team_002d7c80(m, *this, arg(0)); }
     case 0x2d8570: { Frame f(sp_, 0x30); return remote_controller_destroy_002d8570(m, *this, arg(0), arg(1)); }
     case 0x2300d0: { Frame f(sp_, 0x50); bind_game_controller(m, *this, arg(0), arg(1)); return 0; }
     case 0x3cb4f0: { Frame f(sp_, 0x10); object_delete_callback_003cb4f0(m, *this, arg(0)); return 0; }
