@@ -573,7 +573,8 @@ std::vector<PopulationHotbox> decode_population_hotboxes(std::span<const std::ui
 
 float population_node_yaw(const PopulationNode& node) {
     const auto ftz = [](float v) { return std::fpclassify(v) == FP_SUBNORMAL ? (std::signbit(v) ? -0.0F : 0.0F) : v; };
-    const float x = node.basis[3], y = node.basis[4];
+    // Xform/Unit flush VU input operands before normalization, not just its results.
+    const float x = ftz(node.basis[3]), y = ftz(node.basis[4]);
     if (!std::isfinite(x) || !std::isfinite(y)) throw std::runtime_error("Node yaw: nonfinite basis row");
     const float sum = ftz(ftz(ftz(x * x) + ftz(y * y)) + 0.0F);
     const float q = sum == 0.0F ? std::numeric_limits<float>::max() : ftz(vu::rsqrt(sum));
