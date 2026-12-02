@@ -3530,10 +3530,11 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
         if(s.config.dt!=actors[0]->impl_->config.dt)throw std::runtime_error("Actor world: every actor steps with the world's elapsed time");
         frames[i]=SoloActorFrame{};s.current=&frames[i];if(!s.footsteps.materials)s.lead_foot_31dd=inputs[i].lead_foot_31dd;
     }
-    // 003c8de0: snapshot every target before merging by send order. New sends
-    // stay pending; a human retains its raw receiver across reconstruction.
+    // 00167da0: all due callbacks run before 003c8de0 snapshots any target.
+    for(auto* a:actors)a->impl_->advance_respawn_timer();
+    // New sends during delivery stay pending; a human retains its raw receiver
+    // across reconstruction.
     for(auto* a:actors){
-        a->impl_->advance_respawn_timer();
         a->impl_->pump_snapshot=std::move(a->impl_->queue);a->impl_->queue.clear();
         if(!a->impl_->player())a->impl_->controller.ai->snapshot();
     }
