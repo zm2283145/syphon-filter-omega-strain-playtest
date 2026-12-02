@@ -16922,7 +16922,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         if(lan_net&&frontend_app&&gui_overlay_draw&&gui_overlay_draw->menu&&!native_flow)lan_end_results=true;
         struct EndLevelBinding {
             lan::LanNetCore* net;
-            ~EndLevelBinding(){if(net){net->set_end_level_receiver({});net->set_agent_update_receiver({});net->set_lobby_exit({});}}
+            ~EndLevelBinding(){if(net){net->set_end_level_receiver({});net->set_agent_update_receiver({});net->set_kick_receiver({});net->set_lobby_exit({});}}
         } end_level_binding{nullptr};
         if(lan_net&&frontend_app){
             end_level_binding.net=lan_net;
@@ -17004,6 +17004,41 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     sim.game_end().agent_b74!=0);
             });
             std::cout<<"LAN shared endings: native request, final records, results and teardown enabled\n";
+        }
+        if(lan_net&&frontend_app){
+            const auto receive_kick=[&](const lan::LanNetCore::RemoteKick& kick){
+                // 0029bba0 runs only for the addressed local human:
+                // Hud_FormatPlayerCalloutName(kicker, 0), Restart(2),
+                // then cDME_DoQuit(1, "KickTitleGet", optional text).
+                std::optional<std::string> message;
+                if(mission_host){
+                    const auto& loc=mission_host->objectives().inputs().localization;
+                    if(loc)if(const auto fmt=loc->resolve("KickMessageGet")){
+                        std::string callout;
+                        if(kick.kicker>=0&&kick.kicker<4&&frontend_app){
+                            const auto agent=frontend_app->session().agent_for_client(static_cast<std::uint8_t>(kick.kicker));
+                            std::optional<std::string> name;
+                            if(agent&&(*agent)[0xb70]){
+                                const auto first=agent->begin()+0x8ac;
+                                name=std::string(first,std::find(first,first+16,std::uint8_t{0}));
+                            }
+                            if(const auto slot=loc->resolve("PlayerName"+std::to_string(kick.kicker)))
+                                callout=hud_player_callout_name(name,*slot,false);
+                        }
+                        char text[128]{};
+                        std::snprintf(text,sizeof text,std::string(*fmt).c_str(),callout.c_str());
+                        message=std::string(text);
+                    }
+                }
+                sim.request_level_end(2);
+                lan_net->memory().write(0x4ffba0,1,sim.game_end().state_50);
+                lan_net->memory().write(0x4ffba1,1,sim.game_end().previous_51);
+                lan_net->set_kick_quit_notice(message);
+                std::cout<<"LAN cNetKickMsg received at frame "<<frame<<": kicker "<<kick.kicker
+                    <<", victim "<<kick.victim<<" (local Restart(2), quit notice; no echo)\n";
+            };
+            for(const auto& kick:lan_net->take_kicks())receive_kick(kick);
+            lan_net->set_kick_receiver(receive_kick);
         }
         std::uint64_t minimized_presents_skipped=0;   // port-only (132win5)
         // Port-only (132win12): focus loss. The game keeps stepping (the PS2 game has no focus pause); the sound is
@@ -17402,35 +17437,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                                 text?std::optional<std::string>(std::string(*text)):std::nullopt,
                                 static_cast<std::uint8_t>(prompt.button));
                         }
-                    }
-                    for(const auto& kick:lan_net->take_kicks()){
-                        // 0029bba0 runs only for the addressed local human:
-                        // Hud_FormatPlayerCalloutName(kicker, 0), Restart(2),
-                        // then cDME_DoQuit(1, "KickTitleGet", optional text).
-                        std::optional<std::string> message;
-                        if(mission_host){
-                            const auto& loc=mission_host->objectives().inputs().localization;
-                            if(loc)if(const auto fmt=loc->resolve("KickMessageGet")){
-                                std::string callout;
-                                if(kick.kicker>=0&&kick.kicker<4&&frontend_app){
-                                    const auto agent=frontend_app->session().agent_for_client(static_cast<std::uint8_t>(kick.kicker));
-                                    std::optional<std::string> name;
-                                    if(agent&&(*agent)[0xb70]){
-                                        const auto first=agent->begin()+0x8ac;
-                                        name=std::string(first,std::find(first,first+16,std::uint8_t{0}));
-                                    }
-                                    if(const auto slot=loc->resolve("PlayerName"+std::to_string(kick.kicker)))
-                                        callout=hud_player_callout_name(name,*slot,false);
-                                }
-                                char text[128]{};
-                                std::snprintf(text,sizeof text,std::string(*fmt).c_str(),callout.c_str());
-                                message=std::string(text);
-                            }
-                        }
-                        sim.request_level_end(2);
-                        lan_net->set_kick_quit_notice(message);
-                        std::cout<<"LAN cNetKickMsg received at frame "<<frame<<": kicker "<<kick.kicker
-                            <<", victim "<<kick.victim<<" (local Restart(2), quit notice; no echo)\n";
                     }
                     lan_backpacks(frame);
                     // 134lt13: 0015a440's network half for every NPC figure with an AI controller (LanNetCore's block, by

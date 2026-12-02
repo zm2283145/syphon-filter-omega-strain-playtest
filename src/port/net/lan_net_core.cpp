@@ -2287,8 +2287,11 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 if(len!=8)unhosted(0x29bba0,"an invalid cNetKickMsg payload size");
                 const auto kicker=static_cast<std::int32_t>(m.read(data+0xc));
                 const auto victim=static_cast<std::int32_t>(m.read(data+0x10));
-                if(local_set_&&victim==static_cast<std::int32_t>(local_client_index()))
-                    kicks_.push_back({static_cast<std::uint16_t>(origin),m.read(data)>>2,kicker,victim});
+                if(local_set_&&victim==static_cast<std::int32_t>(local_client_index())) {
+                    const RemoteKick event{static_cast<std::uint16_t>(origin),m.read(data)>>2,kicker,victim};
+                    if(auto receiver=kick_receiver_)receiver(event);
+                    else kicks_.push_back(event);
+                }
             } else if (id == static_cast<std::int32_t>(m.read(0x4ef038))) {
                 if (len != 1) unhosted(0x185630,"an invalid cNetForceHolsterMsg payload size");
                 // 00185630 consumes this byte but ignores its value.
@@ -8243,6 +8246,7 @@ void LanNetCore::finish_level_teardown(bool retain_session) {
     lobby_exit_ = {};
     end_level_receiver_ = {};
     agent_update_receiver_ = {};
+    kick_receiver_ = {};
     generator_receiver_ = {};
     generator_activation_receiver_ = {};
     generator_created_reader_ = {};
@@ -8440,6 +8444,11 @@ bool LanNetCore::take_quit_request() {
     return true;
 }
 
+void LanNetCore::set_kick_receiver(std::function<void(const RemoteKick&)> receiver){
+    if(pump_.joinable())throw std::logic_error("Cannot bind kick gameplay during background load pump");
+    kick_receiver_=std::move(receiver);
+}
+
 std::vector<LanNetCore::RemoteKick> LanNetCore::take_kicks(){
     if(pump_.joinable())throw std::runtime_error("LAN kick access during background load pump");
     std::vector<RemoteKick> out;out.swap(kicks_);return out;
@@ -8465,8 +8474,14 @@ void LanNetCore::set_kick_quit_notice(const std::optional<std::string>& message)
     constexpr std::string_view key="KickTitleGet";
     for(std::uint32_t i=0;i<16;++i)
         memory_.write(0x5721e0+i,1,i<key.size()?static_cast<std::uint8_t>(key[i]):0);
-    for(std::uint32_t i=0;i<128;++i)
-        memory_.write(0x5721f0+i,1,message&&i<message->size()?static_cast<std::uint8_t>((*message)[i]):0);
+    if(message){
+        bool ended=false;
+        for(std::uint32_t i=0;i<128;++i){
+            const auto c=!ended&&i<message->size()?static_cast<std::uint8_t>((*message)[i]):0;
+            if(!c)ended=true;
+            memory_.write(0x5721f0+i,1,c);
+        }
+    }else memory_.write(0x5721f0,1,0);
 }
 
 void LanNetCore::set_host_left_game_notice() {
@@ -9068,6 +9083,7 @@ void LanNetCore::start_load_pump() {
 }
 
 void LanNetCore::resume_load_pump() {
+    if(kick_receiver_)throw std::logic_error("Background load pump cannot run a bound kick gameplay receiver");
     if(agent_update_receiver_)throw std::logic_error("Background load pump cannot run a bound AgentData gameplay receiver");
     if(end_level_receiver_)throw std::logic_error("Background load pump cannot run a bound ENDLEVEL gameplay receiver");
     if(npc_method_receiver_)throw std::logic_error("Background load pump cannot run a bound NPC gameplay receiver");

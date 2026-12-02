@@ -1214,6 +1214,7 @@ public:
         std::uint32_t timestamp{};
         std::int32_t kicker{}, victim{};
     };
+    void set_kick_receiver(std::function<void(const RemoteKick&)> receiver);
     void send_kick(std::int32_t victim_client);
     std::vector<RemoteKick> take_kicks();
     void set_kick_quit_notice(const std::optional<std::string>& message);
@@ -2376,6 +2377,7 @@ private:
     std::vector<RemoteEndLevel> end_levels_;
     std::function<void(const RemoteEndLevel&)> end_level_receiver_;
     std::vector<RemoteKick> kicks_;
+    std::function<void(const RemoteKick&)> kick_receiver_;
     std::uint32_t end_levels_sent_ = 0, end_levels_received_ = 0;
     std::vector<RemoteBlast> remote_blasts_;
     std::function<void(const RemoteBlast&)> blast_receiver_;
