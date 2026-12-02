@@ -3150,13 +3150,14 @@ std::uint32_t LanNetCore::receive_end_level(std::uint32_t origin, std::uint32_t 
         unhosted(0x20e350, "a truncated ENDLEVEL packet");
     m.write(dme::kBusy, 1, 1);
     try {
-        // 0020e350 itself also checks GameState 0x0f/0x12 before calling
-        // cGameSystem_Restart. The simulation owns that state and applies
-        // the gate when draining; the transport never echoes on receive.
+        // The bound gameplay receiver checks GameState and restarts now,
+        // while the original NetRecvGuard is active, not at a later drain.
         if (m.read(dme::kInLevel, 1)) {
-            end_levels_.push_back({static_cast<std::uint16_t>(origin),
-                                   static_cast<std::int8_t>(m.read(data + 8, 1)),
-                                   m.read(data + 0xc), m.read(data) >> 2, m.read(data + 4)});
+            const RemoteEndLevel event{static_cast<std::uint16_t>(origin),
+                static_cast<std::int8_t>(m.read(data + 8, 1)),
+                m.read(data + 0xc), m.read(data) >> 2, m.read(data + 4)};
+            if (auto receiver = end_level_receiver_) receiver(event);
+            else end_levels_.push_back(event);
             ++end_levels_received_;
         }
     } catch (...) {
@@ -3165,6 +3166,12 @@ std::uint32_t LanNetCore::receive_end_level(std::uint32_t origin, std::uint32_t 
     }
     m.write(dme::kBusy, 1, 0);
     return 16;
+}
+
+void LanNetCore::set_end_level_receiver(std::function<void(const RemoteEndLevel&)> receiver) {
+    if (pump_.joinable())
+        throw std::logic_error("Cannot bind ENDLEVEL gameplay during background load pump");
+    end_level_receiver_ = std::move(receiver);
 }
 
 std::vector<LanNetCore::RemoteEndLevel> LanNetCore::take_end_levels() {
@@ -8228,6 +8235,7 @@ void LanNetCore::finish_level_teardown(bool retain_session) {
     // that are destroyed before the front end resumes.
     level_ = nullptr;
     lobby_exit_ = {};
+    end_level_receiver_ = {};
     generator_receiver_ = {};
     generator_activation_receiver_ = {};
     generator_created_reader_ = {};
@@ -9042,6 +9050,7 @@ void LanNetCore::start_load_pump() {
 }
 
 void LanNetCore::resume_load_pump() {
+    if(end_level_receiver_)throw std::logic_error("Background load pump cannot run a bound ENDLEVEL gameplay receiver");
     if(npc_method_receiver_)throw std::logic_error("Background load pump cannot run a bound NPC gameplay receiver");
     pump_stop_ = false;
     pump_ = std::thread([this] {

@@ -1199,6 +1199,9 @@ public:
         std::uint32_t timestamp{};
         std::uint32_t target_key{};
     };
+    // Gameplay binding runs inside 0020e350, before the receive guard clears.
+    // Unbound transport fixtures retain the diagnostic take queue.
+    void set_end_level_receiver(std::function<void(const RemoteEndLevel&)> receiver);
     void send_end_level(std::uint8_t kind, bool quit);
     std::vector<RemoteEndLevel> take_end_levels();
     std::uint32_t end_levels_sent() const { return end_levels_sent_; }
@@ -2368,6 +2371,7 @@ private:
     std::uint32_t player_sounds_sent_ = 0, player_sounds_received_ = 0;
     std::uint32_t receive_player_sound(std::uint32_t origin, std::uint32_t data, bool stop);
     std::vector<RemoteEndLevel> end_levels_;
+    std::function<void(const RemoteEndLevel&)> end_level_receiver_;
     std::vector<RemoteKick> kicks_;
     std::uint32_t end_levels_sent_ = 0, end_levels_received_ = 0;
     std::vector<RemoteBlast> remote_blasts_;

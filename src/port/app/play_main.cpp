@@ -4117,7 +4117,7 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         std::vector<std::pair<unsigned,std::uint32_t>> debug_ni_plays;   // harness: (frame, NIE/NIL id) Plays outside the scripts
         std::vector<std::pair<unsigned,std::string>> debug_script_calls;   // harness: (frame, module::function) script calls
         std::set<unsigned> debug_objective_state_frames;   // read-only snapshot after this frame's script/network delivery
-        bool lan_end_results=false;   // opt-in composed multiplayer ending validation
+        bool lan_end_results=false;   // enabled for a composed network session below
         std::optional<std::array<std::int64_t,2>> test_level_end;   // PORT-ONLY --test-level-end <kind> <frame>
         // PORT-ONLY LAN acceptance drivers (133lt1, research/NET_INLEVEL.md "LAN timing and audio acceptance"): they call
         // the live script-native routes (00267860, 001c6a00 / 001c6890, 001c67c0) with this console's LAN targets.
@@ -16919,6 +16919,11 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         };
         std::optional<std::uint8_t> level_end_next;   // 001690f0's next state at the level end
         bool level_end_retain_network=false;
+        if(lan_net&&frontend_app&&gui_overlay_draw&&gui_overlay_draw->menu&&!native_flow)lan_end_results=true;
+        struct EndLevelBinding {
+            lan::LanNetCore* net;
+            ~EndLevelBinding(){if(net){net->set_end_level_receiver({});net->set_lobby_exit({});}}
+        } end_level_binding{nullptr};
         if(lan_end_results&&lan_net){
             if(!frontend_app||!gui_overlay_draw||!gui_overlay_draw->menu||native_flow)
                 throw std::runtime_error("--lan-end-results requires the front end and GUI canvas, without --native-flow");
@@ -16954,11 +16959,20 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 }
             };
             sim.set_level_end_network(std::move(services));
+            end_level_binding.net=lan_net;
+            lan_net->set_end_level_receiver([&](const lan::LanNetCore::RemoteEndLevel& end){
+                const auto result=sim.receive_level_end_message(static_cast<std::uint8_t>(end.kind),end.quit,
+                    lan_net->memory().read(0x5721d0,1)!=0);
+                lan_net->memory().write(0x4ffba0,1,sim.game_end().state_50);
+                lan_net->memory().write(0x4ffba1,1,sim.game_end().previous_51);
+                std::cout<<"LAN ENDLEVEL received: origin "<<end.origin<<", kind "<<int(end.kind)<<", quit "<<end.quit
+                    <<", frame "<<frame<<", "<<(result.handled?"applied":"ignored by game state")<<"\n";
+            });
             lan_net->set_lobby_exit([&]{
                 frontend_app->network_level_exit(combat_session&&combat_session->agent_statistics()?&*combat_session->agent_statistics():nullptr,
                     sim.game_end().agent_b74!=0);
             });
-            std::cout<<"LAN shared endings: opt-in native request, final records, results and teardown enabled\n";
+            std::cout<<"LAN shared endings: native request, final records, results and teardown enabled\n";
         }
         std::uint64_t minimized_presents_skipped=0;   // port-only (132win5)
         // Port-only (132win12): focus loss. The game keeps stepping (the PS2 game has no focus pause); the sound is
@@ -17390,12 +17404,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             <<" (received, no echo; ready "<<int((*session.agent_for_client(update.client))[0xb70])<<")\n";
                         if(!update.inner[1]&&update.inner[2])
                             std::cout<<"LAN AgentData final awards received from client "<<int(update.client)<<" at frame "<<frame<<"\n";
-                    }
-                    if(lan_end_results)for(const auto& end:lan_net->take_end_levels()){
-                        const auto result=sim.receive_level_end_message(static_cast<std::uint8_t>(end.kind),end.quit,
-                            lan_net->memory().read(0x5721d0,1)!=0);
-                        std::cout<<"LAN ENDLEVEL received: origin "<<end.origin<<", kind "<<int(end.kind)<<", quit "<<end.quit
-                            <<", frame "<<frame<<", "<<(result.handled?"applied":"ignored by game state")<<"\n";
                     }
                     for(const auto& kick:lan_net->take_kicks()){
                         // 0029bba0 runs only for the addressed local human:
