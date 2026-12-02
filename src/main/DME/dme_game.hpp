@@ -786,11 +786,15 @@ std::uint32_t aim_base_destroy_003ea5b0(LevelLoadMemory& m, LevelLoadHost& host,
 std::uint32_t aim_component_construct_00230240(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
 std::uint32_t aim_component_destroy_002301e0(LevelLoadMemory& m, LevelLoadHost& host,
                                             std::uint32_t self, std::uint32_t mode);
+std::uint32_t ai_base_destroy_0016f550(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t self, std::uint32_t mode);
 // 002d85d0(this, block, human): the remote human's controller (vtable 0x004de530; 002c6b70 makes it): 00230240,
 // +0x44 = block, +0x48 = 0, +0x4c = human, h +0x50 = 0; with the human's network block +0x3584 set, +0x44 (when
 // zero) = that block and +0x48 = its +0x1c (the counters). Returns this.
 std::uint32_t remote_controller_construct_002d85d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                                   std::uint32_t block, std::uint32_t human);
+std::uint32_t remote_controller_destroy_002d8570(LevelLoadMemory& m, LevelLoadHost& host,
+                                                std::uint32_t self, std::uint32_t mode);
 
 // ---- cNetHuman (class 28, 0x58 bytes, callbacks 002d1f00 / 002d1dc0 / 002d1d50), the team data (0016a580 /
 // 0016a550 / 0016a450) and the GenInfo object's create / remove (00439560 / 00438c20). Checkpoint 132ln5h.

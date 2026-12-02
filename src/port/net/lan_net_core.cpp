@@ -118,6 +118,10 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4e06c0 + 0x8c, 4, 0x3ccf20);
     m.write(0x4dba20 + 8, 4, 0x2301e0);
     m.write(0x4dba20 + 0x8c, 4, 0x2300d0);
+    m.write(0x4d9890 + 8, 4, 0x16f550);
+    m.write(0x4d9890 + 0x8c, 4, 0x2300d0);
+    m.write(0x4de530 + 8, 4, 0x2d8570);
+    m.write(0x4de530 + 0x8c, 4, 0x2300d0);
     m.write(0x4df6a0 + 8, 4, 0x36fc80);
     m.write(0x4df6a0 + 0xc, 4, 0x131c10);
     m.write(0x4df6a0 + 0x44, 4, 0x36f190);
@@ -6661,6 +6665,8 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x3ea5b0: { Frame f(sp_, 0x30); return aim_base_destroy_003ea5b0(m, *this, arg(0), arg(1)); }
     case 0x3ccf20: m.write(arg(0) + 0x30, 4, arg(1)); return 0;
     case 0x2301e0: { Frame f(sp_, 0x30); return aim_component_destroy_002301e0(m, *this, arg(0), arg(1)); }
+    case 0x16f550: { Frame f(sp_, 0x30); return ai_base_destroy_0016f550(m, *this, arg(0), arg(1)); }
+    case 0x2d8570: { Frame f(sp_, 0x30); return remote_controller_destroy_002d8570(m, *this, arg(0), arg(1)); }
     case 0x2300d0: { Frame f(sp_, 0x50); bind_game_controller(m, *this, arg(0), arg(1)); return 0; }
     case 0x3cb4f0: { Frame f(sp_, 0x10); object_delete_callback_003cb4f0(m, *this, arg(0)); return 0; }
     case 0x139060: return pointer_list_temporary_node_00139060(arg(0));
@@ -7014,7 +7020,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         return 0;
     }
     // 132ln5h: the remote human's controller (the header).
-    case 0x2d85d0: { Frame f(sp_); return remote_controller_construct_002d85d0(m, *this, arg(0), arg(1), arg(2)); }
+    case 0x2d85d0: { Frame f(sp_, 0x40); return remote_controller_construct_002d85d0(m, *this, arg(0), arg(1), arg(2)); }
     case 0x230240: { Frame f(sp_, 0x20); return aim_component_construct_00230240(m, *this, arg(0)); }
     case 0x2d83c0: {
         Frame f(sp_);const auto controller=arg(0);const auto saved_projection=controller_projection_;

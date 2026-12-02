@@ -3766,6 +3766,15 @@ std::uint32_t aim_component_destroy_002301e0(LevelLoadMemory& m, LevelLoadHost& 
     return self;
 }
 
+std::uint32_t ai_base_destroy_0016f550(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t self, std::uint32_t mode) {
+    if (!self) return self;
+    w32(m, self, 0x4d9890);
+    host.call(m, 0x2301e0, {self, 0});
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
+    return self;
+}
+
 std::uint32_t remote_controller_construct_002d85d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                                   std::uint32_t block, std::uint32_t human) {
     aim_component_construct_00230240(m, host, self);
@@ -3779,6 +3788,15 @@ std::uint32_t remote_controller_construct_002d85d0(LevelLoadMemory& m, LevelLoad
         const auto b = r32(m, r32(m, self + 0x4c) + 0x3584);
         w32(m, self + 0x48, b ? b + 0x1c : 0);
     }
+    return self;
+}
+
+std::uint32_t remote_controller_destroy_002d8570(LevelLoadMemory& m, LevelLoadHost& host,
+                                                std::uint32_t self, std::uint32_t mode) {
+    if (!self) return self;
+    w32(m, self, 0x4de530);
+    host.call(m, 0x2301e0, {self, 0});
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
     return self;
 }
 
