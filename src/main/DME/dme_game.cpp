@@ -3322,6 +3322,88 @@ std::uint32_t node_alternate_construct_0015c880(LevelLoadMemory& m, LevelLoadHos
     return self;
 }
 
+std::uint32_t node_destroy_0015c2f0(LevelLoadMemory& m, LevelLoadHost& host,
+                                   std::uint32_t self, std::uint32_t mode) {
+    if (!self) return self;
+    w32(m, self, 0x4d95b0);
+    host.call(m, 0x15ca10, {self + 0x68});
+    if (const auto vector = self + 0x68) host.call(m, 0x15ca20, {vector, 0});
+    host.call(m, 0x3cef20, {self, 0});
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
+    return self;
+}
+
+std::uint32_t gobj_destroy_003cef20(LevelLoadMemory& m, LevelLoadHost& host,
+                                   std::uint32_t self, std::uint32_t mode) {
+    if (!self) return self;
+    w32(m, self, 0x4dff50);
+    if (const auto component = r32(m, self + 0x50)) {
+        if (r8(m, self + 0x48)) {
+            {
+                NativeObjectHeapGuard guard(m, host);
+                host.call(m, r32(m, r32(m, component) + 8), {component, 0xffffffffU});
+                host.call(m, 0x36b130, {0, component, 0x4bd228, 0x174});
+            }
+            w8(m, self + 0x48, 0);
+        }
+        w32(m, self + 0x50, 0);
+    }
+    if (const auto controller = r32(m, self + 0x58)) {
+        host.call(m, r32(m, r32(m, controller) + 0x8c), {controller, 0});
+        w32(m, self + 0x58, 0);
+    }
+    if (const auto extra = r32(m, self + 0x54)) {
+        {
+            NativeObjectHeapGuard guard(m, host);
+            host.call(m, 0x36b130, {0, extra, 0x4bd228, 0x210});
+        }
+        w32(m, self + 0x54, 0);
+    }
+    host.call(m, 0x3cad70, {self, 0});
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
+    return self;
+}
+
+std::uint32_t system_container_destroy_003cad70(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t self, std::uint32_t mode,
+                                               std::uint32_t stack) {
+    if (!self) return self;
+    const auto sp = stack - 0x70, list = self + 0x20;
+    w32(m, self, 0x4dfda0);
+    w32(m, sp + 0x54, list + 4);
+    w32(m, sp + 0x64, r32(m, sp + 0x54));
+    const auto end = r32(m, sp + 0x64);
+    w32(m, sp + 0x50, r32(m, list + 8));
+    w32(m, sp + 0x68, r32(m, sp + 0x50));
+    w32(m, sp + 0x6c, r32(m, sp + 0x68));
+    while (r32(m, sp + 0x6c) != end) {
+        const auto child = r32(m, r32(m, sp + 0x6c) + 8);
+        {
+            NativeObjectHeapGuard guard(m, host);
+            host.call(m, r32(m, r32(m, child) + 8), {child, 0xffffffffU});
+            host.call(m, 0x36b130, {0, child, 0x4bd1a8, 0x9e});
+        }
+        w32(m, sp + 0x6c, r32(m, r32(m, sp + 0x6c) + 4));
+    }
+    if (list) host.call(m, 0x3cb010, {list, 0});
+    return object_base_destroy_003cb330(m, host, self, mode);
+}
+
+std::uint32_t xform_node_destroy_0036e600(LevelLoadMemory& m, LevelLoadHost& host,
+                                          std::uint32_t self, std::uint32_t mode) {
+    if (!self) return self;
+    w32(m, self, 0x4df640);
+    host.call(m, r32(m, r32(m, self) + 0x4c), {self, 1});
+    while (r32(m, self + 0xa8)) {
+        const auto count = r32(m, self + 0xa8), data = r32(m, self + 0xac);
+        host.call(m, r32(m, r32(m, self) + 0x54), {self, r32(m, data + count * 4U - 4U), 1});
+    }
+    if (const auto vector = self + 0xa4) host.call(m, 0x36e6e0, {vector, 0xffffffffU});
+    w32(m, self, 0x4df6a0);
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
+    return self;
+}
+
 std::uint32_t object_vector_construct_001c29f0(LevelLoadMemory& m, std::uint32_t vector) {
     w32(m, vector, 0);
     w32(m, vector + 4, 0);
@@ -5020,6 +5102,38 @@ void xform_node_set_matrix_0036f920(LevelLoadMemory& m, LevelLoadHost& host,
         xform_write_matrix(m, self + 0x60, xform_multiply(inverse, xform_read_matrix(m, matrix)));
     } else xform_copy_matrix(m, self + 0x60, matrix);
     if (!r8(m, self + 0x50)) {
+        w8(m, self + 0x50, 1);
+        xform_mark_children(m, self);
+    }
+}
+
+void xform_node_remove_child_0036f110(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t self, std::uint32_t child, std::uint32_t keep) {
+    const auto node = child ? host.call(m, r32(m, r32(m, child) + 0x44), {child}) : 0;
+    if (node && r32(m, node + 0xa0) == self)
+        host.call(m, r32(m, r32(m, node) + 0x4c), {node, keep});
+}
+
+void xform_node_remove_parent_0036f210(LevelLoadMemory& m, LevelLoadHost& host,
+                                       std::uint32_t self, std::uint32_t keep, std::uint32_t stack) {
+    const auto parent = r32(m, self + 0xa0);
+    if (!parent) return;
+    const auto sp = stack - 0x90, matrix = sp + 0x40;
+    if (r8(m, self + 0x50)) host.call(m, r32(m, r32(m, self) + 0x58), {self});
+    xform_copy_matrix(m, matrix, self + 0x10);
+    w32(m, self + 0xa0, 0);
+    auto last = r32(m, parent + 0xa8) - 1U;
+    for (std::uint32_t i = 0; s32(i) <= s32(last); ++i) {
+        const auto data = r32(m, parent + 0xac), at = data + i * 4U;
+        if (r32(m, at) == self) {
+            w32(m, at, r32(m, data + last * 4U));
+            --last;
+        }
+    }
+    w32(m, sp + 0x8c, 0);
+    host.call(m, 0x1bac40, {parent + 0xa4, last + 1U, sp + 0x8c});
+    if (keep) host.call(m, r32(m, r32(m, self) + 0xc), {self, matrix});
+    else if (!r8(m, self + 0x50)) {
         w8(m, self + 0x50, 1);
         xform_mark_children(m, self);
     }

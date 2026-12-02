@@ -106,6 +106,13 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4dfe30, 4, 0x3cb4f0);
     m.write(0x4dff50 + 0x90, 4, 0x3cdff0);
     m.write(0x4d95b0 + 0x90, 4, 0x3cdff0);
+    m.write(0x4d95b0 + 8, 4, 0x15c2f0);
+    m.write(0x4dff50 + 8, 4, 0x3cef20);
+    m.write(0x4dfda0 + 8, 4, 0x3cad70);
+    m.write(0x4dfde0 + 8, 4, 0x3cb330);
+    m.write(0x4df640 + 8, 4, 0x36e600);
+    m.write(0x4df640 + 0x4c, 4, 0x36f210);
+    m.write(0x4df640 + 0x54, 4, 0x36f110);
     m.write(0x4df6a0 + 8, 4, 0x36fc80);
     m.write(0x4df6a0 + 0xc, 4, 0x131c10);
     m.write(0x4df6a0 + 0x44, 4, 0x36f190);
@@ -6644,7 +6651,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x36ecd0: return arg(0);
     case 0x36f920: { Frame f(sp_, 0xa0); xform_node_set_matrix_0036f920(m, *this, arg(0), arg(1)); return 0; }
     case 0x36ecf0: { Frame f(sp_, 0x20); xform_node_refresh_0036ecf0(m, arg(0)); return 0; }
-    case 0x3cb330: return object_base_destroy_003cb330(m, *this, arg(0), arg(1));
+    case 0x3cb330: { Frame f(sp_, 0x60); return object_base_destroy_003cb330(m, *this, arg(0), arg(1)); }
     case 0x3cb4f0: { Frame f(sp_, 0x10); object_delete_callback_003cb4f0(m, *this, arg(0)); return 0; }
     case 0x139060: return pointer_list_temporary_node_00139060(arg(0));
     case 0x139070: return pointer_list_construct_00139070(m, arg(0));
@@ -6767,7 +6774,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x175230: object_id_vector_clear_00175230(m, arg(0)); return 0;
     case 0x139200: object_pointer_vector_insert_00139200(m, *this, arg(0), arg(1), arg(2), arg(3)); return 0;
     case 0x1396d0: object_pointer_vector_reserve_001396d0(m, *this, arg(0), arg(1)); return 0;
-    case 0x1bac40: object_pointer_vector_resize_001bac40(m, *this, arg(0), arg(1), arg(2)); return 0;
+    case 0x1bac40: { Frame f(sp_, 0x10); object_pointer_vector_resize_001bac40(m, *this, arg(0), arg(1), arg(2)); return 0; }
     case 0x15c9a0: { Frame f(sp_, 0x10); node_link_vector_resize_0015c9a0(m, *this, arg(0), arg(1), arg(2)); return 0; }
     case 0x15cc70: { Frame f(sp_, 0xb0); node_link_vector_insert_0015cc70(m, *this, arg(0), arg(1), arg(2), arg(3), f.caller); return 0; }
     case 0x15cb10: return node_link_vector_erase_0015cb10(m, arg(0), arg(1), arg(2));
@@ -6776,6 +6783,13 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x15d130: object_id_vector_swap_00174ff0(m, arg(0), arg(1)); return 0;
     case 0x15c860: return object_vector_construct_001c29f0(m, arg(0));
     case 0x15c390: { Frame f(sp_, 0x140); return node_population_construct_0015c390(m, *this, arg(0), arg(1), arg(2), f.caller); }
+    case 0x15c2f0: { Frame f(sp_, 0x30); return node_destroy_0015c2f0(m, *this, arg(0), arg(1)); }
+    case 0x3cef20: { Frame f(sp_, 0x50); return gobj_destroy_003cef20(m, *this, arg(0), arg(1)); }
+    case 0x3cad70: { Frame f(sp_, 0x70); return system_container_destroy_003cad70(m, *this, arg(0), arg(1), f.caller); }
+    case 0x3cb010: { Frame f(sp_, 0x40); return pointer_list_destroy_00135c90(m, *this, arg(0), arg(1), f.caller); }
+    case 0x36e600: { Frame f(sp_, 0x30); return xform_node_destroy_0036e600(m, *this, arg(0), arg(1)); }
+    case 0x36f110: { Frame f(sp_, 0x30); xform_node_remove_child_0036f110(m, *this, arg(0), arg(1), arg(2)); return 0; }
+    case 0x36f210: { Frame f(sp_, 0x90); xform_node_remove_parent_0036f210(m, *this, arg(0), arg(1), f.caller); return 0; }
     case 0x1bd860: return object_pointer_vector_erase_001bd860(m, arg(0), arg(1), arg(2));
     case 0x174b60: { Frame f(sp_); object_id_vector_insert_00174b60(m, *this, arg(0), arg(1), arg(2), arg(3), f.caller); return 0; }
     case 0x174ff0: object_id_vector_swap_00174ff0(m, arg(0), arg(1)); return 0;
@@ -6797,6 +6811,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x40bbd0: { Frame f(sp_, 0x10); object_scope_reverse_end_0040bbd0(m, arg(0), arg(1)); return 0; }
     case 0x40bc00: return object_scope_reverse_copy_0040bc00(m, arg(0), arg(1));
     case 0x40bc10: { Frame f(sp_, 0x10); object_scope_reverse_begin_0040bc10(m, arg(0), arg(1)); return 0; }
+    case 0x36e6e0:
     case 0x134ee0:
     case 0x40b920:
     case 0x40bdb0: { Frame f(sp_, 0x50); return object_pointer_vector_destroy_0040b920(m, *this, arg(0), arg(1)); }

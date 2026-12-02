@@ -530,6 +530,13 @@ std::uint32_t xform_node_construct_0036fda0(LevelLoadMemory& m, LevelLoadHost& h
 void xform_basic_set_matrix_00131c10(LevelLoadMemory& m, std::uint32_t self, std::uint32_t matrix);
 std::uint32_t xform_base_destroy_0036fc80(LevelLoadMemory& m, LevelLoadHost& host,
                                          std::uint32_t self, std::uint32_t mode);
+std::uint32_t xform_node_destroy_0036e600(LevelLoadMemory& m, LevelLoadHost& host,
+                                          std::uint32_t self, std::uint32_t mode);
+void xform_node_remove_child_0036f110(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t self, std::uint32_t child, std::uint32_t keep);
+void xform_node_remove_parent_0036f210(LevelLoadMemory& m, LevelLoadHost& host,
+                                       std::uint32_t self, std::uint32_t keep,
+                                       std::uint32_t stack = 0x1f00000);
 // Arithmetic paths reject nonfinite/overflow results instead of emulating VU saturation.
 void xform_node_refresh_0036ecf0(LevelLoadMemory& m, std::uint32_t self);
 void xform_node_set_matrix_0036f920(LevelLoadMemory& m, LevelLoadHost& host,
@@ -547,6 +554,14 @@ std::uint32_t node_alternate_construct_0015c880(LevelLoadMemory& m, LevelLoadHos
                                                std::uint32_t self, std::uint32_t a,
                                                std::uint32_t b, std::uint32_t c,
                                                std::array<std::uint32_t, 3> position_bits,
+                                               std::uint32_t stack = 0x1f00000);
+std::uint32_t node_destroy_0015c2f0(LevelLoadMemory& m, LevelLoadHost& host,
+                                   std::uint32_t self, std::uint32_t mode);
+std::uint32_t gobj_destroy_003cef20(LevelLoadMemory& m, LevelLoadHost& host,
+                                   std::uint32_t self, std::uint32_t mode);
+// Owned children retire before the receiver base; the inline base shares this frame.
+std::uint32_t system_container_destroy_003cad70(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t self, std::uint32_t mode,
                                                std::uint32_t stack = 0x1f00000);
 // 003cb330(this, flags): invalidate before releasing +18's data/buffer under nested heap guards;
 // delete this only when (s16)flags > 0. Leaves +18 untouched and returns this, including null.
