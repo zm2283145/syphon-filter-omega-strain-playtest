@@ -9,7 +9,7 @@
 // message the links: load, enter and exit send nothing, and their HotboxMsg
 // handlers act), 1, 6 and 7 whose links are all actors the host routes the
 // link messages to (EnableMsg/DisableMsg: hotbox_load_link_messages,
-// hotbox_link_messages), 8 and 12 (object-interaction boxes: enter/exit
+// hotbox_link_messages), 8, 12 and 18 (object-interaction boxes: enter/exit
 // message the actor, Triangle sends their links trigger messages), 9 (crawl
 // zone), 13 (enter/exit message the actor code 13, the player component's
 // +0x184 nesting counter that the backpack pickup reads; TORONTO3's

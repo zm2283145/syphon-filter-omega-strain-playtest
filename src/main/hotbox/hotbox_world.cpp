@@ -22,7 +22,7 @@ bool link_message_type(std::uint32_t t){return t==1||t==3||t==6||t==7;}
 // the host routes them to (link_actors).
 bool actor_link_type(std::uint32_t t){return t==1||t==6||t==7;}
 // Object-interaction boxes: their links may name mission objects.
-bool interaction_type(std::uint32_t t){return t==8||t==12;}
+bool interaction_type(std::uint32_t t){return t==8||t==12||t==18;}
 // Type 11: the camera zone (00172878 / 0017230c), its first link a CAM: camera.
 // Type 5: the environment switch (00172688 / 001721e0 -> 001781a0), its first link an ENV object.
 bool hosted_type(std::uint32_t t){return link_message_type(t)||interaction_type(t)||t==5||t==9||t==11||t==13||t==14||t==15||t==16||t==17;}
@@ -50,7 +50,7 @@ HotboxWorld build_hotbox_world(const std::vector<PopulationHotbox>& records,bool
     HotboxWorld w;
     for(const auto& r:records){
         if(!hosted_type(r.type))
-            throw std::runtime_error("Hotbox type "+std::to_string(r.type)+" is not hosted (only 1, 3, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16 and 17;"
+            throw std::runtime_error("Hotbox type "+std::to_string(r.type)+" is not hosted (only 1, 3, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17 and 18;"
                                      " 00172400 / 00171ed0 cases 2, 4, 10)");
         if(r.id_category>=0x100||r.id_index>=0x10000)
             throw std::runtime_error("Hotbox ID outside the registry key range of 0040c480");
