@@ -2451,7 +2451,8 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 timer.target_key = m.read(data + 4);
                 if (timer.target_key != local_player_key())
                     unhosted(0x2679f0, "a cNetLocalTimerMsg for a non-local NetMap key");
-                personal_timers_.push_back(timer);
+                if(auto receiver=personal_timer_receiver_)receiver(timer);
+                else personal_timers_.push_back(timer);
                 ++personal_timers_received_;
             } else if (id == static_cast<std::int32_t>(m.read(0x4eeea0))) {
                 if (len != 2) unhosted(0x199190, "an invalid cNetSetFlagMsg payload size");
@@ -8247,6 +8248,7 @@ void LanNetCore::finish_level_teardown(bool retain_session) {
     end_level_receiver_ = {};
     agent_update_receiver_ = {};
     kick_receiver_ = {};
+    personal_timer_receiver_ = {};
     generator_receiver_ = {};
     generator_activation_receiver_ = {};
     generator_created_reader_ = {};
@@ -8442,6 +8444,11 @@ bool LanNetCore::take_quit_request() {
     if (!memory_.read(dme::kQuitRequest, 1)) return false;
     memory_.write(dme::kQuitRequest, 1, 0);
     return true;
+}
+
+void LanNetCore::set_personal_timer_receiver(std::function<void(const RemotePersonalTimer&)> receiver){
+    if(pump_.joinable())throw std::logic_error("Personal timer receiver binding during background load pump");
+    personal_timer_receiver_=std::move(receiver);
 }
 
 void LanNetCore::set_kick_receiver(std::function<void(const RemoteKick&)> receiver){
@@ -9083,6 +9090,7 @@ void LanNetCore::start_load_pump() {
 }
 
 void LanNetCore::resume_load_pump() {
+    if(personal_timer_receiver_)throw std::logic_error("Background load pump cannot run a bound personal timer gameplay receiver");
     if(kick_receiver_)throw std::logic_error("Background load pump cannot run a bound kick gameplay receiver");
     if(agent_update_receiver_)throw std::logic_error("Background load pump cannot run a bound AgentData gameplay receiver");
     if(end_level_receiver_)throw std::logic_error("Background load pump cannot run a bound ENDLEVEL gameplay receiver");

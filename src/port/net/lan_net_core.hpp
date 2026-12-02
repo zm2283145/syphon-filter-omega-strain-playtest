@@ -639,6 +639,7 @@ public:
     void send_personal_timer(std::uint16_t recipient, std::uint32_t target_key, float seconds,
                              std::int32_t localization_key = -1);
     std::vector<RemotePersonalTimer> take_personal_timers();
+    void set_personal_timer_receiver(std::function<void(const RemotePersonalTimer&)> receiver);
     // 0045e930 / 0045e730: generic IDs 30/31 carry a client prompt. The
     // recipient is an owner client or kLanAll; the sender applies its own
     // local HUD action separately when the original does so.
@@ -2378,6 +2379,7 @@ private:
     std::function<void(const RemoteEndLevel&)> end_level_receiver_;
     std::vector<RemoteKick> kicks_;
     std::function<void(const RemoteKick&)> kick_receiver_;
+    std::function<void(const RemotePersonalTimer&)> personal_timer_receiver_;
     std::uint32_t end_levels_sent_ = 0, end_levels_received_ = 0;
     std::vector<RemoteBlast> remote_blasts_;
     std::function<void(const RemoteBlast&)> blast_receiver_;

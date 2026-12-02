@@ -16922,8 +16922,23 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
         if(lan_net&&frontend_app&&gui_overlay_draw&&gui_overlay_draw->menu&&!native_flow)lan_end_results=true;
         struct EndLevelBinding {
             lan::LanNetCore* net;
-            ~EndLevelBinding(){if(net){net->set_end_level_receiver({});net->set_agent_update_receiver({});net->set_kick_receiver({});net->set_lobby_exit({});}}
+            ~EndLevelBinding(){if(net){net->set_end_level_receiver({});net->set_agent_update_receiver({});net->set_kick_receiver({});net->set_personal_timer_receiver({});net->set_lobby_exit({});}}
         } end_level_binding{nullptr};
+        if(lan_net){
+            end_level_binding.net=lan_net;
+            const auto receive_timer=[&](const lan::LanNetCore::RemotePersonalTimer& timer){
+                        if(!timer_host||!mission_host)
+                            throw std::runtime_error("002679f0: personal timer received without the mission HUD host");
+                        timer_host->fields.clock_6dc=mission_clock_6dc;
+                        const auto& localization=mission_host->objectives().inputs().localization;
+                        receive_personal_timer(timer_host->fields,timer.seconds,timer.localization_key,
+                            localization?&*localization:nullptr,*timer_host);
+                        std::cout<<"LAN SetPersonalTimer received from client "<<timer.origin<<" for local key 0x"
+                            <<std::hex<<timer.target_key<<std::dec<<" at frame "<<frame<<": "<<timer.seconds<<" s\n";
+            };
+            for(const auto& timer:lan_net->take_personal_timers())receive_timer(timer);
+            lan_net->set_personal_timer_receiver(receive_timer);
+        }
         if(lan_net&&frontend_app){
             end_level_binding.net=lan_net;
             const auto receive_agent=[&](const lan::LanNetCore::RemoteAgentUpdate& update){
@@ -17348,16 +17363,6 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             std::cout<<"LAN record point flag ("<<who<<" key 0x"<<std::hex<<key<<std::dec<<") = "<<now<<" at frame "<<frame<<"\n";};
                         log_flag(lan_net->local_player_key(),"local");
                         for(const auto& r:lan_remotes)if(!r.gone&&r.key)log_flag(r.key,"remote");
-                    }
-                    for(const auto& timer:lan_net->take_personal_timers()){
-                        if(!timer_host||!mission_host)
-                            throw std::runtime_error("002679f0: personal timer received without the mission HUD host");
-                        timer_host->fields.clock_6dc=mission_clock_6dc;
-                        const auto& localization=mission_host->objectives().inputs().localization;
-                        receive_personal_timer(timer_host->fields,timer.seconds,timer.localization_key,
-                            localization?&*localization:nullptr,*timer_host);
-                        std::cout<<"LAN SetPersonalTimer received from client "<<timer.origin<<" for local key 0x"
-                            <<std::hex<<timer.target_key<<std::dec<<" at frame "<<frame<<": "<<timer.seconds<<" s\n";
                     }
                     // 001c7500 / 001c7340: these generic receivers ignore
                     // their header target. The shared sound workers retain
