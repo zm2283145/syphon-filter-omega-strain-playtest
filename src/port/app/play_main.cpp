@@ -17033,6 +17033,55 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             return out;
         };
         ScriptFrameClock native_callback_clock;
+        // Keep the load-pump ownership guard around the full borrowed snapshot.
+        // This receiver adapter can be composed with local queues at dequeue;
+        // its current call site remains unchanged until all receipt effects move.
+        const auto lan_message_snapshot=[&](unsigned frame,const lan::LanNetCore::WorldMessageDispatch& dispatch){
+            lan_load_transaction([&]{
+            std::function<bool(std::uint32_t)> filter;
+            if(mission_host)filter=[&](std::uint32_t key){
+                const auto block=lan_net->npc_block_address(key);
+                return mission_host->deliver_actor_message_resolved("Message",[&,block]{
+                    auto& memory=lan_net->memory();
+                    const bool component=lan_net->call(memory,memory.read(memory.read(block)+0x14),{block})!=block;
+                    return std::pair{memory.read(block+0xc),component};
+                });
+            };
+            const auto generator_delivery=[&](const lan::LanNetCore::GeneratorNotice& notice){
+                if(!generator_world)throw std::runtime_error("Generator notice without generator world");
+                const auto target=lan_net->generator_notice_target(notice);if(!target)return;
+                play::deliver_queued_message(lan_net,[&]{
+                    if(!mission_host)return false;
+                    if(notice.data)return mission_host->deliver_generator_data_message(*target);
+                    return mission_host->deliver_generator_notice_resolved(*target,notice.kind,[&,notice]()->std::optional<std::uint32_t>{
+                    const auto subject=lan_net->generator_notice_subject(notice);if(!subject)return std::nullopt;
+                    std::optional<std::uint32_t> npc;
+                    if(*subject){
+                        const auto found=std::find_if(spawned_npcs.begin(),spawned_npcs.end(),
+                            [&](const auto& item){return item.second.c==*subject;});
+                        if(found!=spawned_npcs.end())npc=found->second.id;
+                        else {
+                            for(const auto& [actor,figure]:lan_named_npcs)
+                                if(npcs.at(figure).actor_id==*subject)npc=*subject;
+                            if(!npc&&lan_net->has_npc(*subject))
+                                throw std::runtime_error("GeneratorBase GetNPC: registered NPC lacks a script projection");
+                        }
+                    }
+                    return npc;
+                    });
+                },[&]{
+                    const auto native_target=lan_net->generator_native_target(notice);if(!native_target)return;
+                    if(notice.native_release)lan_net->generator_net_host().geninfo_43b190();
+                    if(notice.data){
+                        auto* g=generator_world->find(*native_target);
+                        if(!g)throw std::runtime_error("GeneratorData to a missing generator");
+                        lan_net->apply_generator_data(*g,notice.kind,notice.value,sim.frame_counter());
+                    }
+                });
+            };
+            lan_net->pump_world_messages([&](const auto& path){lan_path_message(path,frame);},filter,generator_delivery,dispatch);
+            });
+        };
         while(running){
             MSG message{};
             while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){if(message.message==WM_QUIT){running=false;break;}
@@ -17188,50 +17237,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     lan_ai_notices(frame);
                     // 00168fc4: dequeue before MSGLIB_NEXTFRAME reaches world/character updates.
                     // Player and world entries now share insertion order and one active snapshot.
-                    if(sim.game_end().state_50==0xf||sim.game_end().state_50==0x13)lan_load_transaction([&]{
-                        std::function<bool(std::uint32_t)> filter;
-                        if(mission_host)filter=[&](std::uint32_t key){
-                            const auto block=lan_net->npc_block_address(key);
-                            return mission_host->deliver_actor_message_resolved("Message",[&,block]{
-                                auto& memory=lan_net->memory();
-                                const bool component=lan_net->call(memory,memory.read(memory.read(block)+0x14),{block})!=block;
-                                return std::pair{memory.read(block+0xc),component};
-                            });
-                        };
-                        const auto generator_delivery=[&](const lan::LanNetCore::GeneratorNotice& notice){
-                            if(!generator_world)throw std::runtime_error("Generator notice without generator world");
-                            const auto target=lan_net->generator_notice_target(notice);if(!target)return;
-                            play::deliver_queued_message(lan_net,[&]{
-                                if(!mission_host)return false;
-                                if(notice.data)return mission_host->deliver_generator_data_message(*target);
-                                return mission_host->deliver_generator_notice_resolved(*target,notice.kind,[&,notice]()->std::optional<std::uint32_t>{
-                                const auto subject=lan_net->generator_notice_subject(notice);if(!subject)return std::nullopt;
-                                std::optional<std::uint32_t> npc;
-                                if(*subject){
-                                    const auto found=std::find_if(spawned_npcs.begin(),spawned_npcs.end(),
-                                        [&](const auto& item){return item.second.c==*subject;});
-                                    if(found!=spawned_npcs.end())npc=found->second.id;
-                                    else {
-                                        for(const auto& [actor,figure]:lan_named_npcs)
-                                            if(npcs.at(figure).actor_id==*subject)npc=*subject;
-                                        if(!npc&&lan_net->has_npc(*subject))
-                                            throw std::runtime_error("GeneratorBase GetNPC: registered NPC lacks a script projection");
-                                    }
-                                }
-                                return npc;
-                                });
-                            },[&]{
-                                const auto native_target=lan_net->generator_native_target(notice);if(!native_target)return;
-                                if(notice.native_release)lan_net->generator_net_host().geninfo_43b190();
-                                if(notice.data){
-                                    auto* g=generator_world->find(*native_target);
-                                    if(!g)throw std::runtime_error("GeneratorData to a missing generator");
-                                    lan_net->apply_generator_data(*g,notice.kind,notice.value,sim.frame_counter());
-                                }
-                            });
-                        };
-                        lan_net->pump_world_messages([&](const auto& path){lan_path_message(path,frame);},filter,generator_delivery);
-                    });
+                    if(sim.game_end().state_50==0xf||sim.game_end().state_50==0x13)
+                        lan_message_snapshot(frame,{});
                     play::sync_network_frame_state(*lan_net,actors,lan_remotes,lan_remote_play_tokens,combat_session.get());
                     lan_net->update_network_characters();
                     lan_print_log();
