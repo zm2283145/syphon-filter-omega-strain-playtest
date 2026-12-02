@@ -214,9 +214,10 @@ std::vector<SoloActorFrame> ActorWorld::step(std::span<const SoloActorFrameInput
     if(inputs.size()!=actors_.size())throw std::runtime_error("Actor world: one input per actor");
     stepping_=true;
     struct StepEnd{bool& b;~StepEnd(){b=false;}} step_end{stepping_};
-    const auto initial=actors_.size();
-    // The flush of the removals requested since the last step (0040c5c0 -> 0040b4b0).
-    for(std::size_t i=0;i<actors_.size();++i)if(removal_requested_[i])removed_[i]=true;
+    const auto purge=[this]{
+        for(std::size_t i=0;i<actors_.size();++i)if(removal_requested_[i])removed_[i]=true;
+    };
+    purge();
     // A deleted actor (destroy) is not visited at all: its frame stays empty.
     std::vector<SoloActorSimulation*> list;list.reserve(actors_.size());
     std::vector<SoloActorFrameInput> live_inputs;live_inputs.reserve(actors_.size());
@@ -230,26 +231,37 @@ std::vector<SoloActorFrame> ActorWorld::step(std::span<const SoloActorFrameInput
     std::vector<SoloActorFrame> live_frames(live.size());
     step_view_={&list,&live,&live_frames,&live_inputs};
     struct ViewEnd{ActorWorld& w;~ViewEnd(){w.step_view_={};w.retired_.clear();w.retired_dependencies_.clear();}} view_end{*this};
-    std::function<void()> services;
-    if(services_)services=[this]{services_(frame_counter_);};
+    const std::function<void()> services=[&]{
+        // 00168fc4: dequeue, purge (0040c5c0), then the NEXTFRAME broadcast.
+        purge();
+        for(std::size_t k=0;k<live.size();++k){
+            traverse[k]=!removed_[live[k]]&&!destroyed_[live[k]];
+            if(!traverse[k]&&actors_[live[k]]->player_controller())
+                throw std::runtime_error("Actor world: the player out of the traversal is not hosted");
+        }
+        if(services_)services_(frame_counter_);
+    };
     std::function<void()> later;
     if(after_first_traversal_)later=[this]{after_first_traversal_(frame_counter_);};
     // Actors added during the step (a generator's spawn): stable frames, the
     // default input (an AI actor reads no pad), visited in registration order.
     std::deque<SoloActorFrame> late_frames;const SoloActorFrameInput late_input{};
+    std::vector<std::size_t> late_indices;
     std::size_t next=actors_.size();
     const std::function<std::optional<SoloActorSimulation::AppendedActor>()> appended=
         [&]()->std::optional<SoloActorSimulation::AppendedActor>{
+            while(next<actors_.size()&&(removed_[next]||destroyed_[next]))++next;
             if(next>=actors_.size())return std::nullopt;
             late_frames.emplace_back();
+            late_indices.push_back(next);
             return SoloActorSimulation::AppendedActor{actors_[next++].get(),&late_frames.back(),&late_input};
         };
     SoloActorSimulation::run_frame(list,live_inputs,live_frames,services,later,appended,std::span<const bool>(traverse.get(),live.size()));
     world_->clear_owner_velocities();
     ++frame_counter_;
-    std::vector<SoloActorFrame> frames(initial);
+    std::vector<SoloActorFrame> frames(actors_.size());
     for(std::size_t k=0;k<live.size();++k)frames[live[k]]=std::move(live_frames[k]);
-    for(auto& f:late_frames)frames.push_back(std::move(f));
+    for(std::size_t k=0;k<late_indices.size();++k)frames[late_indices[k]]=std::move(late_frames[k]);
     return frames;
 }
 void ActorWorld::remove(std::size_t index){

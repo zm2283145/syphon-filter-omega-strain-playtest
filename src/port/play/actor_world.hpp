@@ -1,9 +1,10 @@
 #pragma once
 // N actors over one shared static collision world, stepped as the original
 // world update does (NPC_SPAWN_AND_AI.md, "What a multi-actor native host
-// needs"; PLAYER_INPUT.md): the pump of queued (transport 0) messages, then
-// the first traversal over the actor array (actor +4c, which calls the +58
-// component's virtual +3c, then actor logic +48 = 001b1710 when the actor is
+// needs"; PLAYER_INPUT.md): the pump of queued (transport 0) messages, the
+// registry-removal purge, then the first traversal over the actor array
+// (actor +4c, which calls the +58 component's virtual +3c, then actor logic
+// +48 = 001b1710 when the actor is
 // eligible: +2c and +2d set, +2e clear), then the second traversal (model,
 // gather and physical frame, +50 = 00392aa0, for every eligible actor), then
 // the frame-update event (hotbox trackers). Messages sent with transport 1
