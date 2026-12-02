@@ -13833,11 +13833,8 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::basic_action:
                     play::deliver_network_local_basic_action(actors,*lan_net,event.basic_action,lan_actor_of_key,lan_combat_receive);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::inventory_message:
-                    if(event.inventory_message.target_token)
-                        play::deliver_network_inventory(actors,lan_remote_play_tokens,event.inventory_message,
-                            lan_actor_of_key,[&]{return combat_session.get();});
-                    else play::deliver_network_local_inventory(actors,*lan_net,event.inventory_message,
-                            lan_actor_of_key,[&]{return combat_session.get();});break;
+                    play::deliver_network_local_inventory(actors,*lan_net,event.inventory_message,
+                        lan_actor_of_key,[&]{return combat_session.get();});break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::combat_action:
                     play::deliver_network_combat_action(actors,lan_remote_play_tokens,event.combat_action,
                         lan_combat_receive,lan_actor_of_key);break;
