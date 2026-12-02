@@ -57,6 +57,11 @@
 #include <vector>
 
 namespace omega {
+// The gameplay thread owns the pending queues, including standalone actors.
+inline std::uint64_t next_actor_message_order(){
+    static std::uint64_t order{};
+    return ++order;
+}
 class ActorMovementWorldHost;   // actor_movement_scheduler.hpp
 
 // Live level-end services supplied by the play host. The message callback
@@ -728,13 +733,15 @@ public:
     // DisableMsg branch of 001b3b60 reads. Not hosted unless overridden.
     virtual bool alive_or_eligible(SoloActorSimulation&){throw std::runtime_error("Actor AI controller: virtual +44 is not hosted");}
     virtual bool radius_controlled() const{throw std::runtime_error("Actor AI controller: +141 is not hosted");}
-    // The pump (003c8de0): messages the component queued for itself with
-    // transport 0, delivered after the actor's own queued messages. The pump
-    // snapshots every queue first (snapshot) and then delivers (pump), so a
-    // message sent while it delivers waits for the next pump. A controller
-    // without a queue has nothing to deliver.
+    // 003c8de0 snapshots every queue before delivering in global send order.
+    // Controllers without an ordered queue retain their port-only pump.
     virtual void snapshot(){}
     virtual void pump(SoloActorSimulation&){}
+    virtual bool begin_ordered_message_pump(SoloActorSimulation&){return false;}
+    virtual std::optional<std::uint64_t> pending_message_order() const{return std::nullopt;}
+    virtual void pump_messages_through(SoloActorSimulation&,std::uint64_t){
+        throw std::runtime_error("Actor AI controller: an ordered message queue is not hosted");}
+    virtual void discard_message_snapshot(){}
     // The controller virtuals the damage path calls (ACTOR_DAMAGE_AND_HEALTH.md):
     // +84 the death code adjustment (kill 00186bf0), +78 the hit notice of a
     // surviving victim and +7c the death notice (003ccb00 / 003ccac0). Not

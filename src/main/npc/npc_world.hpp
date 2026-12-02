@@ -613,6 +613,10 @@ public:
     bool radius_controlled() const override{return (component_.flags_141&0x80U)!=0;}
     void snapshot() override;
     void pump(SoloActorSimulation& actor) override;
+    bool begin_ordered_message_pump(SoloActorSimulation& actor) override;
+    std::optional<std::uint64_t> pending_message_order() const override;
+    void pump_messages_through(SoloActorSimulation& actor,std::uint64_t order) override;
+    void discard_message_snapshot() override{pending_.clear();}
     // 00148600 -> human destructor: release the existing AI/remote
     // component without constructing a replacement or drawing RNG.
     void destroy_for_reset(SoloActorSimulation& actor);
@@ -696,11 +700,13 @@ private:
     struct QueuedMessage {
         NpcAiMessage message;
         ControllerMessageTarget target;
+        std::uint64_t order{};
     };
     void enqueue(NpcAiMessage message);
     std::function<ControllerMessageTarget()> controller_message_target_;
     std::deque<QueuedMessage> queue_,pending_;
     std::uint64_t component_generation_{}; // native wrapper survives original controller replacement
+    std::uint64_t pump_generation_{};
     NpcAiControllerFrame frame_;
     std::vector<NpcAiControllerFrame> history_;
     bool keep_history_{};

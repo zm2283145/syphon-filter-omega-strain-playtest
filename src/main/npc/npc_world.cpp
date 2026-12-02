@@ -12,6 +12,7 @@
 #include "world_los.hpp"
 #include <algorithm>
 #include <bit>
+#include <limits>
 #include <stdexcept>
 #if defined(OMEGA_VITA_DEBUG_PROFILER)
 #include "zone_profile.hpp"
@@ -456,20 +457,36 @@ void NpcAiController::enqueue(NpcAiMessage message){
     ControllerMessageTarget target;
     if(message.kind==NpcAiMessage::Kind::controller&&controller_message_target_)
         target=controller_message_target_();
-    queue_.push_back({std::move(message),std::move(target)});
+    queue_.push_back({std::move(message),std::move(target),next_actor_message_order()});
 }
-void NpcAiController::snapshot(){pending_=std::move(queue_);queue_.clear();}
+void NpcAiController::snapshot(){
+    pending_=std::move(queue_);queue_.clear();
+    pump_generation_=component_generation_;
+}
 void NpcAiController::pump(SoloActorSimulation& actor){
+    begin_ordered_message_pump(actor);
+    struct Finish{NpcAiController& self;~Finish(){self.discard_message_snapshot();}} finish{*this};
+    pump_messages_through(actor,std::numeric_limits<std::uint64_t>::max());
+}
+bool NpcAiController::begin_ordered_message_pump(SoloActorSimulation& actor){
     if(keep_history_)history_.push_back(std::move(frame_));
     frame_=NpcAiControllerFrame{};
-    auto pending=std::move(pending_);pending_.clear();
+    route_actor_=&actor;
+    return true;
+}
+std::optional<std::uint64_t> NpcAiController::pending_message_order() const{
+    if(component_generation_!=pump_generation_||pending_.empty())return std::nullopt;
+    return pending_.front().order;
+}
+void NpcAiController::pump_messages_through(SoloActorSimulation& actor,std::uint64_t order){
     // Port-only (speed, 132vs4): no message, no host. The host's views are
     // rebuilt by every host() call (update, always_run, nested sends), so
     // only the route actor it records is kept.
-    if(pending.empty()){route_actor_=&actor;return;}
-    const auto generation=component_generation_;
+    if(component_generation_!=pump_generation_||pending_.empty()){route_actor_=&actor;return;}
+    const auto generation=pump_generation_;
     auto h=host(actor);
-    for(const auto& queued:pending){
+    while(!pending_.empty()&&pending_.front().order<=order){
+        auto queued=std::move(pending_.front());pending_.pop_front();
         const auto& m=queued.message;
         // Each original queued target is the old component, not this stable wrapper.
         if(component_generation_!=generation)break;

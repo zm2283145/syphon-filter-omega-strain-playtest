@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 
@@ -455,6 +456,7 @@ struct SoloActorSimulation::Impl {
     // the tracker), a hotbox event from a box to the actor and an interaction
     // trigger (0021b790) to a box link.
     struct QueuedMessage {
+        std::uint64_t order{};
         std::uint32_t stamp{};
         SoloActorSimulation::ControllerMessageTarget controller_target;
         std::function<void()> ignition;
@@ -483,6 +485,10 @@ struct SoloActorSimulation::Impl {
             m.kind==K::out_of_ammo||m.kind==K::weapon_vis_change;
     }
     std::vector<QueuedMessage> queue;
+    void enqueue(QueuedMessage message){
+        message.order=next_actor_message_order();
+        queue.push_back(std::move(message));
+    }
     std::function<std::uint32_t()> message_clock;
     std::uint32_t respawn_stamp_3594{};
     std::uint8_t network_death_code_3590{};
@@ -491,9 +497,9 @@ struct SoloActorSimulation::Impl {
     void queue_component(std::int32_t code){
         QueuedMessage m;m.kind=QueuedMessage::Kind::component;m.code=code;
         if(controller_message_target)m.controller_target=controller_message_target();
-        queue.push_back(std::move(m));
+        enqueue(std::move(m));
     }
-    void queue_action(std::int32_t code){QueuedMessage m;m.kind=QueuedMessage::Kind::action;m.code=code;queue.push_back(m);}
+    void queue_action(std::int32_t code){QueuedMessage m;m.kind=QueuedMessage::Kind::action;m.code=code;enqueue(m);}
     // Object actions (actor_object_action.hpp) and the world's active object
     // list 004ffb50 +c4. The objects an object action targeted receive the
     // motion tokens' CAS codes.
@@ -610,7 +616,6 @@ struct SoloActorSimulation::Impl {
     void store_jump_physical(const ActorJumpPhysical&);
     void catch_ledge(ActorJumpPhysical&);
     void jump_to_grab(const RootParentTransform& edge);
-    void deliver_queued();
     void deliver_queued_message(const QueuedMessage& message,std::size_t position,
         const std::shared_ptr<TimedEventReceiver>& receiver,bool filtering=true);
     bool consume_ai_notification(const ActorAiNotification& notification);
@@ -1191,7 +1196,7 @@ void SoloActorSimulation::Impl::receive_motion_effect(const MotionEffect& effect
         if(q.receiver!=controller_handle&&
            std::find(object_action_receivers.begin(),object_action_receivers.end(),q.receiver)!=object_action_receivers.end()){
             QueuedMessage m;m.kind=QueuedMessage::Kind::object_code;m.object=q.receiver;m.code=q.code;
-            queue.push_back(m);
+            enqueue(m);
             if(current)current->object_codes.push_back({q.receiver,q.code});
             return;
         }
@@ -1428,7 +1433,7 @@ ActorDamageResult SoloActorSimulation::Impl::damage(const ActorDamageInput& in,s
             // 003ccb00 queues it (003ccc90) before the kill (+10c) and so
             // ahead of the death notice's AIDeadMsg (+7c, dispatched below in
             // event order); the death action queues nothing on this actor.
-            queue.push_back(std::move(m));
+            enqueue(std::move(m));
         }else if(e.kind==K::item_notice){
             // 00143770: +3524's first word (owner) is set; 00263080 returns at
             // once while the owner's byte +8 is clear.
@@ -1450,7 +1455,7 @@ ActorDamageResult SoloActorSimulation::Impl::damage(const ActorDamageInput& in,s
         }else if(e.kind==K::death_message&&!e.immediate){
             // Type 7 (00187c40..00187cb8): action 0x42 kind 2 code e.value to
             // self with transport 0; the next pump runs 001a92a0 -> 0018a950.
-            QueuedMessage m;m.kind=QueuedMessage::Kind::death;m.code=e.value;queue.push_back(m);
+            QueuedMessage m;m.kind=QueuedMessage::Kind::death;m.code=e.value;enqueue(m);
         }else if(e.kind==K::unconscious_message){
             // 00187cd8..00187d24 (with +14): the Script AI Unconscious Message to
             // self with transport 0, after the death message. Its receiver is the
@@ -1460,7 +1465,7 @@ ActorDamageResult SoloActorSimulation::Impl::damage(const ActorDamageInput& in,s
             m.notification.key=actor_unconscious_message_key;m.notification.object=e.object;
             // 134x3d: its +20 2 (human_17.c MsgWho): 003c9420's network part in a network game.
             if(network_game&&ai_notification_network&&ai_notification_network(m.notification))continue;
-            queue.push_back(std::move(m));
+            enqueue(std::move(m));
         }else if(e.kind==K::ai_flag_1d6){
             // 00186df8, before the death action in the original; nothing in
             // the death action reads the controller's +1d6.
@@ -1832,7 +1837,7 @@ void SoloActorSimulation::Impl::leave_carry(){
         };
         uh.turn_on_weapon_pickup=[this,body]{                                       // cTurnOnWeaponPickupMsg, transport 0
             QueuedMessage m;m.kind=QueuedMessage::Kind::turn_on_weapon_pickup;
-            peer(*body).queue.push_back(m);
+            peer(*body).enqueue(m);
         };
         uh.body_landing_pose=[this,body]{                                           // 0019e9a0(body, ..., 0, 0)
             return run_actor_landing_pose(peer(*body).death_host(),false,false).motion;
@@ -1903,20 +1908,6 @@ bool SoloActorSimulation::Impl::consume_ai_notification(const ActorAiNotificatio
     return handled;
 }
 
-// 003c8de0 for this actor's queued messages, in send order.
-void SoloActorSimulation::Impl::deliver_queued(){
-    if(pump_snapshot.empty())return;
-    if(!owner->timed_event_receiver_)
-        owner->timed_event_receiver_=std::make_shared<TimedEventReceiver>(TimedEventReceiver{owner});
-    const auto receiver=owner->timed_event_receiver_;
-    auto delivering=std::move(pump_snapshot);pump_snapshot.clear();
-    for(std::size_t position=0;position<delivering.size();++position){
-        if(!receiver->actor)break;
-        auto* live=receiver->actor->impl_.get();
-        if(live!=this&&controller_message(delivering[position]))continue;
-        live->deliver_queued_message(delivering[position],position,receiver);
-    }
-}
 void SoloActorSimulation::Impl::deliver_queued_message(const QueuedMessage& m,std::size_t position,
     const std::shared_ptr<TimedEventReceiver>& receiver,bool filtering){
     // 003c8de0: queued script filters run only in SP or on the session host.
@@ -2018,7 +2009,7 @@ void SoloActorSimulation::Impl::deliver_queued_message(const QueuedMessage& m,st
                 return;
             }
             QueuedMessage t;t.kind=K::trigger;t.trigger=trigger;
-            queue.push_back(t);                        // transport 0
+            enqueue(t);                        // transport 0
             return;
         }
         // 00171b60 -> 00172400 / 00171ed0: the type-1/6/7 link messages
@@ -2057,7 +2048,7 @@ void SoloActorSimulation::Impl::deliver_queued_message(const QueuedMessage& m,st
             }
             if(network_game&&actor_hotbox_network_sink)actor_hotbox_network_sink(*e);
             QueuedMessage a;a.kind=K::actor_hotbox;a.code=static_cast<std::int32_t>(e->code);a.payload=e->payload;a.word=e->word_2c;
-            queue.push_back(a);                        // transport 0: the next pump delivers it
+            enqueue(a);                        // transport 0: the next pump delivers it
         }
         return;
     }
@@ -2579,13 +2570,13 @@ bool SoloActorSimulation::Impl::interact(){
     const bool type8=r.box&&hotbox_world.boxes[*r.box].record.type==8;
     for(const auto& t:r.triggers){
         if(joiner()&&type8&&trigger_network_route&&trigger_network_route(t))continue;   // 00171c90: kind 2, sent
-        QueuedMessage q;q.kind=QueuedMessage::Kind::trigger;q.trigger=t;queue.push_back(q);
+        QueuedMessage q;q.kind=QueuedMessage::Kind::trigger;q.trigger=t;enqueue(q);
     }
     if(r.box_message){                                     // 0017155c: HotboxMsg action 3 to the box, transport 0
         if(joiner()){                                      // 003c9420 kind 2 with 005721c0 clear: to the host only
             if(hotbox_network_sink)hotbox_network_sink(*r.box,3,hotbox_world.boxes[*r.box].record.type);
         }else{
-            QueuedMessage q;q.kind=QueuedMessage::Kind::box;q.box=*r.box;q.payload=3;queue.push_back(q);
+            QueuedMessage q;q.kind=QueuedMessage::Kind::box;q.box=*r.box;q.payload=3;enqueue(q);
         }
     }
     if(current){
@@ -3029,7 +3020,7 @@ void SoloActorSimulation::Impl::logic(const SoloActorFrameInput& input){
             if(buttons.jump_zone_26){
                 QueuedMessage q;q.kind=QueuedMessage::Kind::action;q.code=0x17;
                 q.jump_zone=ActorJumpZoneMessage{6,buttons.jump_target_28,buttons.jump_side_27};
-                queue.push_back(q);result.queued_actions.push_back(0x17);
+                enqueue(q);result.queued_actions.push_back(0x17);
             }
             // 0x0024d1c8..0x0024d234: pending bit 10 in actor mode 1, bit 9 in
             // modes 4/5 (the next frame's selector).
@@ -3336,7 +3327,7 @@ void SoloActorSimulation::Impl::frame_event(){
                 continue;
             }
             QueuedMessage q;q.kind=QueuedMessage::Kind::box;q.box=e.box;q.payload=e.payload;q.tracker_event=e;
-            queue.push_back(q);
+            enqueue(q);
         }
     }
 }
@@ -3344,7 +3335,7 @@ void SoloActorSimulation::Impl::frame_event(){
 void SoloActorSimulation::Impl::advance_respawn_poll(){
     if(!advance_actor_respawn_poll(respawn_poll,config.dt*1000.0F,fader))return;
     QueuedMessage message;message.kind=QueuedMessage::Kind::respawn;
-    message.stamp=message_clock?message_clock():0;queue.push_back(message);
+    message.stamp=message_clock?message_clock():0;enqueue(message);
     // 134lt15: 00177c60 leaves the cMessage constructor's event byte +20 = 5 (it writes only +1c = 0x40 and +24 = 0)
     // and queues to the actor with transport 0, so in a network game 003c9420 also sends the message (cRespawnMsg,
     // Pack 0022e2c0) to every client when the actor is a network object (the local human, +14 set). Each other
@@ -3461,7 +3452,7 @@ void SoloActorSimulation::Impl::revive(){
     // 004f7938, no payload) to the controller +58, then 00189e14: CAS 0x11;
     // both transport 0, so the next pump delivers them in that order.
     if(current){current->revived=true;current->notify_checkpoint=true;current->component_codes.push_back(0x11);}
-    {QueuedMessage m;m.kind=QueuedMessage::Kind::notify_checkpoint;queue.push_back(m);}
+    {QueuedMessage m;m.kind=QueuedMessage::Kind::notify_checkpoint;enqueue(m);}
     // 133lt4 (batch2): event byte 5: in a network game 003c9420 also sends it to every client (the player's
     // controller is a network object).
     if(network_game&&player()&&notify_network_sink)notify_network_sink();
@@ -3539,23 +3530,85 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
         if(s.config.dt!=actors[0]->impl_->config.dt)throw std::runtime_error("Actor world: every actor steps with the world's elapsed time");
         frames[i]=SoloActorFrame{};s.current=&frames[i];if(!s.footsteps.materials)s.lead_foot_31dd=inputs[i].lead_foot_31dd;
     }
-    // The pump (003c8de0) delivers each actor's queued messages (inferred:
-    // before the world update, actor by actor in insertion order; an AI
-    // component's own messages after its actor's).
-    // Every queue is snapshotted before any delivery: a message sent while
-    // the pump delivers (a script handler activating another actor, for
-    // example) waits for the next pump, as with 003c8de0's pending list.
+    // 003c8de0: snapshot every target before merging by send order. New sends
+    // stay pending; a human retains its raw receiver across reconstruction.
     for(auto* a:actors){
         a->impl_->advance_respawn_timer();
         a->impl_->pump_snapshot=std::move(a->impl_->queue);a->impl_->queue.clear();
         if(!a->impl_->player())a->impl_->controller.ai->snapshot();
     }
+    struct MessageBatch{
+        Impl* original{};
+        std::shared_ptr<TimedEventReceiver> receiver;
+        std::vector<Impl::QueuedMessage> messages;
+        ActorAiController* controller{};
+        bool ordered{};
+    };
+    const bool have_messages=std::any_of(actors.begin(),actors.end(),[](auto* a){
+        const auto& s=*a->impl_;
+        return !s.pump_snapshot.empty()||(!s.player()&&s.controller.ai->pending_message_order().has_value());
+    });
+    std::vector<MessageBatch> batches;
+    if(have_messages)batches.reserve(actors.size());
+    struct DiscardSnapshots{
+        std::vector<MessageBatch>& batches;
+        bool done{};
+        void finish(){
+            for(auto& b:batches){
+                if(b.ordered)b.controller->discard_message_snapshot();
+                b.messages.clear();
+            }
+            done=true;
+        }
+        ~DiscardSnapshots(){if(!done)finish();}
+    } discard_snapshots{batches};
+    struct Pending{
+        std::uint64_t order{};
+        std::size_t actor{},position{};
+        bool controller{};
+        bool operator>(const Pending& other) const{return order>other.order;}
+    };
+    std::priority_queue<Pending,std::vector<Pending>,std::greater<Pending>> pending;
+    for(std::size_t i=0;have_messages&&i<actors.size();++i){
+        auto* a=actors[i];auto& s=*a->impl_;
+        MessageBatch b;b.original=&s;b.messages=std::move(s.pump_snapshot);s.pump_snapshot.clear();
+        if(!s.player()){
+            b.controller=s.controller.ai;
+            b.ordered=b.controller->begin_ordered_message_pump(*a);
+        }
+        const auto first=b.ordered?b.controller->pending_message_order():std::nullopt;
+        if(!b.messages.empty()||first){
+            if(!a->timed_event_receiver_)a->timed_event_receiver_=std::make_shared<TimedEventReceiver>(TimedEventReceiver{a});
+            b.receiver=a->timed_event_receiver_;
+        }
+        if(!b.messages.empty())pending.push({b.messages.front().order,i,0,false});
+        if(first)pending.push({*first,i,0,true});
+        batches.push_back(std::move(b));
+    }
+    while(!pending.empty()){
+        const auto next=pending.top();pending.pop();
+        auto& b=batches[next.actor];
+        if(!b.receiver->actor)continue;
+        if(next.controller){
+            const auto through=pending.empty()?std::numeric_limits<std::uint64_t>::max():pending.top().order-1;
+            auto* a=b.receiver->actor;
+            run(*a->impl_,[&]{b.controller->pump_messages_through(*a,through);});
+            if(const auto order=b.controller->pending_message_order())pending.push({*order,next.actor,0,true});
+        }else{
+            auto* live=b.receiver->actor->impl_.get();
+            const auto& message=b.messages[next.position];
+            if(live==b.original||!Impl::controller_message(message))
+                live->deliver_queued_message(message,next.position,b.receiver);
+            if(next.position+1<b.messages.size())
+                pending.push({b.messages[next.position+1].order,next.actor,next.position+1,false});
+        }
+    }
+    discard_snapshots.finish();
     for(std::size_t i=0;i<actors.size();++i){
-        actors[i]->impl_->deliver_queued();
         auto* a=actors[i];
         run(*a->impl_,[&]{
             a->impl_->advance_respawn_poll();
-            if(!a->impl_->player())a->impl_->controller.ai->pump(*a);
+            if(!a->impl_->player()&&(!have_messages||!batches[i].ordered))a->impl_->controller.ai->pump(*a);
         });
     }
     OMEGA_ZONE_LAP(actor_laps,"actor.pump");
@@ -3609,6 +3662,7 @@ void SoloActorSimulation::reuse_receiver(SoloActorSimulation& receiver,SoloActor
             return Impl::controller_message(m);
         });
         for(auto& m:fresh)pending.push_back(std::move(m));
+        std::sort(pending.begin(),pending.end(),[](const auto& a,const auto& b){return a.order<b.order;});
         fresh=std::move(pending);
     };
     // 003c8de0 keeps raw human targets across same-address reconstruction.
@@ -3730,11 +3784,11 @@ std::uint64_t SoloActorSimulation::controller_handle() const{return impl_->contr
 bool SoloActorSimulation::player_controller() const{return impl_->player();}
 void SoloActorSimulation::queue_body_toss(bool active){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::body_toss;m.enable=active;
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 void SoloActorSimulation::queue_super_jump(bool enabled){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::super_jump;m.enable=enabled;
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 void SoloActorSimulation::receive_player_body_toss(bool active){
     if(!impl_->player())throw std::runtime_error("00177380: body toss message needs a local cPlayer controller");
@@ -4150,7 +4204,7 @@ void SoloActorSimulation::set_respawn_network_sink(std::function<void()> sink){i
 void SoloActorSimulation::queue_actor_hotbox(const HotboxActorEvent& e){
     Impl::QueuedMessage a;a.kind=Impl::QueuedMessage::Kind::actor_hotbox;a.code=static_cast<std::int32_t>(e.code);
     a.payload=e.payload;a.word=e.word_2c;
-    impl_->queue.push_back(std::move(a));
+    impl_->enqueue(std::move(a));
 }
 void SoloActorSimulation::queue_remote_hotbox(std::size_t box,std::uint8_t action,std::uint32_t who){
     auto& w=impl_->hotbox_world;
@@ -4158,7 +4212,7 @@ void SoloActorSimulation::queue_remote_hotbox(std::size_t box,std::uint8_t actio
     const auto type=w.boxes[box].record.type;
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::box;m.box=box;m.payload=action;m.who=who;
     m.tracker_event={box,action,type,static_cast<std::uint8_t>(type==5||type==0x12?1:2)};
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
     if(!impl_->network_game||impl_->network_host){
         auto& b=w.boxes[box];
         if(action==0)b.occupancy_98=std::min(3,b.occupancy_98+1);
@@ -4169,7 +4223,7 @@ void SoloActorSimulation::set_port_ladder_arrival_at_end(bool on){impl_->port_la
 void SoloActorSimulation::queue_trigger(const HotboxTrigger& trigger){
     if(!trigger.receiver)throw std::runtime_error("Solo actor: trigger without a receiver");
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::trigger;m.trigger=trigger;
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 void SoloActorSimulation::set_ai_notification_filter(AiNotificationScriptFilter filter){impl_->ai_notification_filter=std::move(filter);}
 ActorLinkEffect actor_link_message_effect(bool enable,bool present,const std::function<bool()>& alive_44,
@@ -4183,7 +4237,7 @@ std::vector<HotboxLinkMessage> SoloActorSimulation::hotbox_load_link_messages() 
 }
 void SoloActorSimulation::queue_link_message(bool enable,std::int32_t client_24){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::link;m.enable=enable;m.code=client_24;
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 void SoloActorSimulation::set_link_message_filter(LinkMessageScriptFilter filter){impl_->link_filter=std::move(filter);}
 void SoloActorSimulation::set_network_link_receiver(NetworkLinkReceiver receiver){impl_->network_link_receiver=std::move(receiver);}
@@ -4191,7 +4245,7 @@ void SoloActorSimulation::set_hotbox_trigger_sink(HotboxTriggerSink sink){impl_-
 void SoloActorSimulation::set_environment_sink(EnvironmentSink sink){impl_->environment_sink=std::move(sink);}
 void SoloActorSimulation::queue_box_trigger(const HotboxType3Trigger& trigger){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::box_trigger;m.box_trigger=trigger;
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 void SoloActorSimulation::set_box_trigger_filter(BoxTriggerScriptFilter filter){impl_->box_trigger_filter=std::move(filter);}
 void SoloActorSimulation::set_queued_actor_action_filter(std::function<bool()> filter){impl_->queued_actor_action_filter=std::move(filter);}
@@ -4203,31 +4257,31 @@ void SoloActorSimulation::set_notify_checkpoint_filter(NotifyCheckpointScriptFil
 void SoloActorSimulation::queue_out_of_ammo(std::int32_t item){
     if(!damage_controller().player_54)throw std::runtime_error("Solo actor: cOutOfAmmoMsg (004ea150) to an actor without a player controller");
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::out_of_ammo;m.code=item;
-    impl_->queue.push_back(m);
+    impl_->enqueue(m);
 }
 void SoloActorSimulation::set_out_of_ammo_filter(OutOfAmmoScriptFilter filter){impl_->out_of_ammo_filter=std::move(filter);}
 void SoloActorSimulation::receive_network_death(std::int32_t code){impl_->consume_death(code);}
 void SoloActorSimulation::queue_network_death(std::int32_t code){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::death;m.code=code;
-    impl_->queue.push_back(m);
+    impl_->enqueue(m);
 }
 void SoloActorSimulation::queue_respawn(std::optional<std::uint32_t> stamp){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::respawn;
     m.stamp=stamp?*stamp:(impl_->message_clock?impl_->message_clock():0);
-    impl_->queue.push_back(m);
+    impl_->enqueue(m);
 }
 void SoloActorSimulation::receive_network_respawn(std::uint32_t stamp){impl_->consume_respawn(stamp);}
 void SoloActorSimulation::set_message_clock(std::function<std::uint32_t()> clock){impl_->message_clock=std::move(clock);}
 std::uint32_t SoloActorSimulation::respawn_stamp() const{return impl_->respawn_stamp_3594;}
 void SoloActorSimulation::queue_received_ignition(std::uint32_t stamp,std::function<void()> apply){
     if(!apply)throw std::runtime_error("ignition receive requires an application callback");
-    Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::ignition;m.stamp=stamp;m.ignition=std::move(apply);impl_->queue.push_back(std::move(m));
+    Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::ignition;m.stamp=stamp;m.ignition=std::move(apply);impl_->enqueue(std::move(m));
 }
 void SoloActorSimulation::queue_weapon_vis_change(std::int32_t value){
     if(!damage_controller().player_54&&!impl_->remote_weapon_vis_change_filter)throw std::runtime_error("Solo actor: cWeaponVisChangeMsg (00583968) to an actor without a player controller");
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::weapon_vis_change;m.code=value;
     if(!player_controller())m.visibility_receiver=impl_->remote_weapon_vis_change_filter;
-    impl_->queue.push_back(m);
+    impl_->enqueue(m);
 }
 void SoloActorSimulation::set_remote_weapon_vis_change_filter(WeaponVisChangeScriptFilter filter){
     impl_->remote_weapon_vis_change_filter=std::move(filter);
@@ -4262,13 +4316,13 @@ void SoloActorSimulation::receive_network_carry_pickup(std::uint64_t body,std::u
 }
 void SoloActorSimulation::queue_carry_pickup(std::uint64_t body,std::uint8_t kind_28){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::carry_pickup;m.object=body;m.payload=kind_28;
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 void SoloActorSimulation::queue_carry_pickup_id(std::int32_t body_id,std::uint8_t kind_28,CarryBodyResolver resolve){
     if(!resolve)throw std::runtime_error("Solo actor: the queued carry pickup needs a GOBJ resolver");
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::carry_pickup;m.payload=kind_28;
     m.received_object_id=std::bit_cast<std::uint32_t>(body_id);m.carry_body_resolver=std::move(resolve);
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 void SoloActorSimulation::receive_network_running_jump(std::int32_t action,const RootVector& payload){
     if(impl_->current)impl_->current->delivered_actions.push_back(action);
@@ -4276,7 +4330,7 @@ void SoloActorSimulation::receive_network_running_jump(std::int32_t action,const
 }
 void SoloActorSimulation::queue_running_jump(std::int32_t action,const RootVector& payload){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::running_jump;m.code=action;m.point=payload;
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 void SoloActorSimulation::receive_network_running_jump_request(const ActorJumpZoneMessage& message){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::action;m.code=0x17;m.jump_zone=message;
@@ -4284,7 +4338,7 @@ void SoloActorSimulation::receive_network_running_jump_request(const ActorJumpZo
 }
 void SoloActorSimulation::queue_running_jump_request(const ActorJumpZoneMessage& message){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::action;m.code=0x17;m.jump_zone=message;
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 std::uint64_t SoloActorSimulation::relation_root() const{
     const Impl* s=impl_.get();
@@ -4308,7 +4362,7 @@ void SoloActorSimulation::queue_ai_notification(const ActorAiNotification& notif
     // 134x3d: 003c9420 with event byte 2 in a network game (set_ai_notification_network).
     if(!received&&impl_->network_game&&impl_->ai_notification_network&&impl_->ai_notification_network(notification))return;
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::ai_notification;m.notification=notification;
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 void SoloActorSimulation::set_hotbox_enabled(std::size_t box,bool enabled){
     auto& boxes=impl_->hotbox_world.boxes;
@@ -4422,7 +4476,7 @@ void SoloActorSimulation::queue_checkpoint(const std::array<float,3>& position,f
     for(const float v:position)if(!std::isfinite(v))throw std::runtime_error("Solo actor: nonfinite checkpoint position");
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::checkpoint;
     m.node_position=position;m.node_yaw=yaw;m.label=std::move(label);
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 void SoloActorSimulation::queue_object_action(const ObjectAction& a){
     if(a.object&&(*a.object==0||*a.object==impl_->handle||*a.object==impl_->controller_handle))
@@ -4433,7 +4487,7 @@ void SoloActorSimulation::queue_object_action(const ObjectAction& a){
         for(const float v:a.node->position)if(!std::isfinite(v))throw std::runtime_error("Solo actor: nonfinite object node position");
     }
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::object_action;m.object_action=a;
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 SoloActorSimulation::Impl::QueuedMessage SoloActorSimulation::Impl::received_object_message(
     const TypedObjectAction& packet,ObjectActionResolver resolve){
@@ -4457,7 +4511,7 @@ SoloActorSimulation::Impl::QueuedMessage SoloActorSimulation::Impl::received_obj
     return m;
 }
 void SoloActorSimulation::queue_received_object_action(const TypedObjectAction& packet,ObjectActionResolver resolve){
-    impl_->queue.push_back(impl_->received_object_message(packet,std::move(resolve)));
+    impl_->enqueue(impl_->received_object_message(packet,std::move(resolve)));
 }
 void SoloActorSimulation::receive_network_object_action(const TypedObjectAction& packet,ObjectActionResolver resolve){
     const auto message=impl_->received_object_message(packet,std::move(resolve));
@@ -4473,7 +4527,7 @@ void SoloActorSimulation::receive_network_cancel_request(std::uint8_t kind,std::
 void SoloActorSimulation::queue_cancel_request(std::uint8_t kind,std::uint32_t word_2c){
     Impl::QueuedMessage m;m.kind=Impl::QueuedMessage::Kind::action;m.code=actor_cancel_request_action;
     m.payload=kind;m.word=word_2c;
-    impl_->queue.push_back(std::move(m));
+    impl_->enqueue(std::move(m));
 }
 const ActorWorldStack& SoloActorSimulation::world_objects() const{return impl_->world_objects;}
 // 00131320 / 001313f0 callbacks: the objects' virtual +5c (activate) and +60
@@ -4574,7 +4628,7 @@ void SoloActorSimulation::Impl::deliver_object_code(std::uint64_t object,std::in
     QueuedMessage m;m.kind=QueuedMessage::Kind::trigger;
     m.trigger.receiver=static_cast<std::uint32_t>(object);
     m.trigger.action_24=code==0xf?2U:3U;
-    queue.push_back(m);
+    enqueue(m);
 }
 std::uint8_t SoloActorSimulation::life_state() const{return impl_->life_state();}
 SoloActorTeleportResult SoloActorSimulation::teleport(ActorTeleportMode mode,const ActorTeleportMatrix& matrix){
