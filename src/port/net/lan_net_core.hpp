@@ -257,8 +257,8 @@ public:
     // human through the message queue 003ca0e0, whose PORT-ONLY stand-in queues this for the play: the human's
     // message handler 001a92a0 (kind 0xd, the network branch of a human whose +0x14 is clear) is the play's. The
     // play checks freshness against the live actor's +0x3594 at ordered delivery, after preceding respawns;
-    // this raw-memory adapter only captures the message. `clock` carries 0042b1a0(0) for the play's
-    // 001a92a0 150 ms line-of-sight check (+0x3580).
+    // this raw-memory adapter only captures the message. `clock` records receipt-time 0042b1a0(0);
+    // native 001a92a0 samples its LOS clock at delivery, after script filtering.
     struct RemoteMove {
         std::uint32_t key = 0;
         std::uint32_t human = 0;

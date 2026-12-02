@@ -4,6 +4,7 @@
 #include "../play/solo_actor_simulation.hpp"
 #include "world_los.hpp"
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -26,12 +27,14 @@ void deliver_network_local_movement(World& actors,Network& network,Lookup lookup
     if(!actor||actors.destroyed(*actor))return;
     auto& remote=actors.actor(*actor);
     if(!omega::play::network_movement_current(remote,mv.stamp))return;
+    const auto clock=network.call(network.memory(),0x42b1a0,{0});
     auto& state=states[mv.human];
     const RootVector p{mv.position[0],mv.position[1],mv.position[2],1.0F};
     const auto q=remote.floor_root_placement().position;
     const char* how="walks";
-    if(mv.clock-state.los_3580>=150){
-        const bool free=remote.physical().history.current.value==0&&(remote.actions().active_actions&0x30U)==0;
+    if(std::bit_cast<std::int32_t>(clock-state.los_3580)>=150){
+        const bool free=(!remote.has_physical_component()||remote.physical().history.current.value==0)&&
+            (remote.actions().active_actions&0x30U)==0;
         if(free&&(q[0]!=p[0]||q[1]!=p[1]||q[2]!=p[2])){
             const auto& w=actors.actor(0).world();
             const RootVector d{p[0]-q[0],p[1]-q[1],p[2]-q[2],0.0F};
@@ -43,8 +46,8 @@ void deliver_network_local_movement(World& actors,Network& network,Lookup lookup
                 const ActorTeleportMatrix rows{RootVector{1,0,0,0},RootVector{0,1,0,0},RootVector{0,0,1,0},p};
                 how=remote.teleport(ActorTeleportMode::place,rows).applied?"placed (its line blocked)":"placed (its line blocked), NOT applied";
             }
+            state.los_3580=clock;
         }
-        state.los_3580=mv.clock;
     }
     remote.receive_navigation_request(p,mv.heading,1.0F);
     remote.receive_remote_human_floor_plane({mv.floor_plane[0],mv.floor_plane[1],mv.floor_plane[2],mv.floor_plane[3]});
