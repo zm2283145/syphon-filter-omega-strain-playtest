@@ -1634,6 +1634,7 @@ private:
     std::uint32_t game_random() override { return world_.game_random(); }
     std::optional<Address> entity_member(const Value& object, Word slot) override;
     std::optional<std::string> entity_type(const Value& object) override;
+    std::optional<std::string> message_receiver_type(const Value& object) override;
     std::optional<Value> hosted_call(const Script& script, const Function& function,
                                      const std::vector<Value>& arguments, bool& applied);
     std::map<std::string, Script> modules_;

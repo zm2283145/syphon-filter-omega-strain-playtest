@@ -213,6 +213,9 @@ public:
     // binding found no type (+8 stays -1), nullopt when the object has no
     // holder (+18 null). The default host throws.
     virtual std::optional<std::string> entity_type(const Value& object);
+    // 003e0510: a bound receiver script class overrides its native class.
+    // Hosts without entity holders, absent holders and empty bindings use the native class.
+    virtual std::optional<std::string> message_receiver_type(const Value&) { return std::nullopt; }
 };
 
 // 003de540..003de58c (opcode 66, checkpoint 132zf12): from a class id (the

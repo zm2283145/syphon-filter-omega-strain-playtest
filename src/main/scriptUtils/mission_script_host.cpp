@@ -625,6 +625,15 @@ std::optional<std::string> MissionScriptHost::entity_type(const Value& object) {
     return found->second.type;
 }
 
+std::optional<std::string> MissionScriptHost::message_receiver_type(const Value& object) {
+    const auto* handle = std::get_if<RuntimeObjectHandle>(&object);
+    if (handle && (handle->kind == RuntimeObjectHandle::Kind::ai ||
+        (handle->kind == RuntimeObjectHandle::Kind::world_object &&
+         gob_entities_.contains(objects_.objects.id_word(*handle) & 0x7fffffffU))))
+        return entity_type(object);
+    return std::nullopt;
+}
+
 void MissionScriptHost::start() {
     start_init();
     start_level_entries();

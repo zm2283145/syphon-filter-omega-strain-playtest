@@ -800,7 +800,6 @@ bool ScriptContext::scan(const Receiver& receiver, const std::string& message_ty
     if (found == map.end()) return false;
     // A copy: a handler run in pass 1 may load modules and rebuild the map.
     const auto list = found->second;
-    const auto chain = type_chain(receiver.type);
     std::optional<Handler> by_literal, by_variable, by_group, by_generic;
     std::size_t nearest = 1000;
     bool handled = false;
@@ -831,6 +830,9 @@ bool ScriptContext::scan(const Receiver& receiver, const std::string& message_ty
         }
         case Selector::generic: {
             if (pass == 0 && (by_literal || by_variable || by_group)) continue;
+            // An earlier also-handler may have rebound the same object's holder.
+            const auto bound = natives_.message_receiver_type(receiver.object);
+            const auto chain = type_chain(bound && !bound->empty() ? *bound : receiver.type);
             const auto& parameter = script.functions[handler.function].parameters[0];
             const auto key = script.type_key(parameter);
             for (; distance < chain.size() && distance <= nearest; ++distance)
