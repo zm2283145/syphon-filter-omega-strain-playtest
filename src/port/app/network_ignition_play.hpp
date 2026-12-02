@@ -168,12 +168,13 @@ bool filter_network_actor_message(const Event& event,Network& network,Mission* m
     const Bindings& bindings,const Retained& retained){
     const bool basic=event.kind==Event::Kind::basic_action;
     const bool respawn=event.kind==Event::Kind::respawn;
-    if(!basic&&!respawn&&event.kind!=Event::Kind::typed_action)
+    const bool death=event.kind==Event::Kind::death;
+    if(!basic&&!respawn&&!death&&event.kind!=Event::Kind::typed_action)
         return filter_network_actor_message(event,network,mission,bindings);
     const auto& target=basic?event.basic_action.recipient:
-        respawn?event.respawn.recipient:event.typed_action.recipient;
+        respawn?event.respawn.recipient:death?event.death.recipient:event.typed_action.recipient;
     const auto token=basic?event.basic_action.target_token:
-        respawn?event.respawn.target_token:event.typed_action.target_token;
+        respawn?event.respawn.target_token:death?event.death.target_token:event.typed_action.target_token;
     if(!token)return filter_network_actor_message(event,network,mission,bindings);
     if(!network.queued_actor_admitted(target))return true;
     auto& memory=network.memory();

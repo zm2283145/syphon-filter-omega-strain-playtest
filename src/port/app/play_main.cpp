@@ -13842,9 +13842,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     play::deliver_network_combat_action(actors,lan_remote_play_tokens,event.combat_action,
                         lan_combat_receive,lan_actor_of_key);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::death: {
-                    const auto delivered=event.death.target_token
-                        ?play::deliver_network_death(actors,lan_remote_play_tokens,event.death,lan_actor_of_key)
-                        :play::deliver_network_local_death(actors,*lan_net,event.death,lan_actor_of_key);
+                    const auto delivered=play::deliver_network_local_death(actors,*lan_net,event.death,lan_actor_of_key);
                     if(delivered)std::cout<<"LAN: the received death action delivered to actor "<<*delivered
                         <<" key 0x"<<std::hex<<event.death.key<<std::dec<<" code "<<event.death.code
                         <<" incarnation "<<actors.incarnation(*delivered)<<" at frame "<<frame<<"\n";
