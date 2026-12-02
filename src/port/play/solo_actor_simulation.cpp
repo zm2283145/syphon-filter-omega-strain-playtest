@@ -477,6 +477,11 @@ struct SoloActorSimulation::Impl {
         bool enable{};                                     // kind link: EnableMsg / DisableMsg
         HotboxType3Trigger box_trigger;                    // kind box_trigger
     };
+    static bool controller_message(const QueuedMessage& m){
+        using K=QueuedMessage::Kind;
+        return m.kind==K::component||m.kind==K::notify_checkpoint||
+            m.kind==K::out_of_ammo||m.kind==K::weapon_vis_change;
+    }
     std::vector<QueuedMessage> queue;
     std::function<std::uint32_t()> message_clock;
     std::uint32_t respawn_stamp_3594{};
@@ -606,6 +611,8 @@ struct SoloActorSimulation::Impl {
     void catch_ledge(ActorJumpPhysical&);
     void jump_to_grab(const RootParentTransform& edge);
     void deliver_queued();
+    void deliver_queued_message(const QueuedMessage& message,std::size_t position,
+        const std::shared_ptr<TimedEventReceiver>& receiver,bool filtering=true);
     bool consume_ai_notification(const ActorAiNotification& notification);
     void deliver_basic_message(const QueuedMessage& message);
     void consume_respawn(std::uint32_t stamp);
@@ -1898,193 +1905,252 @@ bool SoloActorSimulation::Impl::consume_ai_notification(const ActorAiNotificatio
 
 // 003c8de0 for this actor's queued messages, in send order.
 void SoloActorSimulation::Impl::deliver_queued(){
-    // 003c8de0: queued script filters run only in SP or on the session host.
-    // Joiners still run each message's native receiver.
+    if(pump_snapshot.empty())return;
+    if(!owner->timed_event_receiver_)
+        owner->timed_event_receiver_=std::make_shared<TimedEventReceiver>(TimedEventReceiver{owner});
+    const auto receiver=owner->timed_event_receiver_;
     auto delivering=std::move(pump_snapshot);pump_snapshot.clear();
     for(std::size_t position=0;position<delivering.size();++position){
-        const auto& m=delivering[position];
-        using K=QueuedMessage::Kind;
-        if(!joiner()&&(m.kind==K::action||m.kind==K::carry_pickup||
-                       m.kind==K::running_jump||m.kind==K::object_action||
-                       m.kind==K::death||m.kind==K::ignition||m.kind==K::turn_on_weapon_pickup)){
-            const auto filter=queued_actor_action_filter;
-            if(filter&&filter())continue;
-        }
-        if(m.kind==K::component){
-            const auto target=m.controller_target;
-            if(target.alive&&!target.alive())continue;
-            if(!joiner()&&target.filter&&target.filter())continue;
-            if(target.alive&&!target.alive())continue;
-            apply_component_code(m.code);continue;
-        }
-        if(m.kind==K::notify_checkpoint){                  // 003c8de0: filter +0x38 (00175fd0 -> 003e1aa0) first
-            // Not handled: the natives (00177380 for the player) know no key
-            // 004f7938 and fall through to 003cb210; no native effect.
-            const bool handled=!joiner()&&notify_checkpoint_filter&&notify_checkpoint_filter();
-            if(current)current->notify_checkpoints.push_back({position,handled});
-            continue;
-        }
-        if(m.kind==K::out_of_ammo){                        // 003c8de0: filter +0x38 (00175fd0 -> 003e1aa0) first
-            // Not handled: no native receiver tests key 004ea150; no effect.
-            const bool handled=!joiner()&&out_of_ammo_filter&&out_of_ammo_filter(m.code);
-            if(current)current->out_of_ammo.push_back({m.code,handled});
-            continue;
-        }
-        if(m.kind==K::weapon_vis_change){                  // 003c8de0: filter +0x38 (00175fd0 -> 003e1aa0) first
-            // Not handled: no native receiver tests key 00583968; no effect.
-            const auto& filter=m.visibility_receiver?m.visibility_receiver:weapon_vis_change_filter;
-            const bool handled=!joiner()&&filter&&filter(m.code);
-            if(current)current->weapon_vis_changes.push_back({m.code,handled});
-            continue;
-        }
-        if(m.kind==K::box){                                // 003c8de0: filter +0x38 first
-            if(!joiner()&&m.who){
-                // 133lt4: a remote occupant's message (00170200 queued it): Who / WhoPlayer are its player.
-                if(!remote_hotbox_filter)throw std::runtime_error("unhosted(0x00170200): a remote occupant's HotboxMsg without the remote script filter");
-                if(remote_hotbox_filter(m.box,m.payload,*m.who)){
-                    if(current)current->hotbox_script_events.push_back(m.tracker_event);
-                    continue;
-                }
-            }else if(!joiner()&&hotbox_filter&&hotbox_filter(m.box,m.payload)){
-                if(current)current->hotbox_script_events.push_back(m.tracker_event);
-                continue;
-            }
-            if(m.payload==3){                              // 001717a0 action 3 -> +0x114 (00171880)
-                if(!multiplayer_host&&!(network_game&&network_host))
-                    throw std::runtime_error("Solo actor: HotboxMsg action 3 outside a multiplayer game's host");
-                const auto trigger=hotbox_multiplayer_interaction_trigger(hotbox_world,m.box);
-                if(current)current->triggers.push_back(trigger);
-                if(m.who){                                 // 133lt4: +30 is the remote occupant (kind 1 on the host)
-                    if(!remote_trigger_sink)throw std::runtime_error("unhosted(0x00171880): a remote occupant's trigger without the remote trigger sink");
-                    remote_trigger_sink(*m.who,trigger);
-                    continue;
-                }
-                QueuedMessage t;t.kind=K::trigger;t.trigger=trigger;
-                queue.push_back(t);                        // transport 0
-                continue;
-            }
-            // 00171b60 -> 00172400 / 00171ed0: the type-1/6/7 link messages
-            // (transport 0) to their receivers' queues, then the event to the actor.
-            for(auto l:hotbox_link_messages(hotbox_world,m.box,m.payload)){
-                if(!link_sink)throw std::runtime_error("Solo actor: hotbox link message to "+std::to_string(l.receiver)+" without a link sink");
-                l.occupant=m.who;                          // 133lt4 (batch2): 00172450 / 00171ed0's +24 owner
-                link_sink(l);
-            }
-            // 00172598: a type-3 box's enter sends each link a GOBJTriggerEventMsg (transport 0).
-            if(m.payload==0&&hotbox_world.boxes.at(m.box).record.type==3)
-                for(const auto& t:hotbox_type3_enter_triggers(hotbox_world,m.box)){
-                    if(!trigger_sink)throw std::runtime_error("Solo actor: GOBJTriggerEventMsg (00172598) to "+std::to_string(t.receiver)+" without a hotbox trigger sink");
-                    trigger_sink(t);
-                    // 133lt4 (batch2): the constructor's event byte 5: 003c9420 also sends it to every client.
-                    if(network_game&&box_trigger_network_sink)box_trigger_network_sink(t);
-                }
-            // 00172688 / 001721e0: a type-5 box switches the current environment (001781a0, the host's controller).
-            if(const auto e=hotbox_environment_action(hotbox_world,m.box,m.payload)){
-                if(!environment_sink)throw std::runtime_error("unhosted(0x001781a0): Solo actor: a type-5 hotbox's environment switch needs the environment controller");
-                environment_sink(*e);
-                if(current)current->hotbox_environments.push_back(*e);
-            }
-            // 00172878 / 0017230c: a type-11 box's CAM: camera onto / off the game world's active object list.
-            if(const auto c=hotbox_camera_action(hotbox_world,m.box,m.payload)){
-                if(c->push)push_actor_world_object(world_objects,c->camera,world_stack_host());
-                else remove_actor_world_object(world_objects,c->camera,world_stack_host());
-                if(current)current->hotbox_cameras.push_back(*c);
-            }
-            if(const auto e=receive_hotbox_event(hotbox_world,m.box,m.payload)){
-                if(m.who){
-                    // The adapter routes kind 5 locally and to all peers, kind 8 only to the owner.
-                    if(!remote_actor_sink)throw std::runtime_error("unhosted(0x00172400): a remote occupant's actor event without the remote actor sink");
-                    remote_actor_sink(*m.who,*e);
-                    continue;
-                }
-                if(network_game&&actor_hotbox_network_sink)actor_hotbox_network_sink(*e);
-                QueuedMessage a;a.kind=K::actor_hotbox;a.code=static_cast<std::int32_t>(e->code);a.payload=e->payload;a.word=e->word_2c;
-                queue.push_back(a);                        // transport 0: the next pump delivers it
-            }
-            continue;
-        }
-        if(m.kind==K::actor_hotbox){
-            const HotboxActorEvent event{static_cast<std::uint32_t>(m.code),m.payload,m.word};
-            const auto filter=actor_hotbox_filter;
-            if(!joiner()&&filter&&filter(event))continue;
-            deliver_actor_hotbox(event);
-            continue;
-        }
-        if(m.kind==K::trigger){                            // 003c8de0: filter +0x38 first
-            // A spawned backpack (00257640) has no script filter: its receiver
-            // 00254600 takes the picker from the message +30 (the actor) and runs
-            // 001762c0 with the player component's +1bc / +17c as they stand.
-            if(object_exists&&object_trigger&&object_exists(m.trigger.receiver)){
-                object_trigger(m.trigger.receiver,buttons);
-                if(current)current->native_triggers.push_back(m.trigger);
-                continue;
-            }
-            if(!joiner()&&trigger_filter&&trigger_filter(m.trigger)){
-                if(current)current->trigger_script_events.push_back(m.trigger);
-                continue;
-            }
-            if(native_trigger_receiver&&native_trigger_receiver(m.trigger)){
-                if(current)current->native_triggers.push_back(m.trigger);
-                continue;
-            }
-            throw std::runtime_error("Solo actor: the native receiver of interaction trigger to key "+std::to_string(m.trigger.receiver)+
-                                     " is not hosted (InteractGOBJ 00216580)");
-        }
-        if(m.kind==K::checkpoint){                                  // 001b3b60 MSGGAME_ADD_CHECKPOINT
-            const auto filter=add_checkpoint_filter;
-            if(!joiner()&&filter&&filter())continue;
-            store_checkpoint(m.node_position,m.node_yaw,m.label);
-            if(current)current->checkpoint_added=true;
-            continue;
-        }
-        if(m.kind==K::object_action){deliver_object_message(m);continue;}
-        if(m.kind==K::object_code){deliver_object_code(m.object,m.code);continue;}
-        if(m.kind==K::link){deliver_link_message(m.enable,m.code);continue;}   // 134lt17: code = the +24 client
-        if(m.kind==K::box_trigger){                        // 003c8de0: filter +0x38 (003cc850) first
-            if(!joiner()&&player())throw std::runtime_error("Solo actor: a type-3 hotbox's GOBJTriggerEventMsg to the player actor is not hosted");
-            const bool handled=!joiner()&&box_trigger_filter&&box_trigger_filter(m.box_trigger);
-            // Not handled: 001b3b60 -> 003cea10 -> 003caca0 over the empty child list +0x20 (dropped).
-            if(current)current->box_triggers.push_back({m.box_trigger,handled});
-            continue;
-        }
-        if(m.kind==K::death){                             // 001a92a0 case 0x42 -> 0018a950 (the queued type-7 death)
-            consume_death(m.code);
-            continue;
-        }
-        if(m.kind==K::ai_notification){                   // 003c8de0: filter +0x38 (003cc850) first
-            consume_ai_notification(m.notification);
-            continue;
-        }
-        if(m.ignition){
-            if(m.stamp>respawn_stamp_3594)m.ignition();  // 001a92a0 action44: strictly newer, unsigned
-            continue;
-        }
-        if(m.kind==K::respawn){                                     // 001b45dc
-            const auto filter=respawn_filter;
-            if(!joiner()&&filter&&filter())continue;
-            consume_respawn(m.stamp);
-            continue;
-        }
-        if(m.kind==K::carry_pickup){                       // 001a92a0 case 0x2b -> 001abbe8
-            if(current)current->delivered_actions.push_back(0x2b);
-            if(m.received_object_id)
-                deliver_carry_pickup(0,m.payload,m.carry_body_resolver,std::bit_cast<std::int32_t>(*m.received_object_id));
-            else deliver_carry_pickup(m.object,m.payload);
-            continue;
-        }
-        if(m.kind==K::running_jump){                       // 001a92a0 0x15 / 0x16 -> 001914c0
-            if(current)current->delivered_actions.push_back(m.code);
-            deliver_running_jump(m.code,m.point);
-            continue;
-        }
-        if(m.kind==K::turn_on_weapon_pickup){              // cTurnOnWeaponPickupMsg: 001b48f8 -> 001a3250
-            if(!carry_hooks||!carry_hooks->turn_on_weapon_pickup)
-                throw std::runtime_error("Solo actor: cTurnOnWeaponPickupMsg (001b48f8 -> 001a3250) is not hosted");
-            carry_hooks->turn_on_weapon_pickup(handle);
-            continue;
-        }
-        deliver_basic_message(m);
+        if(!receiver->actor)break;
+        auto* live=receiver->actor->impl_.get();
+        if(live!=this&&controller_message(delivering[position]))continue;
+        live->deliver_queued_message(delivering[position],position,receiver);
     }
+}
+void SoloActorSimulation::Impl::deliver_queued_message(const QueuedMessage& m,std::size_t position,
+    const std::shared_ptr<TimedEventReceiver>& receiver,bool filtering){
+    // 003c8de0: queued script filters run only in SP or on the session host.
+    // Joiners still run each message's native receiver.
+    const auto live=[&]()->Impl*{return receiver->actor?receiver->actor->impl_.get():nullptr;};
+    const auto frame=[&]()->SoloActorFrame*{const auto* s=live();return s?s->current:nullptr;};
+    // Only the copied script filter may reconstruct its receiver. Native
+    // handlers still run under the own-phase guard.
+    executing=true;
+    struct Finish{
+        Impl& original;const std::shared_ptr<TimedEventReceiver>& receiver;
+        ~Finish(){original.executing=false;if(receiver->actor)receiver->actor->impl_->executing=false;}
+    } finish{*this,receiver};
+    const auto invoke_filter=[&](const auto& callback,const auto&... args){
+        executing=false;
+        struct Resume{
+            Impl& original;const std::shared_ptr<TimedEventReceiver>& receiver;
+            ~Resume(){original.executing=true;if(receiver->actor)receiver->actor->impl_->executing=true;}
+        } resume{*this,receiver};
+        return callback(args...);
+    };
+    // A false filter still dispatches to the current human, without filtering
+    // again. A destroyed controller's message must not target its replacement.
+    const auto rebind=[&]{
+        auto* s=live();
+        if(s==this)return false;
+        if(s&&!controller_message(m))s->deliver_queued_message(m,position,receiver,false);
+        return true;
+    };
+    using K=QueuedMessage::Kind;
+    if(filtering&&!joiner()&&(m.kind==K::action||m.kind==K::carry_pickup||
+                   m.kind==K::running_jump||m.kind==K::object_action||
+                   m.kind==K::death||m.kind==K::ignition||m.kind==K::turn_on_weapon_pickup)){
+        const auto filter=queued_actor_action_filter;
+        if(filter&&invoke_filter(filter))return;
+        if(rebind())return;
+    }
+    if(m.kind==K::component){
+        const auto target=m.controller_target;
+        if(target.alive&&!target.alive())return;
+        if(filtering&&!joiner()&&target.filter&&invoke_filter(target.filter))return;
+        if(rebind()||(target.alive&&!target.alive()))return;
+        apply_component_code(m.code);return;
+    }
+    if(m.kind==K::notify_checkpoint){                  // 003c8de0: filter +0x38 (00175fd0 -> 003e1aa0) first
+        // Not handled: the natives (00177380 for the player) know no key
+        // 004f7938 and fall through to 003cb210; no native effect.
+        const auto filter=notify_checkpoint_filter;
+        const bool handled=filtering&&!joiner()&&filter&&invoke_filter(filter);
+        if(auto* out=frame())out->notify_checkpoints.push_back({position,handled});
+        return;
+    }
+    if(m.kind==K::out_of_ammo){                        // 003c8de0: filter +0x38 (00175fd0 -> 003e1aa0) first
+        // Not handled: no native receiver tests key 004ea150; no effect.
+        const auto filter=out_of_ammo_filter;
+        const bool handled=filtering&&!joiner()&&filter&&invoke_filter(filter,m.code);
+        if(auto* out=frame())out->out_of_ammo.push_back({m.code,handled});
+        return;
+    }
+    if(m.kind==K::weapon_vis_change){                  // 003c8de0: filter +0x38 (00175fd0 -> 003e1aa0) first
+        // Not handled: no native receiver tests key 00583968; no effect.
+        const auto filter=m.visibility_receiver?m.visibility_receiver:weapon_vis_change_filter;
+        const bool handled=filtering&&!joiner()&&filter&&invoke_filter(filter,m.code);
+        if(auto* out=frame())out->weapon_vis_changes.push_back({m.code,handled});
+        return;
+    }
+    if(m.kind==K::box){                                // 003c8de0: filter +0x38 first
+        if(filtering&&!joiner()&&m.who){
+            // 133lt4: a remote occupant's message (00170200 queued it): Who / WhoPlayer are its player.
+            if(!remote_hotbox_filter)throw std::runtime_error("unhosted(0x00170200): a remote occupant's HotboxMsg without the remote script filter");
+            const auto filter=remote_hotbox_filter;
+            if(invoke_filter(filter,m.box,m.payload,*m.who)){
+                if(auto* out=frame())out->hotbox_script_events.push_back(m.tracker_event);
+                return;
+            }
+        }else if(filtering&&!joiner()){
+            const auto filter=hotbox_filter;
+            if(filter&&invoke_filter(filter,m.box,m.payload)){
+                if(auto* out=frame())out->hotbox_script_events.push_back(m.tracker_event);
+                return;
+            }
+        }
+        if(rebind())return;
+        if(m.payload==3){                              // 001717a0 action 3 -> +0x114 (00171880)
+            if(!multiplayer_host&&!(network_game&&network_host))
+                throw std::runtime_error("Solo actor: HotboxMsg action 3 outside a multiplayer game's host");
+            const auto trigger=hotbox_multiplayer_interaction_trigger(hotbox_world,m.box);
+            if(current)current->triggers.push_back(trigger);
+            if(m.who){                                 // 133lt4: +30 is the remote occupant (kind 1 on the host)
+                if(!remote_trigger_sink)throw std::runtime_error("unhosted(0x00171880): a remote occupant's trigger without the remote trigger sink");
+                remote_trigger_sink(*m.who,trigger);
+                return;
+            }
+            QueuedMessage t;t.kind=K::trigger;t.trigger=trigger;
+            queue.push_back(t);                        // transport 0
+            return;
+        }
+        // 00171b60 -> 00172400 / 00171ed0: the type-1/6/7 link messages
+        // (transport 0) to their receivers' queues, then the event to the actor.
+        for(auto l:hotbox_link_messages(hotbox_world,m.box,m.payload)){
+            if(!link_sink)throw std::runtime_error("Solo actor: hotbox link message to "+std::to_string(l.receiver)+" without a link sink");
+            l.occupant=m.who;                          // 133lt4 (batch2): 00172450 / 00171ed0's +24 owner
+            link_sink(l);
+        }
+        // 00172598: a type-3 box's enter sends each link a GOBJTriggerEventMsg (transport 0).
+        if(m.payload==0&&hotbox_world.boxes.at(m.box).record.type==3)
+            for(const auto& t:hotbox_type3_enter_triggers(hotbox_world,m.box)){
+                if(!trigger_sink)throw std::runtime_error("Solo actor: GOBJTriggerEventMsg (00172598) to "+std::to_string(t.receiver)+" without a hotbox trigger sink");
+                trigger_sink(t);
+                // 133lt4 (batch2): the constructor's event byte 5: 003c9420 also sends it to every client.
+                if(network_game&&box_trigger_network_sink)box_trigger_network_sink(t);
+            }
+        // 00172688 / 001721e0: a type-5 box switches the current environment (001781a0, the host's controller).
+        if(const auto e=hotbox_environment_action(hotbox_world,m.box,m.payload)){
+            if(!environment_sink)throw std::runtime_error("unhosted(0x001781a0): Solo actor: a type-5 hotbox's environment switch needs the environment controller");
+            environment_sink(*e);
+            if(current)current->hotbox_environments.push_back(*e);
+        }
+        // 00172878 / 0017230c: a type-11 box's CAM: camera onto / off the game world's active object list.
+        if(const auto c=hotbox_camera_action(hotbox_world,m.box,m.payload)){
+            if(c->push)push_actor_world_object(world_objects,c->camera,world_stack_host());
+            else remove_actor_world_object(world_objects,c->camera,world_stack_host());
+            if(current)current->hotbox_cameras.push_back(*c);
+        }
+        if(const auto e=receive_hotbox_event(hotbox_world,m.box,m.payload)){
+            if(m.who){
+                // The adapter routes kind 5 locally and to all peers, kind 8 only to the owner.
+                if(!remote_actor_sink)throw std::runtime_error("unhosted(0x00172400): a remote occupant's actor event without the remote actor sink");
+                remote_actor_sink(*m.who,*e);
+                return;
+            }
+            if(network_game&&actor_hotbox_network_sink)actor_hotbox_network_sink(*e);
+            QueuedMessage a;a.kind=K::actor_hotbox;a.code=static_cast<std::int32_t>(e->code);a.payload=e->payload;a.word=e->word_2c;
+            queue.push_back(a);                        // transport 0: the next pump delivers it
+        }
+        return;
+    }
+    if(m.kind==K::actor_hotbox){
+        const HotboxActorEvent event{static_cast<std::uint32_t>(m.code),m.payload,m.word};
+        const auto filter=actor_hotbox_filter;
+        if(filtering&&!joiner()&&filter&&invoke_filter(filter,event))return;
+        if(rebind())return;
+        deliver_actor_hotbox(event);
+        return;
+    }
+    if(m.kind==K::trigger){                            // 003c8de0: filter +0x38 first
+        // A spawned backpack (00257640) has no script filter: its receiver
+        // 00254600 takes the picker from the message +30 (the actor) and runs
+        // 001762c0 with the player component's +1bc / +17c as they stand.
+        if(object_exists&&object_trigger&&object_exists(m.trigger.receiver)){
+            object_trigger(m.trigger.receiver,buttons);
+            if(auto* out=frame())out->native_triggers.push_back(m.trigger);
+            return;
+        }
+        const auto filter=trigger_filter;
+        if(filtering&&!joiner()&&filter&&invoke_filter(filter,m.trigger)){
+            if(auto* out=frame())out->trigger_script_events.push_back(m.trigger);
+            return;
+        }
+        if(rebind())return;
+        if(native_trigger_receiver&&native_trigger_receiver(m.trigger)){
+            if(auto* out=frame())out->native_triggers.push_back(m.trigger);
+            return;
+        }
+        throw std::runtime_error("Solo actor: the native receiver of interaction trigger to key "+std::to_string(m.trigger.receiver)+
+                                 " is not hosted (InteractGOBJ 00216580)");
+    }
+    if(m.kind==K::checkpoint){                                  // 001b3b60 MSGGAME_ADD_CHECKPOINT
+        const auto filter=add_checkpoint_filter;
+        if(filtering&&!joiner()&&filter&&invoke_filter(filter))return;
+        if(rebind())return;
+        store_checkpoint(m.node_position,m.node_yaw,m.label);
+        if(current)current->checkpoint_added=true;
+        return;
+    }
+    if(m.kind==K::object_action){deliver_object_message(m);return;}
+    if(m.kind==K::object_code){deliver_object_code(m.object,m.code);return;}
+    if(m.kind==K::link){                              // 134lt17: code = the +24 client
+        const auto filter=link_filter;
+        if(filtering&&!joiner()&&filter&&invoke_filter(filter,m.enable)){
+            SoloActorFrame::LinkMessageEvent event;event.enable=m.enable;event.script_handled=true;
+            if(auto* out=frame())out->link_messages.push_back(event);
+            return;
+        }
+        if(rebind())return;
+        deliver_link_message(m.enable,m.code);return;
+    }
+    if(m.kind==K::box_trigger){                        // 003c8de0: filter +0x38 (003cc850) first
+        if(filtering&&!joiner()&&player())throw std::runtime_error("Solo actor: a type-3 hotbox's GOBJTriggerEventMsg to the player actor is not hosted");
+        const auto filter=box_trigger_filter;
+        const bool handled=filtering&&!joiner()&&filter&&invoke_filter(filter,m.box_trigger);
+        // Not handled: 001b3b60 -> 003cea10 -> 003caca0 over the empty child list +0x20 (dropped).
+        if(auto* out=frame())out->box_triggers.push_back({m.box_trigger,handled});
+        return;
+    }
+    if(m.kind==K::death){                             // 001a92a0 case 0x42 -> 0018a950 (the queued type-7 death)
+        consume_death(m.code);
+        return;
+    }
+    if(m.kind==K::ai_notification){                   // 003c8de0: filter +0x38 (003cc850) first
+        if(filtering)invoke_filter([&]{return consume_ai_notification(m.notification);});
+        else if(auto* out=frame())out->ai_notifications.push_back({m.notification,false});
+        return;
+    }
+    if(m.ignition){
+        if(m.stamp>respawn_stamp_3594)m.ignition();  // 001a92a0 action44: strictly newer, unsigned
+        return;
+    }
+    if(m.kind==K::respawn){                                     // 001b45dc
+        const auto filter=respawn_filter;
+        if(filtering&&!joiner()&&filter&&invoke_filter(filter))return;
+        if(rebind())return;
+        consume_respawn(m.stamp);
+        return;
+    }
+    if(m.kind==K::carry_pickup){                       // 001a92a0 case 0x2b -> 001abbe8
+        if(current)current->delivered_actions.push_back(0x2b);
+        if(m.received_object_id)
+            deliver_carry_pickup(0,m.payload,m.carry_body_resolver,std::bit_cast<std::int32_t>(*m.received_object_id));
+        else deliver_carry_pickup(m.object,m.payload);
+        return;
+    }
+    if(m.kind==K::running_jump){                       // 001a92a0 0x15 / 0x16 -> 001914c0
+        if(current)current->delivered_actions.push_back(m.code);
+        deliver_running_jump(m.code,m.point);
+        return;
+    }
+    if(m.kind==K::turn_on_weapon_pickup){              // cTurnOnWeaponPickupMsg: 001b48f8 -> 001a3250
+        if(!carry_hooks||!carry_hooks->turn_on_weapon_pickup)
+            throw std::runtime_error("Solo actor: cTurnOnWeaponPickupMsg (001b48f8 -> 001a3250) is not hosted");
+        carry_hooks->turn_on_weapon_pickup(handle);
+        return;
+    }
+    deliver_basic_message(m);
 }
 void SoloActorSimulation::Impl::deliver_basic_message(const QueuedMessage& m){
     if(current)current->delivered_actions.push_back(m.code);
@@ -3477,9 +3543,10 @@ void SoloActorSimulation::run_frame(std::span<SoloActorSimulation* const> actors
         a->impl_->pump_snapshot=std::move(a->impl_->queue);a->impl_->queue.clear();
         if(!a->impl_->player())a->impl_->controller.ai->snapshot();
     }
-    for(auto* a:actors){
+    for(std::size_t i=0;i<actors.size();++i){
+        actors[i]->impl_->deliver_queued();
+        auto* a=actors[i];
         run(*a->impl_,[&]{
-            a->impl_->deliver_queued();
             a->impl_->advance_respawn_poll();
             if(!a->impl_->player())a->impl_->controller.ai->pump(*a);
         });
@@ -3532,9 +3599,7 @@ void SoloActorSimulation::reuse_receiver(SoloActorSimulation& receiver,SoloActor
     if(receiver.impl_->executing)throw std::runtime_error("Actor world: an actor rebuilt during its own phase (001b8130 from its own handler) is not hosted");
     const auto retain=[](auto& pending,auto& fresh){
         std::erase_if(pending,[](const Impl::QueuedMessage& m){
-            using K=Impl::QueuedMessage::Kind;
-            return m.kind==K::component||m.kind==K::notify_checkpoint||
-                m.kind==K::out_of_ammo||m.kind==K::weapon_vis_change;
+            return Impl::controller_message(m);
         });
         for(auto& m:fresh)pending.push_back(std::move(m));
         fresh=std::move(pending);
@@ -4160,11 +4225,10 @@ void SoloActorSimulation::set_weapon_vis_change_filter(WeaponVisChangeScriptFilt
 // receiver with the message's +24.
 void SoloActorSimulation::Impl::deliver_link_message(bool enable,std::int32_t client_24){
     SoloActorFrame::LinkMessageEvent event;event.enable=enable;
-    event.script_handled=!joiner()&&link_filter&&link_filter(enable);
-    if(!event.script_handled&&network_link_receiver){
+    if(network_link_receiver){
         if(player())throw std::runtime_error("Solo actor: a hotbox link message to the player actor is not hosted");
         event.effect=network_link_receiver(enable,client_24);
-    }else if(!event.script_handled){
+    }else{
         if(player())throw std::runtime_error("Solo actor: a hotbox link message to the player actor is not hosted");
         auto& self=*owner;
         const auto effect=actor_link_message_effect(enable,byte_2c&&byte_2d&&!byte_2e,
