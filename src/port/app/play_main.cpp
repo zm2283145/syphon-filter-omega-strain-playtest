@@ -13829,8 +13829,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 }
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::move:play::deliver_network_movement(actors,lan_remote_of,lan_remote_play_tokens,event.move,frame);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::respawn:
-                    if(event.respawn.target_token)play::deliver_network_respawn(actors,lan_remote_of,lan_remote_play_tokens,event.respawn);
-                    else play::deliver_network_local_respawn(actors,*lan_net,event.respawn,lan_actor_of_key);break;
+                    play::deliver_network_local_respawn(actors,*lan_net,event.respawn,lan_actor_of_key);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::basic_action:
                     play::deliver_network_local_basic_action(actors,*lan_net,event.basic_action,lan_actor_of_key,lan_combat_receive);break;
                 case lan::LanNetCore::RemoteHumanLifecycle::Kind::inventory_message:

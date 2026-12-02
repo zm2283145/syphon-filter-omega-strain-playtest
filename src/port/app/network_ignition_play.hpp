@@ -167,23 +167,26 @@ template<class Event,class Network,class Mission,class Bindings,class Retained>
 bool filter_network_actor_message(const Event& event,Network& network,Mission* mission,
     const Bindings& bindings,const Retained& retained){
     const bool basic=event.kind==Event::Kind::basic_action;
-    if(!basic&&event.kind!=Event::Kind::typed_action)
+    const bool respawn=event.kind==Event::Kind::respawn;
+    if(!basic&&!respawn&&event.kind!=Event::Kind::typed_action)
         return filter_network_actor_message(event,network,mission,bindings);
-    const auto& target=basic?event.basic_action.recipient:event.typed_action.recipient;
-    const auto token=basic?event.basic_action.target_token:event.typed_action.target_token;
+    const auto& target=basic?event.basic_action.recipient:
+        respawn?event.respawn.recipient:event.typed_action.recipient;
+    const auto token=basic?event.basic_action.target_token:
+        respawn?event.respawn.target_token:event.typed_action.target_token;
     if(!token)return filter_network_actor_message(event,network,mission,bindings);
     if(!network.queued_actor_admitted(target))return true;
     auto& memory=network.memory();
     if(memory.read(0x5721c8,1)&&!memory.read(0x5721c0,1))return false;
     if(!mission)return false;
-    return mission->deliver_actor_message_retained("Message",[&]{
+    return mission->deliver_actor_message_retained(respawn?"RespawnMsg":"Message",[&]{
         const auto [id,component]=network.queued_actor_script_projection(target);
         // Leave retires the play token before the original100ms destructor.
         // That interval still belongs to this raw human, not a rejoined key.
         if(const auto old=retained.find(target.target_object);old!=retained.end())
             return typename Mission::RetainedActorReceiver{old->second,true,component};
         if(!network.remote_human_script_component(id,token))
-            throw std::runtime_error("Retained remote actor action has no script owner");
+            throw std::runtime_error("Retained remote actor message has no script owner");
         auto receiver=mission->capture_actor_hotbox_target(id);
         receiver.component=component;
         return receiver;
