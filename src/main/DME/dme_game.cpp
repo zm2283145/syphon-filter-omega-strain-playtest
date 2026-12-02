@@ -3757,6 +3757,15 @@ std::uint32_t aim_component_construct_00230240(LevelLoadMemory& m, LevelLoadHost
     return self;
 }
 
+std::uint32_t aim_component_destroy_002301e0(LevelLoadMemory& m, LevelLoadHost& host,
+                                            std::uint32_t self, std::uint32_t mode) {
+    if (!self) return self;
+    w32(m, self, 0x4dba20);
+    host.call(m, 0x3ea5b0, {self, 0});
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
+    return self;
+}
+
 std::uint32_t remote_controller_construct_002d85d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                                   std::uint32_t block, std::uint32_t human) {
     aim_component_construct_00230240(m, host, self);

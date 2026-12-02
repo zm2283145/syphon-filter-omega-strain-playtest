@@ -784,6 +784,8 @@ std::uint32_t aim_base_destroy_003ea5b0(LevelLoadMemory& m, LevelLoadHost& host,
 // 00230240(this): the AI aim component's constructor (003ea630, the base), +0 = 0x004dba20, the skill +0x38 = 1.0f,
 // +0x3c = -1, +0x40 = 0. Returns this.
 std::uint32_t aim_component_construct_00230240(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
+std::uint32_t aim_component_destroy_002301e0(LevelLoadMemory& m, LevelLoadHost& host,
+                                            std::uint32_t self, std::uint32_t mode);
 // 002d85d0(this, block, human): the remote human's controller (vtable 0x004de530; 002c6b70 makes it): 00230240,
 // +0x44 = block, +0x48 = 0, +0x4c = human, h +0x50 = 0; with the human's network block +0x3584 set, +0x44 (when
 // zero) = that block and +0x48 = its +0x1c (the counters). Returns this.
