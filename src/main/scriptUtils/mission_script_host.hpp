@@ -1033,6 +1033,9 @@ public:
     // a joiner's message, so Who is that player's GOBJ and WhoPlayer its player controller (cNetPlayer
     // 004de530, whose IsPlayer answers 1).
     bool deliver_hotbox(Word box, Word action, std::optional<Word> who = std::nullopt);
+    // The same cHotboxMsg sent to its occupant actor (00172400/00171ed0).
+    // Who remains the human; its current controller answers WhoPlayer/WhoNPC.
+    bool deliver_actor_hotbox(Word actor, Word action);
     // The retained network actor classes inherit the base Message script type.
     // `component` re-reads 0015c060 for each script pass; a missing controller projects to the GOBJ.
     bool deliver_actor_base_message(Word network_key, const std::function<bool()>& component);
@@ -1620,6 +1623,7 @@ public:
 private:
     std::optional<Value> call(const Script& script, const Function& function,
                               const std::vector<Value>& arguments) override;
+    ScriptContext::Message make_hotbox_message(Word action, RuntimeObjectHandle who);
     Word enum_value(const std::string& name, Word member) override;
     Value object_from_id(Word raw_id) override;
     Word object_to_id(const Value& object) override;

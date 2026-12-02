@@ -870,6 +870,19 @@ RuntimeObjectHandle MissionScriptHost::unregister_remote_player_impl(Word key, b
     return owner;
 }
 
+ScriptContext::Message MissionScriptHost::make_hotbox_message(Word action, RuntimeObjectHandle who) {
+    ScriptContext::Message message{"HotboxMsg", {{"Action", Value(action)}, {"Who", Value(who)}}};
+    message.dynamic_getters.emplace("WhoPlayer", [this,who]() -> Value {
+        const auto controller=objects_.objects.project_owner(who,true);
+        return controller.kind==RuntimeObjectHandle::Kind::player?controller:RuntimeObjectHandle{};
+    });
+    message.dynamic_getters.emplace("WhoNPC", [this,who]() -> Value {
+        const auto controller=objects_.objects.project_owner(who,true);
+        return controller.kind==RuntimeObjectHandle::Kind::ai?controller:RuntimeObjectHandle{};
+    });
+    return message;
+}
+
 bool MissionScriptHost::deliver_hotbox(Word box, Word action, std::optional<Word> who) {
     if (!started_) throw std::runtime_error("HotboxMsg before the mission scripts started");
     const auto [label, receiver] = objects_.receiver(box);
@@ -878,10 +891,22 @@ bool MissionScriptHost::deliver_hotbox(Word box, Word action, std::optional<Word
         throw std::runtime_error("HotboxMsg from an unregistered remote player: " + std::to_string(*who));
     const StageScope scope(stage_, "HotboxMsg " + std::to_string(action) + " -> " + std::to_string(box));
     const auto player = who ? *who : objects_.player;
-    ScriptContext::Message message{"HotboxMsg", {{"Action", Value(Word{action})},
-                                                 {"Who", Value(objects_.objects.resolve(player | 0x80000000U))},
-                                                 {"WhoPlayer", Value(objects_.objects.resolve(player))}}};
-    return context_.deliver(receiver, std::move(message));
+    return context_.deliver(receiver, make_hotbox_message(action,objects_.objects.resolve(player | 0x80000000U)));
+}
+
+bool MissionScriptHost::deliver_actor_hotbox(Word actor, Word action) {
+    if (!started_) throw std::runtime_error("HotboxMsg before the mission scripts started");
+    for(const auto& [remote,figure]:remote_player_figures_)
+        if(figure==actor){actor=remote;break;}
+    const auto [label,receiver]=objects_.receiver(actor);
+    if(label!="player"&&label!="ai")
+        throw std::runtime_error("HotboxMsg to a non-actor record: "+std::to_string(actor));
+    const auto who=objects_.objects.resolve(actor | 0x80000000U);
+    const bool remote=receiver.type=="GameGobjController";
+    const StageScope scope(stage_,"HotboxMsg "+std::to_string(action)+" -> actor "+std::to_string(actor));
+    return context_.deliver_resolved([&]{
+        return objects_.actor_receiver(who,remote,true);
+    },make_hotbox_message(action,who));
 }
 
 bool MissionScriptHost::deliver_trigger(Word id, Word action, std::optional<Word> who, Word data) {

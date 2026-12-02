@@ -54,6 +54,9 @@ void ActorWorldScriptNpcs::connect_one(Word npc, const Entry& e) {
     world_.actor(e.actor).set_queued_actor_action_filter([&host,id]{
         return host.deliver_actor_base_message(id,[]{return true;});
     });
+    world_.actor(e.actor).set_actor_hotbox_filter([&host,id](const HotboxActorEvent& event){
+        return host.deliver_actor_hotbox(id,event.payload);
+    });
     world_.actor(e.actor).set_add_checkpoint_filter([&host,id]{
         return host.deliver_actor_message(id,"AddCheckpointMsg",[]{return true;});
     });
@@ -136,6 +139,9 @@ void ActorWorldScriptNpcs::connect(MissionScriptHost& host) {
     for (const auto& [npc, e] : npcs_) connect_one(npc, e);
     world_.actor(player_actor_).set_queued_actor_action_filter([&host,id=host.objects().player] {
         return host.deliver_actor_base_message(id,[]{return true;});
+    });
+    world_.actor(player_actor_).set_actor_hotbox_filter([&host,id=host.objects().player](const HotboxActorEvent& event){
+        return host.deliver_actor_hotbox(id,event.payload);
     });
     world_.actor(player_actor_).set_add_checkpoint_filter([&host,id=host.objects().player] {
         return host.deliver_actor_message(id,"AddCheckpointMsg",[]{return true;});
