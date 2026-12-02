@@ -2,6 +2,36 @@
 #include "dme_game.hpp"
 
 namespace omega::lan {
+// 002699f0: copy members, not the three padding bytes after kind.
+inline std::uint32_t personal_timer_clone_002699f0(LevelLoadMemory& m,LevelLoadHost& host,std::uint32_t msg){
+    if(m.read(0x533880,1))host.call(m,0x10dc40,{9});
+    m.write(0x533888,4,m.read(0x533888)+1);
+    const auto leave=[&]{
+        if(m.read(0x533880,1))host.call(m,0x10dca8,{9});
+        m.write(0x533888,4,m.read(0x533888)-1);
+    };
+    std::uint32_t copy;
+    try{copy=host.call(m,0x36b180,{0,0x2c,0x4a8508,0x26b});}
+    catch(...){leave();throw;}
+    leave();
+    if(copy){
+        m.write(copy,4,0x4dfd80);
+        for(std::uint32_t off=4;off<0x20;off+=4)m.write(copy+off,4,m.read(msg+off));
+        m.write(copy+0x20,1,m.read(msg+0x20,1));
+        m.write(copy,4,0x4dcf10);m.write(copy,4,0x4dcb90);
+        m.write(copy+0x24,4,m.read(msg+0x24));m.write(copy+0x28,4,m.read(msg+0x28));
+    }
+    return copy;
+}
+inline std::uint32_t personal_timer_destroy_00267980(LevelLoadMemory& m,LevelLoadHost& host,
+                                                   std::uint32_t msg,std::uint32_t flag){
+    if(msg){
+        m.write(msg,4,0x4dcb90);m.write(msg,4,0x4dcf10);
+        host.call(m,0x3c9d60,{msg,0});
+        if(static_cast<std::int16_t>(flag&0xffffU)>0)host.call(m,0x100740,{msg,0});
+    }
+    return msg;
+}
 // 00269880: preserve raw IEEE bits and signed label index on the wire.
 inline void personal_timer_write_00269880(LevelLoadMemory& m,std::uint32_t msg){
     for(const auto offset:{0x24U,0x28U}){
