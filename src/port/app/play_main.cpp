@@ -51,6 +51,7 @@
 #include "frontend_session.hpp"
 #include "objectives_overlay.hpp"
 #include "hud_update.hpp"
+#include "network_personal_timer.hpp"
 #include "profile_awards.hpp"
 #include "loading_screen_host.hpp"
 #include "host_window.hpp"
@@ -17257,9 +17258,12 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         for(const auto& r:lan_remotes)if(!r.gone&&r.key)log_flag(r.key,"remote");
                     }
                     for(const auto& timer:lan_net->take_personal_timers()){
-                        if(timer.localization_key!=-1)
-                            throw std::runtime_error("002679f0: labeled cNetLocalTimerMsg is not exposed by the two-argument script native");
-                        start_personal_timer(timer.seconds);
+                        if(!timer_host||!mission_host)
+                            throw std::runtime_error("002679f0: personal timer received without the mission HUD host");
+                        timer_host->fields.clock_6dc=mission_clock_6dc;
+                        const auto& localization=mission_host->objectives().inputs().localization;
+                        receive_personal_timer(timer_host->fields,timer.seconds,timer.localization_key,
+                            localization?&*localization:nullptr,*timer_host);
                         std::cout<<"LAN SetPersonalTimer received from client "<<timer.origin<<" for local key 0x"
                             <<std::hex<<timer.target_key<<std::dec<<" at frame "<<frame<<": "<<timer.seconds<<" s\n";
                     }
