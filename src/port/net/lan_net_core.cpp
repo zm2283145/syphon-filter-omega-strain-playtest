@@ -6757,6 +6757,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x15ca10: m.write(arg(0) + 4, 4, 0); return 0;
     case 0x15d130: object_id_vector_swap_00174ff0(m, arg(0), arg(1)); return 0;
     case 0x15c860: return object_vector_construct_001c29f0(m, arg(0));
+    case 0x15c390: { Frame f(sp_, 0x140); return node_population_construct_0015c390(m, *this, arg(0), arg(1), arg(2), f.caller); }
     case 0x1bd860: return object_pointer_vector_erase_001bd860(m, arg(0), arg(1), arg(2));
     case 0x174b60: { Frame f(sp_); object_id_vector_insert_00174b60(m, *this, arg(0), arg(1), arg(2), arg(3), f.caller); return 0; }
     case 0x174ff0: object_id_vector_swap_00174ff0(m, arg(0), arg(1)); return 0;

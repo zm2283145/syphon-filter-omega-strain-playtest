@@ -523,6 +523,11 @@ std::uint32_t system_container_construct_003cb090(LevelLoadMemory& m, std::uint3
 // Does not register a derived object or allocate a transform/controller.
 std::uint32_t gobj_base_construct_003cf0e0(LevelLoadMemory& m, std::uint32_t self,
                                           std::uint32_t id, std::uint32_t kind, std::uint32_t type);
+// Population-backed node construction only; the loader registers the completed node separately.
+// Heading uses the port's existing finite/domain safety policy.
+std::uint32_t node_population_construct_0015c390(LevelLoadMemory& m, LevelLoadHost& host,
+                                                std::uint32_t self, std::uint32_t reader,
+                                                std::uint32_t index, std::uint32_t stack = 0x1f00000);
 // 003cb330(this, flags): invalidate before releasing +18's data/buffer under nested heap guards;
 // delete this only when (s16)flags > 0. Leaves +18 untouched and returns this, including null.
 std::uint32_t object_base_destroy_003cb330(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,

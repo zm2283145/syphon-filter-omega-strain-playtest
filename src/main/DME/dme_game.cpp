@@ -2,6 +2,7 @@
 
 #include "game_libm.hpp"
 #include "npc_generator.hpp"
+#include "population.hpp"
 
 #include <array>
 #include <bit>
@@ -3160,6 +3161,56 @@ std::uint32_t node_link_vector_destroy_0015ca20(LevelLoadMemory& m, LevelLoadHos
     }
     if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {vector});
     return vector;
+}
+
+std::uint32_t node_population_construct_0015c390(LevelLoadMemory& m, LevelLoadHost& host,
+                                                std::uint32_t self, std::uint32_t reader,
+                                                std::uint32_t index, std::uint32_t stack) {
+    const auto sp = stack - 0x140;
+    w32(m, sp + 0x138, 0xffffffffU);
+    host.call(m, 0x3cf0e0, {self, sp + 0x138, 10, 0x4ea770});
+    w32(m, self, 0x4d95b0);
+    host.call(m, 0x15c860, {self + 0x68});
+    w8(m, self + 0x74, 1);
+    const auto word = [&] {
+        const auto cursor = r32(m, reader + 0xc), value = r32(m, cursor);
+        w32(m, reader + 0xc, cursor + 4U);
+        return value;
+    };
+    const auto read_into = [&](std::uint32_t destination) {
+        w32(m, destination, r32(m, r32(m, reader + 0xc)));
+        w32(m, reader + 0xc, r32(m, reader + 0xc) + 4U);
+    };
+    const auto category = word(), item = word();
+    w32(m, sp + 0x13c, item | (category << 16));
+    w32(m, self + 0xc, r32(m, sp + 0x13c));
+    w32(m, self + 0x60, 0);
+    if (s32(r32(m, reader)) >= 0x40) {
+        const auto parent = word();
+        if (s32(parent) >= 0) w32(m, self + 0x60, host.call(m, 0x40c480, {category, parent}));
+    }
+    read_into(self + 0x64);
+    std::array<std::uint32_t, 3> position;
+    for (auto& coordinate : position) coordinate = word();
+    PopulationNode node;
+    for (auto& component : node.basis) component = std::bit_cast<float>(word());
+    const auto yaw = population_node_yaw(node);
+    for (std::uint32_t axis = 0; axis < position.size(); ++axis) w32(m, self + 0x80 + axis * 4U, position[axis]);
+    w32(m, self + 0x8c, 0x3f800000);
+    w32(m, self + 0x8c, std::bit_cast<std::uint32_t>(yaw));
+    w32(m, self + 0x78, index);
+    read_into(self + 0x7c);
+    const auto links = word();
+    w32(m, sp + 0x130, 0);
+    w32(m, sp + 0x134, 0);
+    host.call(m, 0x15c9a0, {self + 0x68, links, sp + 0x130});
+    for (std::uint32_t link = 0; s32(link) < s32(links); ++link) {
+        const auto destination = r32(m, self + 0x70) + link * 8U;
+        read_into(destination);
+        read_into(destination + 4U);
+    }
+    w8(m, self + 0x2d, 0);
+    return self;
 }
 
 std::uint32_t object_vector_construct_001c29f0(LevelLoadMemory& m, std::uint32_t vector) {
