@@ -639,6 +639,8 @@ public:
     void send_personal_timer(std::uint16_t recipient, std::uint32_t target_key, float seconds,
                              std::int32_t localization_key = -1);
     std::vector<RemotePersonalTimer> take_personal_timers();
+    void route_received_personal_timer(std::uint32_t target_key,float seconds,
+        const std::function<void()>& start_local,const std::function<std::int32_t()>& label_index);
     void set_personal_timer_receiver(std::function<void(const RemotePersonalTimer&)> receiver);
     // 0045e930 / 0045e730: generic IDs 30/31 carry a client prompt. The
     // recipient is an owner client or kLanAll; the sender applies its own

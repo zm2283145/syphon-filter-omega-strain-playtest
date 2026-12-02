@@ -1068,6 +1068,26 @@ void LanNetCore::send_personal_timer(std::uint16_t recipient, std::uint32_t targ
     sp_ = caller;
 }
 
+void LanNetCore::route_received_personal_timer(std::uint32_t key,float seconds,
+        const std::function<void()>& start_local,const std::function<std::int32_t()>& label_index){
+    if(pump_.joinable())throw std::logic_error("Personal timer routing during background load pump");
+    auto& m=memory_;
+    const auto entry=net_map_field_001bb080(m,key),target=entry?m.read(entry):0;
+    if(!target)unhosted(0x2679f0,"a personal timer without a mapped target");
+    const auto controller=m.read(target+0x58);
+    if(!controller||!call(m,m.read(m.read(controller)+0x54),{controller}))return;
+    if(m.read(target+0x14,1)){start_local();return;}
+    Frame frame(sp_,0x80);const auto msg=sp_+0x20;
+    call(m,0x3c9e30,{msg,0x4f8580});m.write(msg,4,0x4dcb90);
+    try{
+        m.write(msg+0x24,4,std::bit_cast<std::uint32_t>(seconds));
+        m.write(msg+0x28,4,static_cast<std::uint32_t>(label_index()));
+        m.write(msg+0x20,1,8);m.write(msg+0x1c,4,0x40);
+        call(m,0x3c9420,{msg,target,0});
+    }catch(...){call(m,0x267980,{msg,0});throw;}
+    call(m,0x267980,{msg,0});
+}
+
 std::vector<LanNetCore::RemotePersonalTimer> LanNetCore::take_personal_timers() {
     if (pump_.joinable())
         throw std::runtime_error("LAN personal timer access during background load pump; defer until stop_load_pump");
@@ -2465,8 +2485,9 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 timer.localization_key = static_cast<std::int32_t>(m.read(data + 0x10));
                 timer.timestamp = m.read(data) >> 2;
                 timer.target_key = m.read(data + 4);
-                if (timer.target_key != local_player_key())
-                    unhosted(0x2679f0, "a cNetLocalTimerMsg for a non-local NetMap key");
+                const auto target_entry=net_map_field_001bb080(m,timer.target_key);
+                if(!target_entry||!m.read(target_entry))
+                    unhosted(0x2679f0,"a cNetLocalTimerMsg without a mapped target");
                 if(auto receiver=personal_timer_receiver_)receiver(timer);
                 else personal_timers_.push_back(timer);
                 ++personal_timers_received_;
