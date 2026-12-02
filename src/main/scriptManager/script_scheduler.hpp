@@ -9,8 +9,8 @@
 
 namespace omega {
 
-// Bounded scheduler for one loaded VM. Caller supplies script-clock ticks;
-// argument capture/seconds conversion belong to the VM, not this queue.
+// One ordered callback queue shared by native hosts and VM modules. Script
+// controls address only registered VM schedules, not raw host callbacks.
 class ScriptScheduler {
 public:
     using Handle = std::uint32_t;
@@ -30,6 +30,10 @@ public:
     bool cancel(Handle handle);
     bool reschedule(Handle handle, std::int32_t delay_ticks);
     void clear();
+    Handle schedule(std::int32_t delay_ticks, std::function<void()> callback);
+    bool cancel_schedule(Handle handle);
+    bool reschedule_schedule(Handle handle, std::int32_t delay_ticks);
+    void clear_schedules();
     std::size_t advance(std::int32_t script_delta);
     // Queue order, including an active callback until it returns. A canceled
     // active handle can therefore appear here without remaining addressable.
@@ -41,12 +45,15 @@ private:
         Handle handle;
         std::int32_t remaining_ticks;
         std::function<void()> callback;
+        Handle script_handle{};
     };
     using Queue = std::list<Entry>;
     Queue queue_;
     std::map<Handle, Queue::iterator> handles_;
+    std::map<Handle, Handle> script_handles_;
     Queue::iterator current_;
     std::uint64_t next_handle_{1}; // Opaque native identity; no original counter claim.
+    std::uint64_t next_script_handle_{1};
     std::size_t max_pending_, callback_budget_;
     bool advancing_{}, failed_{};
     void ready() const;

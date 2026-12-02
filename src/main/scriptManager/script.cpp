@@ -481,16 +481,16 @@ std::optional<Value> Vm::invoke_index(std::size_t index, const std::vector<Value
                 std::vector<Word>{1} : std::vector<Word>{1, 2};
             if (function.return_type != 4 || function.parameters != expected)
                 throw std::runtime_error("Unsupported scheduler control signature");
-            if (function.name == "game::ClearSchedules") schedules_->clear();
-            else if (function.name == "game::Unschedule") schedules_->cancel(number(arguments[0]));
-            else schedules_->reschedule(number(arguments[0]), delay_ticks(arguments[1]));
+            if (function.name == "game::ClearSchedules") schedules_->clear_schedules();
+            else if (function.name == "game::Unschedule") schedules_->cancel_schedule(number(arguments[0]));
+            else schedules_->reschedule_schedule(number(arguments[0]), delay_ticks(arguments[1]));
             return std::nullopt;
         }
         auto result = host_.call(script_, function, arguments);
         if ((function.return_type == 4) == result.has_value())
             throw std::runtime_error("Host callback return contract mismatch: " + function.name);
         // game::ResetLevel 0012f700 ends with 003dfb20 (the ClearSchedules body) after the host's steps.
-        if (function.name == "game::ResetLevel" && function.parameters.empty()) schedules_->clear();
+        if (function.name == "game::ResetLevel" && function.parameters.empty()) schedules_->clear_schedules();
         return result;
     }
     std::size_t end = script_.code.size();
@@ -945,7 +945,7 @@ std::optional<Value> Vm::execute(const Function& function, const std::vector<Val
                     break;
                 }
                 // Captures are owned by this nonmovable VM and destroyed with it.
-                const auto handle = schedules_->enqueue(delay, [this, index, values = std::move(values),
+                const auto handle = schedules_->schedule(delay, [this, index, values = std::move(values),
                                                                 resolved = std::move(resolved), owned = std::move(owned)] {
                     if (initialized_ != InitState::ready) throw std::runtime_error("Scheduled VM is not initialized");
                     auto arguments = values;

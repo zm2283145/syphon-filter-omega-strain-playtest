@@ -43,9 +43,10 @@ bool ScriptScheduler::cancel(Handle handle) {
     const auto found = handles_.find(handle);
     if (found == handles_.end()) return false;
     const auto entry = found->second;
+    if (entry->script_handle) script_handles_.erase(entry->script_handle);
+    entry->script_handle = 0;
     handles_.erase(found);
-    // Original removal protects the current event, but the script handle map
-    // is still erased. Its storage lives until callback return and pump cleanup.
+    // Active storage lives until callback return and pump cleanup.
     if (entry != current_) queue_.erase(entry);
     return true;
 }
@@ -61,10 +62,46 @@ bool ScriptScheduler::reschedule(Handle handle, std::int32_t delay) {
 void ScriptScheduler::clear() {
     ready();
     handles_.clear();
+    script_handles_.clear();
     for (auto it = queue_.begin(); it != queue_.end();) {
-        if (it == current_) ++it;
+        if (it == current_) { it->script_handle = 0; ++it; }
         else it = queue_.erase(it);
     }
+}
+
+ScriptScheduler::Handle ScriptScheduler::schedule(std::int32_t delay, std::function<void()> callback) {
+    ready();
+    if (next_script_handle_ > std::uint64_t(std::numeric_limits<std::int32_t>::max()))
+        throw std::runtime_error("Script schedule handle space exhausted");
+    const auto script_handle = static_cast<Handle>(next_script_handle_);
+    const auto handle = enqueue(delay, std::move(callback));
+    try {
+        script_handles_.emplace(script_handle, handle);
+    } catch (...) {
+        cancel(handle);
+        throw;
+    }
+    handles_.at(handle)->script_handle = script_handle;
+    ++next_script_handle_;
+    return script_handle;
+}
+
+bool ScriptScheduler::cancel_schedule(Handle handle) {
+    ready();
+    const auto found = script_handles_.find(handle);
+    if (found == script_handles_.end()) return false;
+    return cancel(found->second);
+}
+
+bool ScriptScheduler::reschedule_schedule(Handle handle, std::int32_t delay) {
+    ready();
+    const auto found = script_handles_.find(handle);
+    return found != script_handles_.end() && reschedule(found->second, delay);
+}
+
+void ScriptScheduler::clear_schedules() {
+    ready();
+    while (!script_handles_.empty()) cancel_schedule(script_handles_.begin()->first);
 }
 
 std::size_t ScriptScheduler::advance(std::int32_t delta) {
@@ -93,6 +130,7 @@ std::size_t ScriptScheduler::advance(std::int32_t delta) {
             due->callback();
             if (failed_) throw std::runtime_error("Script scheduler failed during callback");
             ++executed;
+            if (due->script_handle) script_handles_.erase(due->script_handle);
             handles_.erase(due->handle);
             current_ = queue_.end();
             queue_.erase(due);
@@ -108,6 +146,7 @@ std::size_t ScriptScheduler::advance(std::int32_t delta) {
         advancing_ = false;
         current_ = queue_.end();
         handles_.clear();
+        script_handles_.clear();
         queue_.clear();
         throw;
     }
