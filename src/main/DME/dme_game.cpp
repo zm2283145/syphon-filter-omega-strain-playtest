@@ -2055,6 +2055,43 @@ std::uint32_t gobj_base_construct_003cf0e0(LevelLoadMemory& m, std::uint32_t sel
     return self;
 }
 
+namespace {
+void xform_copy_matrix(LevelLoadMemory& m, std::uint32_t destination, std::uint32_t source) {
+    const auto load = [&](std::uint32_t at) {
+        return std::array{r32(m, at), r32(m, at + 4), r32(m, at + 8), r32(m, at + 12)};
+    };
+    const auto store = [&](std::uint32_t at, const std::array<std::uint32_t, 4>& words) {
+        for (std::uint32_t i = 0; i < words.size(); ++i) w32(m, at + i * 4U, words[i]);
+    };
+    // Keep the original two-quadword pipeline when source and destination overlap.
+    auto first = load(source);
+    auto second = load(source + 0x10);
+    store(destination, first);
+    first = load(source + 0x20);
+    store(destination + 0x10, second);
+    second = load(source + 0x30);
+    store(destination + 0x20, first);
+    store(destination + 0x30, second);
+}
+}  // namespace
+
+std::uint32_t xform_node_construct_0036fcf0(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t self, std::uint32_t matrix) {
+    w32(m, self, 0x4df6a0);
+    xform_copy_matrix(m, self + 0x10, matrix);
+    w8(m, self + 0x50, 1);
+    w32(m, self, 0x4df640);
+    xform_copy_matrix(m, self + 0x60, matrix);
+    w32(m, self + 0xa0, 0);
+    host.call(m, 0x36fcd0, {self + 0xa4});
+    w8(m, self + 0xb0, 1);
+    return self;
+}
+
+std::uint32_t xform_node_construct_0036fda0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self) {
+    return xform_node_construct_0036fcf0(m, host, self, 0x55c9f0);
+}
+
 std::uint32_t object_base_destroy_003cb330(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                           std::uint32_t mode) {
     if (!self) return self;

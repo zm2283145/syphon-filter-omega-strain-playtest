@@ -6626,6 +6626,9 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x3cb4b0: return object_base_construct_003cb4b0(m, arg(0), arg(1));
     case 0x3cb090: return system_container_construct_003cb090(m, arg(0), arg(1));
     case 0x3cf0e0: return gobj_base_construct_003cf0e0(m, arg(0), arg(1), arg(2), arg(3));
+    case 0x36fcf0: { Frame f(sp_, 0x30); return xform_node_construct_0036fcf0(m, *this, arg(0), arg(1)); }
+    case 0x36fda0: { Frame f(sp_, 0x30); return xform_node_construct_0036fda0(m, *this, arg(0)); }
+    case 0x36fcd0: return object_vector_construct_001c29f0(m, arg(0));
     case 0x3cb330: return object_base_destroy_003cb330(m, *this, arg(0), arg(1));
     case 0x3cb4f0: { Frame f(sp_, 0x10); object_delete_callback_003cb4f0(m, *this, arg(0)); return 0; }
     case 0x139060: return pointer_list_temporary_node_00139060(arg(0));
