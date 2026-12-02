@@ -1,3 +1,4 @@
+#include "generic_timer_message.hpp"
 #include "network_message_queue.hpp"
 #include "message_order.hpp"
 #include "lan_net_core.hpp"
@@ -228,6 +229,9 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(kComponentVtable + 0x58, 4, kFnNop);
     m.write(kRemoteControllerVtable + 0x88, 4, kFnRemote);
     m.write(kPlayerControllerVtable + 0x54, 4, kFnHuman);
+    m.write(0x4dcb90+0x10,4,0x2823e0);
+    m.write(0x4dcb90+0x18,4,0x269880);
+    m.write(0x4dcb90+0x1c,4,0x2699e0);
     m.write(kRemoteComponent, 4, kComponentVtable);
     m.write(kRemoteComponent + 0x50, 1, 0);
     m.write(0x4ffd44, 4, kCharacters);
@@ -1035,16 +1039,16 @@ void LanNetCore::send_personal_timer(std::uint16_t recipient, std::uint32_t targ
     const auto id = m.read(0x4f8588);
     if (!type || id != 19) unhosted(0x267860, "the cNetLocalTimerMsg registration is unavailable");
     const auto caller = sp_;
-    sp_ -= 0x80;
-    const auto packet = sp_ + 0x20;
+    sp_ -= 0x200;
+    const auto msg=sp_+0x20,packet=sp_+0x60,type_out=sp_+0x1c;
     try {
-        m.write(packet, 4, call(m, 0x42b1a0, {0}) << 2);
-        m.write(packet + 4, 4, target_key);
-        m.write(packet + 8, 2, 8);
-        m.write(packet + 0xa, 2, id);
-        m.write(packet + 0xc, 4, std::bit_cast<std::uint32_t>(seconds));
-        m.write(packet + 0x10, 4, static_cast<std::uint32_t>(localization_key));
-        if (call(m, 0x3fad50, {type, 20, packet, recipient, 0x40U})) ++personal_timers_sent_;
+        m.write(msg,4,0x4dcb90);
+        m.write(msg+0x18,4,0);
+        m.write(msg+0x24,4,std::bit_cast<std::uint32_t>(seconds));
+        m.write(msg+0x28,4,static_cast<std::uint32_t>(localization_key));
+        const auto size=call(m,0x2823e0,{msg,target_key,type_out,0,0,0x10c,packet});
+        if(size!=20||m.read(type_out)!=type)unhosted(0x2823e0,"personal timer packing failed");
+        if(call(m,0x3fad50,{type,size,packet,recipient,0x40U}))++personal_timers_sent_;
     } catch (...) {
         sp_ = caller;
         throw;
@@ -6968,6 +6972,9 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         }
         return lookup_gobj(m.read(arg(0)), true);
     // 132ln5h3: the actor messages and the locomotion replication (research/NET_INLEVEL.md 4.14).
+    case 0x269880: personal_timer_write_00269880(m,arg(0)); return 0;
+    case 0x2699e0: return m.read(0x4f8588);
+    case 0x2823e0: return generic_message_pack_002823e0(m,*this,arg(0),arg(1),arg(2),arg(5),arg(6));
     case 0x3c9e30: { Frame f(sp_); return message_construct_003c9e30(m, *this, arg(0), arg(1)); }
     case 0x3c9d60: { Frame f(sp_); return message_destroy_003c9d60(m, *this, arg(0), arg(1)); }
     case 0x1606c0: return net_path_message_destroy_001606c0(m,*this,arg(0),arg(1));
