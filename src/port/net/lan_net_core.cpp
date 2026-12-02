@@ -105,6 +105,7 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4dfe2c, 4, 0x3cb590);
     m.write(0x4dfe30, 4, 0x3cb4f0);
     m.write(0x4dff50 + 0x90, 4, 0x3cdff0);
+    m.write(0x4d95b0 + 0x90, 4, 0x3cdff0);
     m.write(0x4df6a0 + 8, 4, 0x36fc80);
     m.write(0x4df6a0 + 0xc, 4, 0x131c10);
     m.write(0x4df6a0 + 0x44, 4, 0x36f190);
@@ -8260,6 +8261,19 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     if (LanDme::is_dme_api(address)) return dme_->call(m, address, list);
     if ((address >= 0x10c000 && address < 0x10f400) || address == 0x1161f8 || address == 0x1161a0) return kernel(address, a);
     unhosted(address, "not ported (LAN phase 3: research/NET_INLEVEL.md)");
+}
+
+std::uint32_t LanNetCore::call_float(LevelLoadMemory& m, std::uint32_t address,
+                                    std::initializer_list<std::uint32_t> args,
+                                    std::initializer_list<std::uint32_t> float_bits) {
+    if (address != 0x15c880) return LevelLoadHost::call_float(m, address, args, float_bits);
+    if (args.size() != 4 || float_bits.size() != 3)
+        throw std::invalid_argument("alternate node constructor arguments");
+    const auto* a = args.begin();
+    const auto* position = float_bits.begin();
+    Frame f(sp_, 0xc0);
+    return node_alternate_construct_0015c880(m, *this, a[0], a[1], a[2], a[3],
+                                             {position[0], position[1], position[2]}, f.caller);
 }
 
 std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address, std::initializer_list<std::uint32_t> list,

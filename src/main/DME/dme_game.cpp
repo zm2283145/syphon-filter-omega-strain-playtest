@@ -3300,6 +3300,28 @@ std::uint32_t node_population_construct_0015c390(LevelLoadMemory& m, LevelLoadHo
     return self;
 }
 
+std::uint32_t node_alternate_construct_0015c880(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t self, std::uint32_t a,
+                                               std::uint32_t b, std::uint32_t c,
+                                               std::array<std::uint32_t, 3> position_bits, std::uint32_t stack) {
+    const auto sp = stack - 0xc0, matrix = sp + 0x70;
+    w32(m, sp + 0xbc, 0xffffffffU);
+    host.call(m, 0x3cf0e0, {self, sp + 0xbc, 10, 0x4ea770});
+    w32(m, self, 0x4d95b0);
+    host.call(m, 0x15c860, {self + 0x68});
+    w8(m, self + 0x74, 1);
+    xform_copy_matrix(m, matrix, 0x55c9f0);
+    w32(m, self + 0x64, a);
+    for (std::uint32_t axis = 0; axis < position_bits.size(); ++axis)
+        w32(m, matrix + 0x30 + axis * 4U, position_bits[axis]);
+    w32(m, matrix + 0x3c, 0x3f800000);
+    host.call(m, r32(m, r32(m, self) + 0x90), {self, matrix, 0});
+    w32(m, self + 0x78, c);
+    w32(m, self + 0x7c, b);
+    w8(m, self + 0x2d, 0);
+    return self;
+}
+
 std::uint32_t object_vector_construct_001c29f0(LevelLoadMemory& m, std::uint32_t vector) {
     w32(m, vector, 0);
     w32(m, vector + 4, 0);

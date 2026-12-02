@@ -542,6 +542,12 @@ void gobj_create_xform_003cdff0(LevelLoadMemory& m, LevelLoadHost& host,
 std::uint32_t node_population_construct_0015c390(LevelLoadMemory& m, LevelLoadHost& host,
                                                 std::uint32_t self, std::uint32_t reader,
                                                 std::uint32_t index, std::uint32_t stack = 0x1f00000);
+// Coordinates are raw f12/f13/f14 words. Unlike population construction, +60/+80 stay untouched.
+std::uint32_t node_alternate_construct_0015c880(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t self, std::uint32_t a,
+                                               std::uint32_t b, std::uint32_t c,
+                                               std::array<std::uint32_t, 3> position_bits,
+                                               std::uint32_t stack = 0x1f00000);
 // 003cb330(this, flags): invalidate before releasing +18's data/buffer under nested heap guards;
 // delete this only when (s16)flags > 0. Leaves +18 untouched and returns this, including null.
 std::uint32_t object_base_destroy_003cb330(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,

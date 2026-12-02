@@ -97,6 +97,9 @@ public:
     LanDme& dme() { return *dme_; }
 
     std::uint32_t call(LevelLoadMemory& memory, std::uint32_t address, std::initializer_list<std::uint32_t> args) override;
+    std::uint32_t call_float(LevelLoadMemory& memory, std::uint32_t address,
+                             std::initializer_list<std::uint32_t> args,
+                             std::initializer_list<std::uint32_t> float_bits) override;
     // 002eaf28 (from 0016a0a0): its ninth and tenth arguments are the stack words $sp+0 / $sp+8.
     std::uint32_t call_framed(LevelLoadMemory& memory, std::uint32_t address, std::initializer_list<std::uint32_t> args,
                               std::uint32_t sp) override;
