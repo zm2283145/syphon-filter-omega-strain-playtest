@@ -6674,6 +6674,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x3cb4b0: return object_base_construct_003cb4b0(m, arg(0), arg(1));
     case 0x3cb090: return system_container_construct_003cb090(m, arg(0), arg(1));
     case 0x3caa50: { Frame f(sp_, 0x50); return system_container_find_003caa50(m, *this, arg(0), arg(1), f.caller); }
+    case 0x3cac40: { Frame f(sp_, 0x20); return system_container_add_003cac40(m, *this, arg(0), arg(1), f.caller); }
     case 0x3cf0e0: return gobj_base_construct_003cf0e0(m, arg(0), arg(1), arg(2), arg(3));
     case 0x36fcf0: { Frame f(sp_, 0x30); return xform_node_construct_0036fcf0(m, *this, arg(0), arg(1)); }
     case 0x36fda0: { Frame f(sp_, 0x30); return xform_node_construct_0036fda0(m, *this, arg(0)); }
@@ -6776,7 +6777,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x138da0: { Frame f(sp_, 0x60); pointer_list_erase_one_00138da0(m, *this, arg(0), arg(1), arg(2)); return 0; }
     case 0x138ab0: { Frame f(sp_, 0x60); callback_list_remove_00138ab0(m, *this, arg(0), arg(1), f.caller); return 0; }
     case 0x164150:
-    case 0x3ea2b0: { Frame f(sp_, 0x20); callback_list_push_back_003ea2b0(m, *this, arg(0), arg(1), f.caller); return 0; }
+    case 0x3cac70: case 0x3ea2b0: { Frame f(sp_, 0x20); callback_list_push_back_003ea2b0(m, *this, arg(0), arg(1), f.caller); return 0; }
     case 0x3ea1d0: { Frame f(sp_, 0x30); callback_enqueue_003ea1d0(m, *this, arg(0), f.caller); return 0; }
     case 0x3ea0e0: { Frame f(sp_, 0x40); callback_remove_003ea0e0(m, *this, arg(0), f.caller); return 0; }
     case 0x3e9e30: { Frame f(sp_, 0x80); callback_process_003e9e30(m, *this, arg(0), arg(1), f.caller); return 0; }
@@ -8388,6 +8389,7 @@ std::uint32_t LanNetCore::call_float(LevelLoadMemory& m, std::uint32_t address,
 std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address, std::initializer_list<std::uint32_t> list,
                                       std::uint32_t sp) {
     if (address == 0x3d84f0 || address == 0x3d8740 || address == 0x3caa50 ||
+        address == 0x3cac40 || address == 0x3cac70 ||
         address == 0x163c50 || address == 0x1642b0 || address == 0x164150 || address == 0x160e60 ||
         address == 0x164850 || address == 0x164620 || address == 0x1644b0 || address == 0x164330 ||
         address == 0x16f4d0 || address == 0x16f510 ||

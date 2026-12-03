@@ -2047,6 +2047,15 @@ std::uint32_t system_container_find_003caa50(LevelLoadMemory& m, LevelLoadHost& 
     return 0;
 }
 
+std::uint32_t system_container_add_003cac40(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t self, std::uint32_t system,
+                                           std::uint32_t stack) {
+    const auto sp = stack - 0x20;
+    w32(m, sp + 0x1c, system);
+    host.call_framed(m, 0x3cac70, {self + 0x20, sp + 0x1c}, sp);
+    return 1;
+}
+
 std::uint32_t gobj_base_construct_003cf0e0(LevelLoadMemory& m, std::uint32_t self,
                                           std::uint32_t id, std::uint32_t kind, std::uint32_t type) {
     system_container_construct_003cb090(m, self, id);

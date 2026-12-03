@@ -524,6 +524,9 @@ std::uint32_t system_container_construct_003cb090(LevelLoadMemory& m, std::uint3
 std::uint32_t system_container_find_003caa50(LevelLoadMemory& m, LevelLoadHost& host,
                                              std::uint32_t self, std::uint32_t id,
                                              std::uint32_t stack = 0x1f00000);
+std::uint32_t system_container_add_003cac40(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t self, std::uint32_t system,
+                                           std::uint32_t stack = 0x1f00000);
 // 003cf0e0: base GOBJ over that container; id and type are reference addresses.
 // Does not register a derived object or allocate a transform/controller.
 std::uint32_t gobj_base_construct_003cf0e0(LevelLoadMemory& m, std::uint32_t self,
