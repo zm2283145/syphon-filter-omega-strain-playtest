@@ -454,6 +454,7 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
         m.write(vtable + 0x90, 4, 0x158350);
         m.write(vtable + 0x98, 4, 0x15b810);
     }
+    m.write(0x4d9380 + 0x68, 4, 0x15b800);
     m.write(0x4d9380 + 0x9c, 4, 0x15b850);   // the AI's apply_message: nothing
     m.write(0x4de2a0 + 0x9c, 4, 0x2d29c0);   // the cNetNPC's: 002d29c0
     m.write(0x4de2a0 + 0x68, 4, 0x2d5ea0);
