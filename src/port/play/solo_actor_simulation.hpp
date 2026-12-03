@@ -16,6 +16,7 @@
 #include "actor_animation.hpp"
 #include "actor_checkpoint.hpp"
 #include "actor_damage.hpp"
+#include "actor_contact_events.hpp"
 #include "actor_death.hpp"
 #include "actor_fader.hpp"
 #include "game_end_state.hpp"
@@ -868,6 +869,11 @@ struct SoloDamageOutcome {
     ActorDamageResult result;
     SoloActorFrame record;
 };
+// receive_game_event: 001b3b60's return value and, between frames, the record of what it did.
+struct SoloGameEventOutcome {
+    bool handled{};
+    SoloActorFrame record;
+};
 
 struct PadCombatFields {
     std::int32_t& selector_38;
@@ -1600,6 +1606,12 @@ void fire_ignite();
     // the unconscious message, queued death messages and the invulnerable
     // kill's refill throw.
     SoloDamageOutcome apply_damage(const SoloDamageRequest& request);
+    // 001b3b60's cGameEventMsg branch (actor_game_event.hpp): 001e5a10's lethal-collision message, delivered at
+    // once by 003c9420(msg, actor, 1). The actor's own collision response calls it through its contact-event host;
+    // this entry delivers one between steps or in another actor's phase. Kinds 1 / 2 call the damage virtual
+    // with the whole truncated health (the body's +e4, body_position, is needed for kind 1's LOS request); a
+    // network game throws (003c9420's replication to the other consoles is not hosted).
+    SoloGameEventOutcome receive_game_event(const ActorContactEvent& event,std::optional<RootVector> body_position=std::nullopt);
     // D4 respawn state: the world fader (*004ffc38), the 15 ms poll, the
     // revive's RespawnTimer (001ba130) and the actor-logic gate +3269.
     const ActorFader& fader() const;

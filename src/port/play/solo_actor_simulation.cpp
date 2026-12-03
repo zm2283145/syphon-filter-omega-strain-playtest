@@ -17,6 +17,7 @@
 #include "morph_resources.hpp"
 #include "actor_body_query.hpp"
 #include "actor_contact_events.hpp"
+#include "actor_game_event.hpp"
 #include "actor_gather_bounds.hpp"
 #include "actor_movement_scheduler.hpp"
 #include "caster_bounds.hpp"
@@ -653,6 +654,7 @@ struct SoloActorSimulation::Impl {
     std::int32_t word_2dd0{},word_2dd4{},word_2dec{};      // death action tail stores
     std::uint8_t life_state() const{return actor_life_state(health,actions.highest_action);}   // 001872f0
     void apply_fall_damage(std::int32_t type,float amount);
+    bool receive_game_event(const ActorContactEvent& event,std::optional<RootVector> body_position);
     ActorDamageResult damage(const ActorDamageInput& in,std::optional<RootVector> source_position,
         std::optional<std::pair<std::uint64_t,RootVector>> setter_position={});
     void death_action(std::int32_t code);
@@ -824,7 +826,9 @@ void SoloActorSimulation::Impl::build_hosts(){
         ch.comparison_object=[this](std::size_t i){return ContactIdentity{frame_state.support_history.owners.at(i)};};   // +1f0+i*4
         ch.actor_velocity=[&]{return phys.velocity_310;};
         ch.normal=[&]{return r.world_contact?RootVector{r.world_contact->normal.x,r.world_contact->normal.y,r.world_contact->normal.z,0}:RootVector{};};
-        ch.send=[](const ActorContactEvent&){throw std::runtime_error("Unexpected terrain contact event");};
+        // 001e5a10's 003c9420(msg, actor, 1): the cGameEventMsg branch of 001b3b60 runs at once. The body's +e4 is
+        // not known here (no moving body is hosted, see component above).
+        ch.send=[this](const ActorContactEvent& e){receive_game_event(e,std::nullopt);};
         produce_actor_contact_event({r.world_contact.has_value(),handle,{'f','l','o','r'}},ch);
     };
     host.refresh_skeleton_nodes=[]{};
@@ -1330,6 +1334,33 @@ void SoloActorSimulation::Impl::apply_fall_damage(std::int32_t type,float amount
     in.network=network_game;in.host_console=network_host;
     in.category=1;in.type=static_cast<std::uint8_t>(type);in.amount=amount;
     damage(in,std::nullopt);
+}
+
+// 001b3b60's cGameEventMsg branch (actor_game_event.hpp), reached from 001e5a10 through 003c9420(msg, actor, 1):
+// flags 5 make the delivery immediate (003c945c..3c947c), so, as for the teleport, the producer calls this at
+// once. Kinds 1 / 2 call virtual +100 (00187360, Impl::damage) with the contact body as the source (a world
+// collision source: no +58 controller), t0 = 0 (no penetration), t1 = 0, t2 = 0 (no hit point). The source's
+// +e4, read by type 2's LOS request, is the caller's body_position (unknown: the damage throws).
+// In a network game 003c9420 then clones the message and, once 005721d0 is set, sends the clone to every
+// console (003fb020(actor +10, clone, -1, -1), cHuman_IsNetworked 00184cc0 answers 1) before freeing it; that
+// replication (and the peers' receipt) is not hosted, so a network game throws before any effect.
+bool SoloActorSimulation::Impl::receive_game_event(const ActorContactEvent& event,std::optional<RootVector> body_position){
+    if(event.destination!=handle)throw std::runtime_error("Solo actor: a game event message for another actor");
+    if(event.flags!=5||event.transport!=1)throw std::runtime_error("Solo actor: a game event message that is not immediate (flags 5, transport 1)");
+    if(network_game)throw std::runtime_error("Solo actor: the network part of 003c9420 for the cGameEventMsg (003fb020 to every console) is not hosted");
+    const auto d=decide_actor_game_event(actions.byte_14!=0,health.health_40,static_cast<std::int8_t>(event.subtype));
+    if(d.action==ActorGameEventDecision::Action::receive_damage){
+        ActorDamageInput in;in.actor=handle;
+        in.controller=damage_controller();
+        in.byte_14=actions.byte_14!=0;in.source={event.object,std::nullopt};
+        in.network=network_game;in.host_console=network_host;
+        in.category=d.category;in.type=d.type;in.amount=d.amount;
+        damage(in,body_position);
+    }else if(d.action==ActorGameEventDecision::Action::actor_action){
+        // 001b4088..40d8: ActMsg action 6 to self with transport 1 (as receive_actor_action(6, true)).
+        send_pad_action(d.actor_action,false);
+    }
+    return d.handled;
 }
 
 // 00187360 on this actor with the controller's answers: the player component
@@ -4792,6 +4823,16 @@ SoloDamageOutcome SoloActorSimulation::apply_damage(const SoloDamageRequest& r){
     if(r.type==4&&s.fire.fire_setter)setter=s.fire.fire_setter();             // 001873bc reads it for type 4 only
     if(setter)in.fire_setter_3480=setter->party;
     out.result=s.damage(in,source_position,setter?std::optional<std::pair<std::uint64_t,RootVector>>{{setter->party.id,setter->position_e4}}:std::nullopt);
+    return out;
+}
+SoloGameEventOutcome SoloActorSimulation::receive_game_event(const ActorContactEvent& event,std::optional<RootVector> body_position){
+    auto& s=*impl_;
+    if(s.executing)throw std::runtime_error("Solo actor: receive_game_event during this actor's own step (its contact host delivers it)");
+    SoloGameEventOutcome out;
+    const bool in_frame=s.current!=nullptr;
+    struct Restore{SoloActorFrame*& c;bool keep;~Restore(){if(!keep)c=nullptr;}} restore{s.current,in_frame};
+    if(!in_frame)s.current=&out.record;
+    out.handled=s.receive_game_event(event,body_position);
     return out;
 }
 const ActorFader& SoloActorSimulation::fader() const{return impl_->fader;}
