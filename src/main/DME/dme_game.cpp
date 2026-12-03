@@ -3935,6 +3935,19 @@ std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self) {
     return 4;
 }
 
+std::uint32_t path_system_destroy_0015d170(LevelLoadMemory& m, LevelLoadHost& host,
+                                            std::uint32_t self, std::uint32_t mode, std::uint32_t stack) {
+    if (self) {
+        const auto sp = stack - 0x30;
+        w32(m, self, 0x4d96c0);
+        if (const auto list = self + 0x2c) host.call_framed(m, 0x15d200, {list, 0}, sp);
+        if (const auto list = self + 0x20) host.call_framed(m, 0x15d200, {list, 0}, sp);
+        host.call_framed(m, 0x3cb330, {self, 0}, sp);
+        if (static_cast<std::int16_t>(mode) > 0) host.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+
 std::uint32_t path_system_construct_00164620(LevelLoadMemory& m, LevelLoadHost& host,
                                               std::uint32_t self, std::uint32_t stack) {
     const auto sp = stack - 0x20;
