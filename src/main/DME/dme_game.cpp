@@ -3835,7 +3835,12 @@ std::uint32_t npc_route_destroy_00161720(LevelLoadMemory& m, LevelLoadHost& host
     }
     if (const auto ids = r32(m, self + 0x20)) {
         heap_enter(m, host);
-        host.call(m, 0x36b130, {0, ids, 0x49c1b8, 0x508});
+        try {
+            host.call(m, 0x36b130, {0, ids, 0x49c1b8, 0x508});
+        } catch (...) {
+            heap_leave(m, host);
+            throw;
+        }
         heap_leave(m, host);
         w32(m, self + 0x20, 0);
         w32(m, self + 0x28, 0);
@@ -3850,8 +3855,13 @@ std::uint32_t npc_path_destroy_00161680(LevelLoadMemory& m, LevelLoadHost& host,
     if (const auto route = r32(m, self + 0x74)) {
         const auto guard = stack - 4;
         host.call(m, 0x136da0, {guard});
-        host.call(m, 0x161720, {route, 0xffffffffU});
-        host.call(m, 0x36b130, {0, route, 0x49c1b8, 0x542});
+        try {
+            host.call(m, 0x161720, {route, 0xffffffffU});
+            host.call(m, 0x36b130, {0, route, 0x49c1b8, 0x542});
+        } catch (...) {
+            host.call(m, 0x12f530, {guard, 0xffffffffU});
+            throw;
+        }
         host.call(m, 0x12f530, {guard, 0xffffffffU});
         // The containing NPC clears +1b0; this destructor retains its own +74.
     }
