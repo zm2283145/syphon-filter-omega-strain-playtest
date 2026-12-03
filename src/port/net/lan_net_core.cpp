@@ -7121,6 +7121,10 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x2823e0: return generic_message_pack_002823e0(m,*this,arg(0),arg(1),arg(2),arg(5),arg(6));
     case 0x3c9e30: { Frame f(sp_); return message_construct_003c9e30(m, *this, arg(0), arg(1)); }
     case 0x3c9d60: { Frame f(sp_); return message_destroy_003c9d60(m, *this, arg(0), arg(1)); }
+    case 0x2708c0: case 0x2709d0: case 0x270ae0: case 0x270c00: case 0x270d20:
+    case 0x270e40: case 0x270f60: case 0x271070: case 0x271170: {
+        Frame f(sp_,0x40);return ai_notice_clone(m,*this,address,arg(0));
+    }
     case 0x1606c0: return net_path_message_destroy_001606c0(m,*this,arg(0),arg(1));
     case 0x3c8c60: return message_base_value_003c8c60(m);
     case 0x15c060: return human_script_projection_0015c060(m, arg(0));
@@ -8345,7 +8349,10 @@ std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address,
                                       std::uint32_t sp) {
     if (address == 0x3d84f0 || address == 0x3d8740 || address == 0x3caa50 ||
         address == 0x163c50 || address == 0x1642b0 || address == 0x164150 || address == 0x160e60 ||
-        address == 0x15ad70 || address == 0x138da0) {
+        address == 0x15ad70 || address == 0x138da0 ||
+        address == 0x2708c0 || address == 0x2709d0 || address == 0x270ae0 ||
+        address == 0x270c00 || address == 0x270d20 || address == 0x270e40 ||
+        address == 0x270f60 || address == 0x271070 || address == 0x271170) {
         Frame restore(sp_,0);sp_=sp;
         return call(m,address,list);
     }

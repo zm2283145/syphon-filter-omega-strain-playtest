@@ -1148,6 +1148,8 @@ std::uint32_t human_script_projection_0015c060(const LevelLoadMemory& m, std::ui
 void queued_message_release(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t message, std::uint32_t line);
 // 003c9d60(msg, flag): the base destructor (00100740 when (s16)flag > 0).
 std::uint32_t message_destroy_003c9d60(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag);
+// Nine AI notification clones, 002708c0..00271170; borrowed payload pointers remain shallow.
+std::uint32_t ai_notice_clone(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t entry, std::uint32_t msg);
 // 00429cb0(delay): the latency average (0x005723e8 count, 0x005723e0 total seconds, 0x005723d8 mean) for 0..999 ms.
 void net_latency_00429cb0(LevelLoadMemory& m, std::uint32_t delay);
 // 003c9db0(msg, type, buf): the received message base: +0xc = buf word >> 2 (the sender's clock), +0x18 = its

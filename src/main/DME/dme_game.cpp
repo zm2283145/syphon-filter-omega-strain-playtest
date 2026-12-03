@@ -6716,6 +6716,12 @@ void human_network_section_001b1710(LevelLoadMemory& m, LevelLoadHost& host, std
 namespace {
 constexpr std::uint32_t kDisableMessage = 0x4e0860, kEnableMessage = 0x4e0880;
 
+void copy_message_base_members(LevelLoadMemory& m, std::uint32_t copy, std::uint32_t msg) {
+    w32(m, copy, kMessageBase);
+    for (std::uint32_t o = 4; o < 0x20; o += 4) w32(m, copy + o, r32(m, msg + o));
+    w8(m, copy + 0x20, r8(m, msg + 0x20));
+}
+
 std::uint32_t generator_message_destroy(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag,
                                         std::uint32_t vtable) {
     if (!msg) return msg;
@@ -6730,9 +6736,7 @@ std::uint32_t generator_message_clone(LevelLoadMemory& m, LevelLoadHost& host, s
     const auto copy = host.call(m, 0x36b180, {0, 0x28, name, 0x21});
     heap_leave(m, host);
     if (copy) {
-        w32(m, copy, kMessageBase);
-        for (std::uint32_t o = 4; o < 0x20; o += 4) w32(m, copy + o, r32(m, msg + o));
-        w8(m, copy + 0x20, r8(m, msg + 0x20));
+        copy_message_base_members(m, copy, msg);
         w32(m, copy, vtable);
         w32(m, copy + 0x24, r32(m, msg + 0x24));
     }
@@ -6764,6 +6768,37 @@ std::uint32_t human_toggle_player(LevelLoadMemory& m, LevelLoadHost& host, std::
     return 0;
 }
 }  // namespace
+
+std::uint32_t ai_notice_clone(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t entry, std::uint32_t msg) {
+    struct Shape { std::uint32_t entry, vtable, size, file, line, payload; };
+    constexpr Shape shapes[]{
+        {0x2708c0,0x4dcc30,0x28,0x4a8c30,0x158,4},
+        {0x2709d0,0x4dcc50,0x28,0x4a8c40,0x13c,4},
+        {0x270ae0,0x4dcc70,0x2c,0x4a8c50,0x11e,5},
+        {0x270c00,0x4dcc90,0x2c,0x4a8c80,0xe4,5},
+        {0x270d20,0x4dccb0,0x2c,0x4a8c90,0xc7,8},
+        {0x270e40,0x4dccd0,0x2c,0x4a8ca0,0xad,8},
+        {0x270f60,0x4dccf0,0x2c,0x4a8cc0,0x86,5},
+        {0x271070,0x4dcd10,0x24,0x4a8cd0,0x65,0},
+        {0x271170,0x4dcd30,0x28,0x4a8ce0,0x4a,4},
+    };
+    const auto shape=std::find_if(std::begin(shapes),std::end(shapes),
+                                  [entry](const Shape& item){return item.entry==entry;});
+    if(shape==std::end(shapes))throw std::invalid_argument("Unknown native AI notice clone");
+    heap_enter(m,host);
+    std::uint32_t copy;
+    try { copy=host.call(m,0x36b180,{0,shape->size,shape->file,shape->line}); }
+    catch(...) { heap_leave(m,host);throw; }
+    heap_leave(m,host);
+    if(copy) {
+        copy_message_base_members(m,copy,msg);
+        w32(m,copy,shape->vtable);
+        if(shape->payload)w32(m,copy+0x24,r32(m,msg+0x24));
+        if(shape->payload==5)w8(m,copy+0x28,r8(m,msg+0x28));
+        else if(shape->payload==8)w32(m,copy+0x28,r32(m,msg+0x28));
+    }
+    return copy;
+}
 
 std::uint32_t disable_message_destroy_0016fc70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag) {
     return generator_message_destroy(m, host, msg, flag, kDisableMessage);
