@@ -2276,7 +2276,13 @@ void callback_list_insert_00138ea0(LevelLoadMemory& m, LevelLoadHost& h, std::ui
     const auto sp = stack - 0x90;
     w8(m, sp + 0x8c, 0);
     heap_enter(m, h);
-    const auto node = h.call_framed(m, 0x36b180, {0, 12, 0x49ae70, 0x5c}, sp);
+    std::uint32_t node;
+    try {
+        node = h.call_framed(m, 0x36b180, {0, 12, 0x49ae70, 0x5c}, sp);
+    } catch (...) {
+        heap_leave(m, h);
+        throw;
+    }
     heap_leave(m, h);
     w32(m, sp + 0x78, list + 4);
     w32(m, sp + 0x7c, node);
@@ -3825,6 +3831,54 @@ std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self) {
     if (const auto owner = r32(m, self + 0x30))
         if (const auto link = r32(m, owner + 0x3584)) return sext16(r16(m, link + 0x30));
     return 4;
+}
+
+void npc_route_request_recycle_001642b0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                        std::uint32_t request, std::uint32_t stack) {
+    const auto sp = stack - 0x20;
+    w32(m, sp + 0x1c, request);
+    host.call_framed(m, 0x164150, {self + 0x2c, sp + 0x1c}, sp);
+}
+
+void npc_route_requests_clear_00163c50(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                       std::uint32_t actor, std::uint32_t stack) {
+    if (!r32(m, self + 0x28))
+        throw std::runtime_error("NPC route cleanup: request list is not initialized");
+    const auto sp = stack - 0x90, list = self + 0x20;
+    const auto call = [&](std::uint32_t fn, std::initializer_list<std::uint32_t> args) {
+        return host.call_framed(m, fn, args, sp);
+    };
+    call(0x15f770, {sp + 0x74, list});
+    call(0x15f760, {sp + 0x88, sp + 0x74});
+    const auto first = r32(m, sp + 0x88);
+    for (;;) {
+        call(0x15f770, {sp + 0x70, list});
+        call(0x15f760, {sp + 0x80, sp + 0x70});
+        w32(m, sp + 0x84, r32(m, sp + 0x80));
+        w32(m, sp + 0x8c, r32(m, sp + 0x84));
+        for (;;) {
+            call(0x15f750, {sp + 0x6c, list});
+            call(0x15f760, {sp + 0x7c, sp + 0x6c});
+            const auto node = r32(m, sp + 0x8c);
+            if (node == r32(m, sp + 0x7c)) return;
+            if (actor) {
+                const auto request = r32(m, node + 8);
+                const auto owner = request ? r32(m, request) : 0;
+                if (!owner || r32(m, owner + 0xc) != r32(m, request + 4))
+                    throw std::runtime_error("NPC route cleanup: queued request has an unresolved actor");
+                if (r32(m, owner + 0xc) != r32(m, actor + 0xc)) {
+                    w32(m, sp + 0x8c, r32(m, node + 4));
+                    continue;
+                }
+            }
+            if (node == first && r8(m, 0x4ed9d0) == 1) w8(m, 0x4ed9d0, 2);
+            call(0x1642b0, {self, r32(m, node + 8)});
+            w8(m, sp + 0x60, r8(m, sp + 0x68));
+            w32(m, sp + 0x64, node + 8);
+            call(0x138ab0, {list, r32(m, sp + 0x64)});
+            break;
+        }
+    }
 }
 
 void npc_awareness_clear_0016dc60(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,

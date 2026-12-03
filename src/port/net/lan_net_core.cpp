@@ -6682,11 +6682,13 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x16f490: ai_set_team_0016f490(m, arg(0), arg(1)); return 0;
     case 0x15b800: return m.read(arg(0) + 0x54);
     case 0x2d5ea0: return remote_npc_team_002d5ea0(m, arg(0));
+    case 0x163c50: { Frame f(sp_, 0x90); npc_route_requests_clear_00163c50(m, *this, arg(0), arg(1), f.caller); return 0; }
+    case 0x1642b0: { Frame f(sp_, 0x20); npc_route_request_recycle_001642b0(m, *this, arg(0), arg(1), f.caller); return 0; }
     case 0x16dc60: { Frame f(sp_, 0x60); npc_awareness_clear_0016dc60(m, *this, arg(0), f.caller); return 0; }
     case 0x16dfd0: { Frame f(sp_, 0x30); return npc_awareness_destroy_0016dfd0(m, *this, arg(0), arg(1)); }
-    case 0x13b160: case 0x16bb80: m.write(arg(0), 4, arg(1) + 4); return 0;
-    case 0x3cab20: case 0x3cab40: case 0x16bb90: m.write(arg(0), 4, m.read(arg(1))); return arg(0);
-    case 0x3cab30: case 0x16bba0: m.write(arg(0), 4, m.read(arg(1) + 8)); return 0;
+    case 0x15f750: case 0x13b160: case 0x16bb80: m.write(arg(0), 4, arg(1) + 4); return 0;
+    case 0x15f760: case 0x3cab20: case 0x3cab40: case 0x16bb90: m.write(arg(0), 4, m.read(arg(1))); return arg(0);
+    case 0x15f770: case 0x3cab30: case 0x16bba0: m.write(arg(0), 4, m.read(arg(1) + 8)); return 0;
     case 0x161840: return npc_path_construct_00161840(m, arg(0), arg(1), arg(2), arg(3));
     case 0x161720: { Frame f(sp_, 0x50); return npc_route_destroy_00161720(m, *this, arg(0), arg(1)); }
     case 0x161680: { Frame f(sp_, 0x50); return npc_path_destroy_00161680(m, *this, arg(0), arg(1), f.caller); }
@@ -6736,6 +6738,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x138ea0: { Frame f(sp_, 0x90); callback_list_insert_00138ea0(m, *this, arg(0), arg(1), arg(2), arg(3), f.caller); return 0; }
     case 0x138c60: { Frame f(sp_, 0x70); callback_list_erase_00138c60(m, *this, arg(0), arg(1), arg(2), arg(3)); return 0; }
     case 0x138ab0: { Frame f(sp_, 0x60); callback_list_remove_00138ab0(m, *this, arg(0), arg(1), f.caller); return 0; }
+    case 0x164150:
     case 0x3ea2b0: { Frame f(sp_, 0x20); callback_list_push_back_003ea2b0(m, *this, arg(0), arg(1), f.caller); return 0; }
     case 0x3ea1d0: { Frame f(sp_, 0x30); callback_enqueue_003ea1d0(m, *this, arg(0), f.caller); return 0; }
     case 0x3ea0e0: { Frame f(sp_, 0x40); callback_remove_003ea0e0(m, *this, arg(0), f.caller); return 0; }
@@ -8336,7 +8339,8 @@ std::uint32_t LanNetCore::call_float(LevelLoadMemory& m, std::uint32_t address,
 
 std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address, std::initializer_list<std::uint32_t> list,
                                       std::uint32_t sp) {
-    if (address == 0x3d84f0 || address == 0x3d8740 || address == 0x3caa50) {
+    if (address == 0x3d84f0 || address == 0x3d8740 || address == 0x3caa50 ||
+        address == 0x163c50 || address == 0x1642b0 || address == 0x164150) {
         Frame restore(sp_,0);sp_=sp;
         return call(m,address,list);
     }

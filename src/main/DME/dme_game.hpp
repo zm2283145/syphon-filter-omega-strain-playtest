@@ -797,6 +797,12 @@ std::uint32_t ai_base_destroy_0016f550(LevelLoadMemory& m, LevelLoadHost& host,
 void ai_set_team_0016f490(LevelLoadMemory& m, std::uint32_t self, std::uint32_t team);
 std::uint32_t gobj_team_003cc950(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
 std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self);
+// 00163c50: recycle matching actor-serial requests, or all requests for a null filter.
+void npc_route_requests_clear_00163c50(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                       std::uint32_t actor, std::uint32_t stack = 0x1f00000);
+// 001642b0 appends the opaque request to +2c's free list; it does not delete it.
+void npc_route_request_recycle_001642b0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                        std::uint32_t request, std::uint32_t stack = 0x1f00000);
 void npc_awareness_clear_0016dc60(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                   std::uint32_t stack = 0x1f00000);
 std::uint32_t npc_awareness_destroy_0016dfd0(LevelLoadMemory& m, LevelLoadHost& host,
