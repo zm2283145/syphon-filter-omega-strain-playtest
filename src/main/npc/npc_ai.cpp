@@ -352,6 +352,11 @@ bool dispatch_npc_ai_mode(NpcAiComponent& c,const NpcAiMessage& m,NpcAiHost& hos
     default:return false;
     }
 }
+std::int8_t npc_virtual_a4(const NpcAiComponent& c,const NpcAiHost& host){
+    // 0014d3b0: lb v0,0x13c(a0). 002d2bd0: c.ole.s(+d8 = 002d3480 +200, 0x358637bd) -> 0, else 1.
+    if(host.remote)return static_cast<std::int8_t>(host.remote->speed_200<=std::bit_cast<float>(0x358637bdU)?0:1);
+    return c.state_13c;
+}
 bool dispatch_npc_ai(NpcAiComponent& c,const NpcAiMessage& m,NpcAiHost& host){
     need(host.actor.eligible,"eligible");
     if(!host.actor.eligible())return false;
@@ -383,7 +388,7 @@ bool dispatch_npc_ai(NpcAiComponent& c,const NpcAiMessage& m,NpcAiHost& host){
     case 5:{
         const auto node2=pf.current_50>=0?pf.current_50:-1;
         graph.node(m.value);
-        if(c.state_13c==0)pf.hold_4c=m.value;
+        if(npc_virtual_a4(c,host)==0)pf.hold_4c=m.value;                     // 00151fa0 virtual +a4 (002d2bd0 on a remote one)
         // 134lt18: in a network game only a locally controlled NPC (virtual +88 == 1) queues the waypoint message,
         // sends cNetNPCMsgs 45 (len 4, the node's index) and resets the watchdog +1c0 / +1c4.
         if(host.network_game&&host.controller_88!=1)return false;
@@ -623,7 +628,7 @@ void run_npc_locomotion(NpcAiComponent& c,NpcAiHost& host){
     // (+200) / 002d2bd0 (1 while +200 > 1e-6, 0x358637bd).
     const auto& remote=host.remote;
     float speed=remote?remote->speed_200:c.travel_speed_60;                  // virtual +d8
-    std::int8_t state=remote?static_cast<std::int8_t>(remote->speed_200<=std::bit_cast<float>(0x358637bdU)?0:1):c.state_13c;   // virtual +a4
+    std::int8_t state=npc_virtual_a4(c,host);                                // virtual +a4
     const bool s0=bit(a.flags_3204(),5);
     if(speed==0.0F)state=0;
     if(state!=1)speed=0.0F;

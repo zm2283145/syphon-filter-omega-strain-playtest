@@ -6505,6 +6505,11 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
             if(!lan_net)throw std::runtime_error("00151d30: cNetNPCMsgs 45 after the network core went away");
             lan_net->send_npc_message(key,0x2d,4,static_cast<std::uint32_t>(node),0,0);
             ++lan_npc_node_messages;};
+        // Mode 9's exit through 001488f0 (g_IsMultiplayer, virtual +88 == 1): cNetNPCMsgs 0x32, len 4 (every peer),
+        // the target's +c or -1 and the two floats' bits, for the NPC of key +c; the same 002d7290 path on either wire.
+        if(lan_net)npc_system.network_follow=[&lan_net](std::uint32_t key,std::int32_t target,float a,float b){
+            if(!lan_net)throw std::runtime_error("001488f0: cNetNPCMsgs 0x32 after the network core went away");
+            lan_net->send_npc_message(key,0x32,4,static_cast<std::uint32_t>(target),std::bit_cast<std::uint32_t>(a),std::bit_cast<std::uint32_t>(b));};
         // The route manager 004ed9b0 (npc_route.hpp, N5a) over the node collection and the GRP: regions
         // (001c0ee0); the controllers link it through NpcAiSystem::routes (MoveToNode, mode 7).
         NpcRegions npc_regions;npc_regions.groups=decode_population_groups(population_bytes,population);

@@ -231,7 +231,11 @@ bool npc_follow_mode(NpcAiComponent& c,const NpcAiMessage& m,NpcAiHost& host){
         }
         if(m.event==1){                                                      // 00154530..00154570
             if(c.speed_priority_64<51)c.speed_priority_64=50;
-            npc_follow(c,std::nullopt,0.0F,0.0F);                            // virtual +fc(0, 0, 0) = 001488f0
+            // virtual +fc(0, 0.0, 0.0) = 001488f0: with g_IsMultiplayer and virtual +88 == 1 it first sends
+            // 002d7290(actor +30, 0x32, 4, -1, 0, 0, 0) (00148908..00148960), then skips the rest for no target.
+            if(host.network_game&&host.controller_88==1)
+                need(host.network_follow,"001488f0's cNetNPCMsgs 0x32 in a network game (NpcAiHost::network_follow)")(-1,0.0F,0.0F);
+            npc_follow(c,std::nullopt,0.0F,0.0F);
             return true;
         }
         return false;

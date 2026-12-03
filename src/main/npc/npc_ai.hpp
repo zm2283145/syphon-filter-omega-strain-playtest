@@ -363,6 +363,11 @@ struct NpcAiSystem {
     // 003c8de0 reads session authority (005721c0) per queued message, not NPC ownership.
     std::function<bool()> network_host;
     std::function<void(std::uint32_t actor_id,std::int32_t node)> network_node_reached;
+    // Mode 9's exit (00154550..00154568) calls the controller's virtual +fc, 001488f0, with (0, 0.0, 0.0); with
+    // g_IsMultiplayer and virtual +88 == 1 it sends 002d7290(actor +30, 0x32, 4, target +c or -1, bits(a), bits(b), 0)
+    // before its null-target skip (00148908..00148960). PORT-ONLY boundary: the play's LanNetCore sends it for the
+    // actor's key (the retail 002d7290 fields, 003c9420 / 003fb020 routing run in the hosted memory).
+    std::function<void(std::uint32_t actor_id,std::int32_t target,float a,float b)> network_follow;
     // 134lt18: 0014bff0's carried body in a network game: the first player slot i (cNetObj_GetPlayer(i), i = 0..3, the
     // client index) whose transport +3478 is this actor (nullopt: none). PORT-ONLY boundary: the play answers.
     std::function<std::optional<std::int32_t>(std::uint32_t actor_id)> network_carrier_slot;
@@ -439,6 +444,8 @@ struct NpcAiHost {
     bool network_game{};
     std::uint8_t controller_88{1};
     std::function<void(std::int32_t node)> network_node_reached;
+    // 001488f0's cNetNPCMsgs 0x32 (NpcAiSystem::network_follow for this actor): target -1 for none.
+    std::function<void(std::int32_t target,float a,float b)> network_follow;
     // 134lt18: 0014bff0's carried body: NpcAiSystem::network_carrier_slot for this actor.
     std::function<std::optional<std::int32_t>()> network_carrier_slot;
     // 132ln5h13: the remote NPC controller 0x004de2a0 (002d6030; npc_remote.hpp) answers 0014bff0's virtual calls
@@ -453,6 +460,8 @@ struct NpcAiHost {
         // !g_IsMultiplayer || IsLocal() false): the yaw is its cNetHuman's rotZ (+3584 +40; 0 without the block).
         float heading_40{};
     };
+    // Also set (speed only) by NpcAiController::host for a remote controller, so the messages it dispatches
+    // (path events, 002d4ff0 -> 00151d30) see its +a4 (npc_virtual_a4); the remote update fills every field.
     std::optional<RemoteVirtuals> remote;
     // N5a (npc_route.hpp): the route manager 004ed9b0 and this actor's
     // request handle (its ID, +f4 translation and the synchronous delivery
@@ -623,6 +632,9 @@ void resume_npc_movement(NpcAiComponent& c,NpcAiHost& host);
 bool dispatch_npc_ai_mode(NpcAiComponent& c,const NpcAiMessage& m,NpcAiHost& host);
 // 00151d30 (component virtual +0c).
 bool dispatch_npc_ai(NpcAiComponent& c,const NpcAiMessage& m,NpcAiHost& host);
+// The controller's virtual +a4: the AI controller's 0014d3b0 (lb +13c), the remote controller's 002d2bd0 (1 while its
+// +d8 speed +200 > 1e-6, 0x358637bd; else 0) when NpcAiHost::remote is set.
+std::int8_t npc_virtual_a4(const NpcAiComponent& c,const NpcAiHost& host);
 // 0016f2d0 (base update): a pending mode change sends AI events 1 then 0 to
 // the component (transport 1), then the +58 script timer.
 void update_npc_ai_base(NpcAiComponent& c,float dt,NpcAiHost& host);

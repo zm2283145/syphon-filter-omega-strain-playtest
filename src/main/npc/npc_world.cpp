@@ -167,6 +167,11 @@ NpcAiHost NpcAiController::host(SoloActorSimulation& actor){
     h.network_game=system_.network_game;h.controller_88=controller_88();
     if(system_.network_node_reached)
         h.network_node_reached=[this](std::int32_t node){system_.network_node_reached(actor_id_,node);};
+    if(system_.network_follow)
+        h.network_follow=[this](std::int32_t target,float a,float b){system_.network_follow(actor_id_,target,a,b);};
+    // The remote controller's virtual +a4 (002d2bd0) reads its live +200 (npc_virtual_a4); the remote update
+    // (002d5160) replaces this with every field it reads.
+    if(remote_){h.remote.emplace();h.remote->speed_200=remote_->speed_200;}
     if(system_.network_carrier_slot)
         h.network_carrier_slot=[this]{return system_.network_carrier_slot(actor_id_);};
     h.unwritten_route_reads=system_.unwritten_route_reads;h.value_free_route_reads=system_.value_free_route_reads;
