@@ -818,6 +818,10 @@ std::uint32_t gobj_team_003cc950(LevelLoadMemory& m, LevelLoadHost& host, std::u
 std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self);
 void npc_active_list_remove_0015ad70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t actor,
                                       std::uint32_t stack = 0x1f00000);
+// POD boxes are inline values; vector destruction owns the buffer, not pointees.
+void path_box_vector_clear_001651f0(LevelLoadMemory&, std::uint32_t self);
+std::uint32_t path_box_vector_destroy_00164850(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                               std::uint32_t mode, std::uint32_t stack = 0x1f00000);
 // 00163c50: recycle matching actor-serial requests, or all requests for a null filter.
 void npc_route_requests_clear_00163c50(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                        std::uint32_t actor, std::uint32_t stack = 0x1f00000);

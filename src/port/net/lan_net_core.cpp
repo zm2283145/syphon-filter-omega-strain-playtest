@@ -6695,6 +6695,8 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x15b800: return m.read(arg(0) + 0x54);
     case 0x2d5ea0: return remote_npc_team_002d5ea0(m, arg(0));
     case 0x163c50: { Frame f(sp_, 0x90); npc_route_requests_clear_00163c50(m, *this, arg(0), arg(1), f.caller); return 0; }
+    case 0x1651f0: path_box_vector_clear_001651f0(m, arg(0)); return 0;
+    case 0x164850: { Frame f(sp_, 0x50); return path_box_vector_destroy_00164850(m, *this, arg(0), arg(1), f.caller); }
     case 0x1642b0: { Frame f(sp_, 0x20); npc_route_request_recycle_001642b0(m, *this, arg(0), arg(1), f.caller); return 0; }
     case 0x16dc60: { Frame f(sp_, 0x60); npc_awareness_clear_0016dc60(m, *this, arg(0), f.caller); return 0; }
     case 0x16dfd0: { Frame f(sp_, 0x30); return npc_awareness_destroy_0016dfd0(m, *this, arg(0), arg(1)); }
@@ -8379,6 +8381,7 @@ std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address,
                                       std::uint32_t sp) {
     if (address == 0x3d84f0 || address == 0x3d8740 || address == 0x3caa50 ||
         address == 0x163c50 || address == 0x1642b0 || address == 0x164150 || address == 0x160e60 ||
+        address == 0x164850 ||
         address == 0x15ad70 || address == 0x138da0 || address == 0x15b860 ||
         address == 0x158b10 || address == 0x158980 || address == 0x158b40 || address == 0x15bd60 ||
         address == 0x1589d0 || address == 0x158a80 || address == 0x100440 || address == 0x15bd40 ||

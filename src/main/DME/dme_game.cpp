@@ -3921,6 +3921,30 @@ std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self) {
     return 4;
 }
 
+void path_box_vector_clear_001651f0(LevelLoadMemory& m, std::uint32_t self) {
+    w32(m, self + 4, 0);
+}
+
+std::uint32_t path_box_vector_destroy_00164850(LevelLoadMemory& m, LevelLoadHost& host,
+                                               std::uint32_t self, std::uint32_t mode, std::uint32_t stack) {
+    if (self) {
+        const auto sp = stack - 0x50;
+        host.call_framed(m, 0x1651f0, {self}, sp);
+        if (const auto buffer = r32(m, self + 8)) {
+            heap_enter(m, host);
+            try {
+                host.call_framed(m, 0x36b130, {0, buffer, 0x49c240, 0x64}, sp);
+            } catch (...) {
+                heap_leave(m, host);
+                throw;
+            }
+            heap_leave(m, host);
+        }
+        if (static_cast<std::int16_t>(mode) > 0) host.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+
 void npc_route_request_recycle_001642b0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                         std::uint32_t request, std::uint32_t stack) {
     const auto sp = stack - 0x20;
