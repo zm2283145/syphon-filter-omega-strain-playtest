@@ -4,7 +4,9 @@
 // the actor's retained motion (+326c, the CoreMotions node), then enables
 // priority action 3 so +320c becomes 3. The turn motion carries embedded
 // message code 0 to the actor; its finish or cancel (actions 4/5, receiver
-// 001a7f40) clears action 3 again.
+// 001a7f40) clears action 3 again. When the turn name does not resolve, the
+// retained motion replaces instead and carries the event in its second
+// embedded message (record +0x5c), whose action 4 is the crossfade crossing.
 #include "actor_animation_receiver.hpp"
 #include "actor_motion.hpp"
 #include <functional>

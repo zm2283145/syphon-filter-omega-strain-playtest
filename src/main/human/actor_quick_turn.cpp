@@ -29,11 +29,14 @@ ActorQuickTurnResult handle_actor_quick_turn(ActorAnimationReceiverState& action
         host.install(q,MotionInstallMode::replace);
     }
     // The retained motion follows: queued after the turn, or installed in its
-    // place (carrying the completion message) when the name did not resolve.
+    // place when the name did not resolve. Then 001aaf98 passes the completion
+    // message as t2, the record's second embedded message (+0x5c, slot 1; t1 is
+    // the empty 0018a300 at sp+8a0), so action 3 ends when the crossfade is
+    // crossed (slot 1, action 4) rather than when the retained motion completes.
     const auto retained=host.retained();
     if(!retained.node)throw std::runtime_error("Actor retained motion +326c is unresolved");
     auto q=request(retained,result.turn_installed?return_transition:turn_transition);
-    if(!result.turn_installed)q.messages[0]=completion;
+    if(!result.turn_installed)q.messages[1]=completion;
     host.install(q,result.turn_installed?MotionInstallMode::queue:MotionInstallMode::replace);
     set_actor_action(actions,3,true);
     result.handled=true;

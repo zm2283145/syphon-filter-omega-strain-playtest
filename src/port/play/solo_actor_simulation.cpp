@@ -590,6 +590,7 @@ struct SoloActorSimulation::Impl {
     ActorLadderBodyHost ladder_body_host(const ActorAnimationHost& ah);
     void request_ladder_exit(std::int32_t action);
     void cancel_ladder();
+    ActorQuickTurnResult deliver_quick_turn();
     SoloActorTeleportResult teleport(ActorTeleportMode mode,const ActorTeleportMatrix& matrix);
     void deliver_ladder_exit(const ActorLadderExitMessage& m);
     // Runs f with jp as the live physical view (see receive_motion_effect).
@@ -2229,6 +2230,16 @@ void SoloActorSimulation::Impl::deliver_basic_message(const QueuedMessage& m){
         deliver_carry_drop(m.code);
     }else if(m.code==8){                               // 001aa468
         deliver_roll();
+    }else if(m.code==0x0e){                            // 001aac10 (the quick turn; a peer's 00249e60 broadcast)
+        // No +14 / +58 test: a remote human plays the turn as the sender's
+        // actor did. Ignored unless +320c is 0 (inside handle_actor_quick_turn).
+        const auto r=deliver_quick_turn();
+        if(current&&r.handled)current->ledge_motions.push_back(r.motion);
+    }else if(m.code==0x24){                            // 001ab9a0 (a peer's 004737bc ladder get-off broadcast)
+        cancel_ladder();                               // no-op unless +3210 bit 16 is set
+    }else if(static_cast<std::uint32_t>(m.code)>=0x47||m.code==0x05||m.code==0x12||m.code==0x18||m.code==0x19){
+        // 001a92a0: sltiu 0x47 and the jump table 0049e680 send these to the
+        // default 001ad6c8, which returns 0 with no other effect.
     }else throw std::runtime_error("Solo actor: queued actor action "+std::to_string(m.code)+" is not hosted (001a92a0)");
 }
 // 00176660 (table 0049cb10) on the pending priority set (+0x40/+0x44): each
@@ -2453,6 +2464,15 @@ void SoloActorSimulation::Impl::request_ladder_exit(std::int32_t action){
         cancel_ladder();
     };
     request_actor_ladder_exit(actions,exit_fields,&*view,action,eh);
+}
+// 001aac10 (action 14): the quick turn on this actor's model.
+ActorQuickTurnResult SoloActorSimulation::Impl::deliver_quick_turn(){
+    if(mode()==0&&!model)throw std::runtime_error("Solo actor: the quick turn (001aac10) needs an animation model");
+    ActorQuickTurnHost host;
+    host.resolve=[this](std::string_view name){return model->resolve_motion(name);};
+    host.retained=[this]{return model->retained_motion();};
+    host.install=[this](const MotionRequest& r,MotionInstallMode m){model->install_motion(r,m);};
+    return handle_actor_quick_turn(actions,words.current_3204,handle,host);
 }
 // 001ab9a0 (action 0x24).
 void SoloActorSimulation::Impl::cancel_ladder(){
@@ -3066,11 +3086,7 @@ void SoloActorSimulation::Impl::logic(const SoloActorFrameInput& input){
             result.quick_turn=update_player_quick_turn(quick_turn,turn);
             if(result.quick_turn){
                 // 003c9420 delivers action 14 immediately (001a92a0 -> 001aac10).
-                ActorQuickTurnHost host;
-                host.resolve=[this](std::string_view name){return model->resolve_motion(name);};
-                host.retained=[this]{return model->retained_motion();};
-                host.install=[this](const MotionRequest& r,MotionInstallMode m){model->install_motion(r,m);};
-                const auto handled=handle_actor_quick_turn(actions,words.current_3204,handle,host);
+                const auto handled=deliver_quick_turn();
                 if(handled.handled)result.quick_turn_motion=handled.motion;
             }
             PlayerMoveCommand command;
