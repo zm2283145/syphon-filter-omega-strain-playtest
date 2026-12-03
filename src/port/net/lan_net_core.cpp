@@ -456,6 +456,7 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     }
     m.write(0x4d9380 + 0x9c, 4, 0x15b850);   // the AI's apply_message: nothing
     m.write(0x4de2a0 + 0x9c, 4, 0x2d29c0);   // the cNetNPC's: 002d29c0
+    m.write(0x4de2a0 + 0x68, 4, 0x2d5ea0);
     // 134lt11: the cNetCopyMsg vtable 0x004de110 (+8 the destructor 002c5460, +0xc the clone 002c54c0, +0x10 the
     // serialiser 002c5c80; .data).
     m.write(0x4de110 + 0x8, 4, 0x2c5460);
@@ -6678,6 +6679,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x16f5b0: { Frame f(sp_, 0x40); return construct_ai_base(m, *this, arg(0), arg(1)); }
     case 0x16f490: ai_set_team_0016f490(m, arg(0), arg(1)); return 0;
     case 0x15b800: return m.read(arg(0) + 0x54);
+    case 0x2d5ea0: return remote_npc_team_002d5ea0(m, arg(0));
     case 0x3cc950: { Frame f(sp_, 0x10); return gobj_team_003cc950(m, *this, arg(0)); }
     case 0x2d7c80: { Frame f(sp_, 0x30); return remote_controller_team_002d7c80(m, *this, arg(0)); }
     case 0x2d8570: { Frame f(sp_, 0x30); return remote_controller_destroy_002d8570(m, *this, arg(0), arg(1)); }

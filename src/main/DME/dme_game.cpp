@@ -3804,6 +3804,12 @@ std::uint32_t gobj_team_003cc950(LevelLoadMemory& m, LevelLoadHost& host, std::u
     return controller ? host.call(m, r32(m, r32(m, controller) + 0x68), {controller}) : 0xffffffffU;
 }
 
+std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self) {
+    if (const auto owner = r32(m, self + 0x30))
+        if (const auto link = r32(m, owner + 0x3584)) return sext16(r16(m, link + 0x30));
+    return 4;
+}
+
 std::uint32_t remote_controller_team_002d7c80(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self) {
     const auto network = r8(m, dme::kNetworkGame);
     const auto owner = r32(m, self + 0x30);
