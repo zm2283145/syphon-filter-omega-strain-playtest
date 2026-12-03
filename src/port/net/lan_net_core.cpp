@@ -398,6 +398,18 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
                            std::array<std::uint32_t,4>{0x4db620,0x21d990,0x222530,0x21d420}}) {
         m.write(row[0]+8,4,row[1]);m.write(row[0]+12,4,row[2]);m.write(row[0]+16,4,row[3]);
     }
+    for (const auto& row : {std::array<std::uint32_t,5>{0x4dcc30,0x188070,0x2708c0,0x26f360,0x26ed40},
+                           std::array<std::uint32_t,5>{0x4dcc50,0x252610,0x2709d0,0x26f570,0x26ed80},
+                           std::array<std::uint32_t,5>{0x4dcc70,0x1a0780,0x270ae0,0x26f7a0,0x26ee00},
+                           std::array<std::uint32_t,5>{0x4dcc90,0x16dab0,0x270c00,0x26f9e0,0x26ef20},
+                           std::array<std::uint32_t,5>{0x4dccb0,0x152b10,0x270d20,0x26fc80,0x26ef60},
+                           std::array<std::uint32_t,5>{0x4dccd0,0x152b80,0x270e40,0x26ff60,0x26efa0},
+                           std::array<std::uint32_t,5>{0x4dccf0,0x14f910,0x270f60,0x270180,0x26f090},
+                           std::array<std::uint32_t,5>{0x4dcd10,0x16f160,0x271070,0x270330,0x26f0c0},
+                           std::array<std::uint32_t,5>{0x4dcd30,0x16f260,0x271170,0x270500,0x26f100}}) {
+        for(unsigned offset:{0U,4U,0x18U,0x1cU})m.write(row[0]+offset,4,0);
+        for(unsigned slot=1;slot<5;++slot)m.write(row[0]+4+slot*4,4,row[slot]);
+    }
     // 134x3c: nMSGGAME::cGeneratorDataMessage's vtable 0x004db5e0 (Generator_2.c D_004DB5E0: +8 the destructor
     // 0021c940, +0xc the clone 0021c830, +0x10 the serialiser 0021d110; .data).
     m.write(0x4db5e0 + 0x8, 4, 0x21c940);
@@ -7125,6 +7137,13 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x270e40: case 0x270f60: case 0x271070: case 0x271170: {
         Frame f(sp_,0x40);return ai_notice_clone(m,*this,address,arg(0));
     }
+    case 0x188070: case 0x252610: case 0x1a0780: case 0x16dab0: case 0x152b10: case 0x152b80:
+    case 0x14f910: case 0x16f160: case 0x16f260: case 0x152bf0: case 0x16ce80: {
+        Frame f(sp_,0x30);return ai_notice_destroy(m,*this,address,arg(0),arg(1));
+    }
+    case 0x26ed40: case 0x26ed80: case 0x26ee00: case 0x26ef20: case 0x26ef60: case 0x26efa0:
+    case 0x26f090: case 0x26f0c0: case 0x26f100: case 0x26efd0: case 0x26f010:
+        return ai_notice_class_id(m,address);
     case 0x1606c0: return net_path_message_destroy_001606c0(m,*this,arg(0),arg(1));
     case 0x3c8c60: return message_base_value_003c8c60(m);
     case 0x15c060: return human_script_projection_0015c060(m, arg(0));
@@ -8352,7 +8371,11 @@ std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address,
         address == 0x15ad70 || address == 0x138da0 ||
         address == 0x2708c0 || address == 0x2709d0 || address == 0x270ae0 ||
         address == 0x270c00 || address == 0x270d20 || address == 0x270e40 ||
-        address == 0x270f60 || address == 0x271070 || address == 0x271170) {
+        address == 0x270f60 || address == 0x271070 || address == 0x271170 ||
+        address == 0x188070 || address == 0x252610 || address == 0x1a0780 ||
+        address == 0x16dab0 || address == 0x152b10 || address == 0x152b80 ||
+        address == 0x14f910 || address == 0x16f160 || address == 0x16f260 ||
+        address == 0x152bf0 || address == 0x16ce80) {
         Frame restore(sp_,0);sp_=sp;
         return call(m,address,list);
     }

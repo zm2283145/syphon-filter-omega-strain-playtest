@@ -6723,9 +6723,10 @@ void copy_message_base_members(LevelLoadMemory& m, std::uint32_t copy, std::uint
 }
 
 std::uint32_t generator_message_destroy(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag,
-                                        std::uint32_t vtable) {
+                                        std::uint32_t vtable, std::uint32_t parent = 0) {
     if (!msg) return msg;
     w32(m, msg, vtable);
+    if(parent)w32(m,msg,parent);
     host.call(m, 0x3c9d60, {msg, 0});
     if (static_cast<std::int16_t>(flag & 0xffffU) > 0) host.call(m, 0x100740, {msg, 0});  // $a1 still 003c9d60's 0
     return msg;
@@ -6798,6 +6799,39 @@ std::uint32_t ai_notice_clone(LevelLoadMemory& m, LevelLoadHost& host, std::uint
         else if(shape->payload==8)w32(m,copy+0x28,r32(m,msg+0x28));
     }
     return copy;
+}
+
+std::uint32_t ai_notice_destroy(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t entry,
+                                std::uint32_t msg, std::uint32_t flag) {
+    struct Shape { std::uint32_t entry, vtable, parent; };
+    constexpr Shape shapes[]{
+        {0x188070,0x4dcc30,0x4dcd70},{0x252610,0x4dcc50,0x4dcd70},
+        {0x1a0780,0x4dcc70,0x4dcd70},{0x16dab0,0x4dcc90,0x4dcd70},
+        {0x152b10,0x4dccb0,0x4dcd50},{0x152b80,0x4dccd0,0x4dcd50},
+        {0x14f910,0x4dccf0,0},{0x16f160,0x4dcd10,0},{0x16f260,0x4dcd30,0x4dcd70},
+        {0x152bf0,0x4dcd50,0},{0x16ce80,0x4dcd70,0},
+    };
+    const auto shape=std::find_if(std::begin(shapes),std::end(shapes),
+                                  [entry](const Shape& item){return item.entry==entry;});
+    if(shape==std::end(shapes))throw std::invalid_argument("Unknown native AI notice destructor");
+    return generator_message_destroy(m,host,msg,flag,shape->vtable,shape->parent);
+}
+
+std::uint32_t ai_notice_class_id(const LevelLoadMemory& m, std::uint32_t entry) {
+    switch(entry) {
+    case 0x26ed40:return r32(m,0x4ff250);
+    case 0x26ed80:return r32(m,0x4ff240);
+    case 0x26ee00:return r32(m,0x4ff220);
+    case 0x26ef20:return r32(m,0x4ff1d0);
+    case 0x26ef60:return r32(m,0x4ff1c0);
+    case 0x26efa0:return r32(m,0x4ff1b0);
+    case 0x26f090:return r32(m,0x4ff148);
+    case 0x26f0c0:return r32(m,0x4ff138);
+    case 0x26f100:return r32(m,0x4ff128);
+    case 0x26efd0:return r32(m,0x4ff198);
+    case 0x26f010:return r32(m,0x4ff178);
+    default:throw std::invalid_argument("Unknown native AI notice class-ID getter");
+    }
 }
 
 std::uint32_t disable_message_destroy_0016fc70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag) {

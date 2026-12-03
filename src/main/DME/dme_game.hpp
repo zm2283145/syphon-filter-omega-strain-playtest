@@ -1150,6 +1150,10 @@ void queued_message_release(LevelLoadMemory& m, LevelLoadHost& host, std::uint32
 std::uint32_t message_destroy_003c9d60(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t msg, std::uint32_t flag);
 // Nine AI notification clones, 002708c0..00271170; borrowed payload pointers remain shallow.
 std::uint32_t ai_notice_clone(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t entry, std::uint32_t msg);
+// Nine derived notices and their two abstract payload bases; destruction never owns payload pointers.
+std::uint32_t ai_notice_destroy(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t entry,
+                                std::uint32_t msg, std::uint32_t flag);
+std::uint32_t ai_notice_class_id(const LevelLoadMemory& m, std::uint32_t entry);
 // 00429cb0(delay): the latency average (0x005723e8 count, 0x005723e0 total seconds, 0x005723d8 mean) for 0..999 ms.
 void net_latency_00429cb0(LevelLoadMemory& m, std::uint32_t delay);
 // 003c9db0(msg, type, buf): the received message base: +0xc = buf word >> 2 (the sender's clock), +0x18 = its
