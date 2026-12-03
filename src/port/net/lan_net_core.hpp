@@ -104,6 +104,7 @@ public:
     std::uint32_t call_framed(LevelLoadMemory& memory, std::uint32_t address, std::initializer_list<std::uint32_t> args,
                               std::uint32_t sp) override;
     std::uint32_t game_heap_frees() const { return game_frees_; }
+    std::size_t game_heap_live_blocks() const { return game_live_.size(); }
 
     // 001693f0's network sequence, in the order of run_level_load_wrapper (level_load_state.cpp, the "level load
     // state" goldens): 0042a770, 0016a970, 001350e0(0x004ffb50), 0042a1b0, 0042b0c0, then 0016a970 on a host (or
@@ -2053,7 +2054,10 @@ private:
     // The remote humans (0x35a0 bytes, 002c6b70) come from it too (132ln5f). 132ln5h8: a first-fit heap whose
     // freed blocks are reused (merged with free neighbours), as the original heap's are; the bump arena of
     // 132ln5f filled after about 7000 in-level frames (the per-frame message blocks 0036b130 frees).
-    static constexpr std::uint32_t kGameHeapBase = 0x1d00000, kGameHeapEnd = 0x1d20000;
+    // Stage 1 of the startup/teardown migration (owner decision 2026-12-03): the original pool-0 size 0x1a55680
+    // (0036b630: [0x0059a980, 0x01ff0000)) at a PORT-ONLY address above every fixed port region (NPC hotbox blocks end
+    // 0x2500000); the image is sparse, so the size costs nothing until touched.
+    static constexpr std::uint32_t kGameHeapBase = 0x3000000, kGameHeapEnd = 0x3000000 + 0x1a55680;
     std::uint32_t game_heap_ = kGameHeapBase;
     std::uint32_t game_frees_ = 0;
     std::map<std::uint32_t, std::uint32_t> game_live_, game_free_;   // block -> size (16-byte multiples)

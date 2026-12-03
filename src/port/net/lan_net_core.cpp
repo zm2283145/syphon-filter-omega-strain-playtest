@@ -115,6 +115,7 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4d96c0 + 8, 4, 0x15d170);
     m.write(0x4d90a0 + 8, 4, 0x135ad0);
     m.write(0x4d9100 + 8, 4, 0x1384e0);
+    m.write(0x4da2f0 + 8, 4, 0x134e00);  // ELF word 004da2f8: cLosRequest provider vtable +8 (00134e00)
     m.write(0x4df640 + 8, 4, 0x36e600);
     m.write(0x4df640 + 0x4c, 4, 0x36f210);
     m.write(0x4df640 + 0x54, 4, 0x36f110);
@@ -6743,7 +6744,9 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     // Static collision resources (00136200 / 001360d0 / 00135020) and the LOS provider's vtable +8 (00134e00).
     case 0x136200: { Frame f(sp_, 0x40); los_request_init_statics_00136200(m, *this, arg(0), f.caller); return 0; }
     case 0x136540: { Frame f(sp_, 0x40); return los_provider_base_construct_00136540(m, *this, arg(0), arg(1), f.caller); }
-    case 0x1365c0: case 0x1361e0: return object_vector_construct_001c29f0(m, arg(0));
+    case 0x1365c0: case 0x1361e0:
+    case 0x1365e0: case 0x1366f0:  // the same three-word zero leaf (ASM; migration_stage1_20261203 controls)
+        return object_vector_construct_001c29f0(m, arg(0));
     case 0x1365b0: return call(m, 0x1396d0, {arg(0), arg(1)});  // tail jump
     case 0x1364b0: { Frame f(sp_, 0x10); return los_region_tracker_construct_001364b0(m, arg(0), f.caller); }
     case 0x1360d0: { Frame f(sp_, 0x40); collision_box_init_statics_001360d0(m, *this, arg(0), f.caller); return 0; }
