@@ -792,6 +792,10 @@ std::uint32_t ai_base_destroy_0016f550(LevelLoadMemory& m, LevelLoadHost& host,
 void ai_set_team_0016f490(LevelLoadMemory& m, std::uint32_t self, std::uint32_t team);
 std::uint32_t gobj_team_003cc950(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
 std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self);
+void npc_awareness_clear_0016dc60(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                  std::uint32_t stack = 0x1f00000);
+std::uint32_t npc_awareness_destroy_0016dfd0(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t self, std::uint32_t mode);
 std::uint32_t npc_path_construct_00161840(LevelLoadMemory& m, std::uint32_t self, std::uint32_t owner,
                                           std::uint32_t capacity, std::uint32_t hold);
 std::uint32_t npc_route_destroy_00161720(LevelLoadMemory& m, LevelLoadHost& host,

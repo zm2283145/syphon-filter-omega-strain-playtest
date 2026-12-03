@@ -3810,6 +3810,41 @@ std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self) {
     return 4;
 }
 
+void npc_awareness_clear_0016dc60(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                  std::uint32_t stack) {
+    const auto sp = stack - 0x60, list = self + 0x30;
+    host.call(m, 0x16bba0, {sp + 0x40, list});
+    host.call(m, 0x16bb90, {sp + 0x58, sp + 0x40});
+    auto node = r32(m, sp + 0x58);
+    for (;;) {
+        host.call(m, 0x16bb80, {sp + 0x3c, list});
+        host.call(m, 0x16bb90, {sp + 0x54, sp + 0x3c});
+        if (node == r32(m, sp + 0x54)) break;
+        const auto value = r32(m, node + 8);
+        heap_enter(m, host);
+        try {
+            host.call(m, 0x36b130, {0, value, 0x49c650, 0x235});
+        } catch (...) {
+            heap_leave(m, host);
+            throw;
+        }
+        heap_leave(m, host);
+        node = r32(m, node + 4);
+    }
+    w32(m, sp + 0x44, list + 4);
+    w32(m, sp + 0x48, r32(m, list + 8));
+    host.call(m, 0x138c60, {sp + 0x4c, list, sp + 0x48, sp + 0x44});
+}
+
+std::uint32_t npc_awareness_destroy_0016dfd0(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t self, std::uint32_t mode) {
+    if (!self) return 0;
+    host.call(m, 0x16dc60, {self});
+    if (const auto list = self + 0x30) host.call(m, 0x16e040, {list, 0});
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
+    return self;
+}
+
 std::uint32_t npc_path_construct_00161840(LevelLoadMemory& m, std::uint32_t self, std::uint32_t owner,
                                           std::uint32_t capacity, std::uint32_t hold) {
     w32(m, self + 0x4c, hold);

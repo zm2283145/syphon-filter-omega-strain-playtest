@@ -6681,6 +6681,11 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x16f490: ai_set_team_0016f490(m, arg(0), arg(1)); return 0;
     case 0x15b800: return m.read(arg(0) + 0x54);
     case 0x2d5ea0: return remote_npc_team_002d5ea0(m, arg(0));
+    case 0x16dc60: { Frame f(sp_, 0x60); npc_awareness_clear_0016dc60(m, *this, arg(0), f.caller); return 0; }
+    case 0x16dfd0: { Frame f(sp_, 0x30); return npc_awareness_destroy_0016dfd0(m, *this, arg(0), arg(1)); }
+    case 0x16bb80: m.write(arg(0), 4, arg(1) + 4); return 0;
+    case 0x16bb90: m.write(arg(0), 4, m.read(arg(1))); return arg(0);
+    case 0x16bba0: m.write(arg(0), 4, m.read(arg(1) + 8)); return 0;
     case 0x161840: return npc_path_construct_00161840(m, arg(0), arg(1), arg(2), arg(3));
     case 0x161720: { Frame f(sp_, 0x50); return npc_route_destroy_00161720(m, *this, arg(0), arg(1)); }
     case 0x161680: { Frame f(sp_, 0x50); return npc_path_destroy_00161680(m, *this, arg(0), arg(1), f.caller); }
@@ -6692,6 +6697,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x139060: return pointer_list_temporary_node_00139060(arg(0));
     case 0x139070: return pointer_list_construct_00139070(m, arg(0));
     case 0x135c90: { Frame f(sp_, 0x40); return pointer_list_destroy_00135c90(m, *this, arg(0), arg(1), f.caller); }
+    case 0x16e040:
     case 0x3ea2e0: { Frame f(sp_, 0x30); return callback_list_destroy_003ea2e0(m, *this, arg(0), arg(1), f.caller); }
     case 0x4d6880: { Frame f(sp_, 0x10); callback_static_init_004d6880(m, *this, f.caller); return 0; }
     case 0x3cb230: {
