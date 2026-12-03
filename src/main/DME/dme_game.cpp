@@ -2313,6 +2313,22 @@ void callback_list_push_back_003ea2b0(LevelLoadMemory& m, LevelLoadHost& h, std:
 }
 
 namespace {
+void erase_pointer_list_node(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t list, std::uint32_t node) {
+    w32(m, r32(m, node) + 4, r32(m, node + 4));
+    w32(m, r32(m, node + 4), r32(m, node));
+    if (node) {
+        heap_enter(m, h);
+        try {
+            h.call(m, 0x36b130, {0, node, 0x49ae80, 0x64});
+        } catch (...) {
+            heap_leave(m, h);
+            throw;
+        }
+        heap_leave(m, h);
+    }
+    w32(m, list, r32(m, list) - 1U);
+}
+
 void erase_pointer_list_nodes(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t out,
                               std::uint32_t list, std::uint32_t first, std::uint32_t last,
                               std::uint32_t file) {
@@ -2339,6 +2355,14 @@ void erase_pointer_list_nodes(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_
     }
     w32(m, out, r32(m, last));
 }
+}
+
+void pointer_list_erase_one_00138da0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t out,
+                                     std::uint32_t list, std::uint32_t position) {
+    const auto node = r32(m, position);
+    w32(m, position, r32(m, node + 4));
+    erase_pointer_list_node(m, h, list, node);
+    w32(m, out, r32(m, position));
 }
 
 void callback_list_erase_00138c60(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t out,
@@ -3840,6 +3864,42 @@ void npc_route_request_recycle_001642b0(LevelLoadMemory& m, LevelLoadHost& host,
     host.call_framed(m, 0x164150, {self + 0x2c, sp + 0x1c}, sp);
 }
 
+void npc_active_list_remove_0015ad70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t actor,
+                                      std::uint32_t stack) {
+    constexpr std::uint32_t list = 0x4ea190;
+    if (!r32(m, list + 8)) throw std::runtime_error("0015ad70: unconstructed NPC active list");
+    const auto sp = stack - 0x60;
+    host.call_framed(m, 0x13b180, {sp + 0x40, list}, sp);
+    host.call_framed(m, 0x14abc0, {sp + 0x50, sp + 0x40}, sp);
+    w32(m, sp + 0x5c, r32(m, sp + 0x50));
+    for (;;) {
+        host.call_framed(m, 0x14ab80, {sp + 0x34, list}, sp);
+        host.call_framed(m, 0x14ab70, {sp + 0x54, sp + 0x34}, sp);
+        const auto node = r32(m, sp + 0x5c);
+        if (node == r32(m, sp + 0x54)) break;
+        const auto handle = r32(m, node + 8), owner = r32(m, handle);
+        const auto resolved = owner && r32(m, owner + 0xc) != r32(m, handle + 4) ? 0U : owner;
+        if (resolved == actor) {
+            heap_enter(m, host);
+            try {
+                host.call_framed(m, 0x36b130, {0, handle, 0x49b670, 0x128}, sp);
+            } catch (...) {
+                heap_leave(m, host);
+                throw;
+            }
+            heap_leave(m, host);
+            host.call_framed(m, 0x15af40, {sp + 0x44, sp + 0x5c}, sp);
+            host.call_framed(m, 0x15af30, {sp + 0x38, sp + 0x44}, sp);
+            host.call_framed(m, 0x138da0, {sp + 0x3c, list, sp + 0x38}, sp);
+            host.call_framed(m, 0x14abc0, {sp + 0x48, sp + 0x3c}, sp);
+            w32(m, sp + 0x58, r32(m, sp + 0x48));
+            w32(m, sp + 0x5c, r32(m, sp + 0x58));
+        } else {
+            w32(m, sp + 0x5c, r32(m, node + 4));
+        }
+    }
+}
+
 void npc_route_requests_clear_00163c50(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                        std::uint32_t actor, std::uint32_t stack) {
     if (!r32(m, self + 0x28))
@@ -4303,10 +4363,7 @@ void geninfo_list_push(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t li
 }
 // 00138da0: erase one node (freed, 0x0049ae80 line 0x64, when nonzero).
 void geninfo_list_erase(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t list, std::uint32_t node) {
-    w32(m, r32(m, node) + 4, r32(m, node + 4));
-    w32(m, r32(m, node + 4), r32(m, node));
-    if (node) heap_free(m, host, node, 0x49ae80, 0x64);
-    w32(m, list, r32(m, list) - 1);
+    erase_pointer_list_node(m, host, list, node);
 }
 // 00138c60(out, list, &first, &last): unlink [first, last), then free each node (when nonzero), count - 1 each.
 void geninfo_list_erase_range(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t list, std::uint32_t first,

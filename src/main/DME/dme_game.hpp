@@ -600,6 +600,8 @@ void callback_list_push_back_003ea2b0(LevelLoadMemory&, LevelLoadHost&, std::uin
                                      std::uint32_t stack = 0x1f00000);
 void callback_list_erase_00138c60(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,
                                  std::uint32_t, std::uint32_t);
+void pointer_list_erase_one_00138da0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,
+                                     std::uint32_t);
 void callback_list_remove_00138ab0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,
                                   std::uint32_t stack = 0x1f00000);
 void callback_enqueue_003ea1d0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t stack = 0x1f00000);
@@ -797,6 +799,8 @@ std::uint32_t ai_base_destroy_0016f550(LevelLoadMemory& m, LevelLoadHost& host,
 void ai_set_team_0016f490(LevelLoadMemory& m, std::uint32_t self, std::uint32_t team);
 std::uint32_t gobj_team_003cc950(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
 std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self);
+void npc_active_list_remove_0015ad70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t actor,
+                                      std::uint32_t stack = 0x1f00000);
 // 00163c50: recycle matching actor-serial requests, or all requests for a null filter.
 void npc_route_requests_clear_00163c50(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
                                        std::uint32_t actor, std::uint32_t stack = 0x1f00000);
