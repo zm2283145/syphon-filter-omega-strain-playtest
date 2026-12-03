@@ -6732,6 +6732,14 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x135c90: { Frame f(sp_, 0x40); return pointer_list_destroy_00135c90(m, *this, arg(0), arg(1), f.caller); }
     case 0x15d170: { Frame f(sp_, 0x30); return path_system_destroy_0015d170(m, *this, arg(0), arg(1), f.caller); }
     case 0x135ad0: { Frame f(sp_, 0x30); return los_manager_destroy_00135ad0(m, *this, arg(0), arg(1), f.caller); }
+    case 0x135e70: { Frame f(sp_, 0x120); return los_manager_construct_00135e70(m, *this, arg(0), arg(1), f.caller); }
+    case 0x136020: { Frame f(sp_, 0x20); return los_request_vector_construct_00136020(m, *this, arg(0), arg(1), arg(2), f.caller); }
+    case 0x136060: return los_result_construct_00136060(m, arg(0));
+    case 0x136080: return los_zero_vector_00136080(m);
+    case 0x139bd0: { Frame f(sp_, 0x80); los_request_vector_init_00139bd0(m, *this, arg(0), arg(1), arg(2), f.caller); return 0; }
+    case 0x139bc0: return arg(1);
+    case 0x139d30: { Frame f(sp_, 0x40); return los_request_construct_00139d30(m, *this, arg(0), arg(1), f.caller); }
+    case 0x139b00: { Frame f(sp_, 0x30); return los_collision_face_construct_00139b00(m, *this, arg(0), arg(1), f.caller); }
     case 0x1384e0: { Frame f(sp_, 0x30); return los_system_destroy_001384e0(m, *this, arg(0), arg(1), f.caller); }
     case 0x135f50: { Frame f(sp_, 0x30); return los_list_destroy_00135f50(m, *this, arg(0), arg(1), f.caller); }
     case 0x135fb0: { Frame f(sp_, 0x30); return los_vector_destroy_00135fb0(m, *this, arg(0), arg(1), f.caller); }
@@ -8152,6 +8160,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x148cd0: { Frame f(sp_); npc_restore_00148cd0(arg(0), arg(1)); return 0; }   // 134lt17
     case 0x2c5460: { Frame f(sp_); return copy_message_destroy_002c5460(m, *this, arg(0), arg(1)); }
     case 0x2c54c0: { Frame f(sp_); return copy_message_clone_002c54c0(m, *this, arg(0)); }
+    case 0x1325e0: case 0x139ba0: case 0x139bb0:
     case 0x132020: return transfer_vector_copy_00132020(m, arg(0), arg(1));
     case 0x2c5a70: return transfer_state_copy_002c5a70(m, arg(0), arg(1));
     case 0x2c5a80: return transfer_regions_copy_002c5a80(m, arg(0), arg(1));
@@ -8407,6 +8416,10 @@ std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address,
         address == 0x135ad0 || address == 0x1384e0 || address == 0x135b90 ||
         address == 0x135f50 || address == 0x135fb0 || address == 0x13a130 ||
         address == 0x13a1b0 || address == 0x13b430 ||
+        address == 0x135e70 || address == 0x136020 || address == 0x136060 ||
+        address == 0x136080 || address == 0x139bd0 || address == 0x139bc0 ||
+        address == 0x139d30 || address == 0x139b00 || address == 0x139bb0 ||
+        address == 0x139ba0 || address == 0x1325e0 ||
         address == 0x15ad70 || address == 0x138da0 || address == 0x15b860 ||
         address == 0x158b10 || address == 0x158980 || address == 0x158b40 || address == 0x15bd60 ||
         address == 0x1589d0 || address == 0x158a80 || address == 0x100440 || address == 0x15bd40 ||

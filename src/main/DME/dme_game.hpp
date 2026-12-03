@@ -827,6 +827,22 @@ std::uint32_t gobj_team_003cc950(LevelLoadMemory& m, LevelLoadHost& host, std::u
 std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self);
 void npc_active_list_remove_0015ad70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t actor,
                                       std::uint32_t stack = 0x1f00000);
+std::uint32_t los_zero_vector_00136080(LevelLoadMemory&);
+std::uint32_t los_result_construct_00136060(LevelLoadMemory&, std::uint32_t self);
+std::uint32_t los_collision_face_construct_00139b00(LevelLoadMemory&, LevelLoadHost&,
+                                                    std::uint32_t self, std::uint32_t source,
+                                                    std::uint32_t stack = 0x1f00000);
+std::uint32_t los_request_construct_00139d30(LevelLoadMemory&, LevelLoadHost&,
+                                             std::uint32_t self, std::uint32_t source,
+                                             std::uint32_t stack = 0x1f00000);
+void los_request_vector_init_00139bd0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                      std::uint32_t count, std::uint32_t value,
+                                      std::uint32_t stack = 0x1f00000);
+std::uint32_t los_request_vector_construct_00136020(LevelLoadMemory&, LevelLoadHost&,
+                                                    std::uint32_t self, std::uint32_t count,
+                                                    std::uint32_t value, std::uint32_t stack = 0x1f00000);
+std::uint32_t los_manager_construct_00135e70(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                             std::uint32_t count, std::uint32_t stack = 0x1f00000);
 void los_request_vector_clear_0013b430(LevelLoadMemory& m, std::uint32_t self);
 void los_request_release_0013a1b0(LevelLoadMemory& m, LevelLoadHost& host,
                                   std::uint32_t allocation, std::uint32_t pool, std::uint32_t destroy,

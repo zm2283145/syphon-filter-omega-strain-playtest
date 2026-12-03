@@ -3970,6 +3970,118 @@ std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self) {
     return 4;
 }
 
+std::uint32_t los_zero_vector_00136080(LevelLoadMemory& m) {
+    zero_vector_once(m);
+    return 0x4e1d90;
+}
+
+std::uint32_t los_result_construct_00136060(LevelLoadMemory& m, std::uint32_t self) {
+    w8(m, self + 0x60, 0);
+    w8(m, self + 0x62, 0);
+    w32(m, self + 0x80, 0);
+    w32(m, self + 0x84, 0);
+    return self;
+}
+
+std::uint32_t los_collision_face_construct_00139b00(LevelLoadMemory& m, LevelLoadHost& host,
+                                                    std::uint32_t self, std::uint32_t source,
+                                                    std::uint32_t stack) {
+    const auto sp = stack - 0x30;
+    w8(m, self + 0x40, 0);
+    w8(m, self + 0x42, 0);
+    w32(m, self + 0x60, 0);
+    w32(m, self + 0x64, 0);
+    for (std::uint32_t offset = 0; offset < 0x40; offset += 0x10)
+        host.call_framed(m, 0x1325e0, {self + offset, source + offset}, sp);
+    w8(m, self + 0x50, r8(m, source + 0x50));
+    host.call_framed(m, 0x139bb0, {self + 0x40, source + 0x40}, sp);
+    host.call_framed(m, 0x139ba0, {self + 0x60, source + 0x60}, sp);
+    w8(m, self + 0x51, r8(m, source + 0x51));
+    w8(m, self + 0x52, r8(m, source + 0x52));
+    return self;
+}
+
+std::uint32_t los_request_construct_00139d30(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t self, std::uint32_t source,
+                                             std::uint32_t stack) {
+    const auto sp = stack - 0x40;
+    transfer_vector_copy_00132020(m, self, source);
+    transfer_vector_copy_00132020(m, self + 0x10, source + 0x10);
+    w8(m, self + 0x20, r8(m, source + 0x20));
+    w32(m, self + 0x24, r32(m, source + 0x24));
+    w32(m, self + 0x28, r32(m, source + 0x28));
+    w8(m, self + 0x30, r8(m, source + 0x30));
+    host.call_framed(m, 0x132020, {self + 0x40, source + 0x40}, sp);
+    host.call_framed(m, 0x139b00, {self + 0x50, source + 0x50}, sp);
+    w32(m, self + 0xc0, r32(m, source + 0xc0));
+    for (std::uint32_t offset = 0xd0; offset < 0xe0; offset += 4)
+        w32(m, self + offset, r32(m, source + offset));
+    return self;
+}
+
+void los_request_vector_init_00139bd0(LevelLoadMemory& m, LevelLoadHost& host,
+                                      std::uint32_t self, std::uint32_t count,
+                                      std::uint32_t value, std::uint32_t stack) {
+    if (!count) return;
+    if (count > 0x6db6d) container_length_error(m, host, 0x49abb0);
+    const auto sp = stack - 0x80;
+    const auto bytes = count * 0xe0U;
+    std::uint32_t allocation;
+    {
+        NativeObjectHeapGuard guard(m, host);
+        allocation = host.call_framed(m, 0x36b180, {0, bytes, 0x49ae30, 0x5c}, sp);
+    }
+    w32(m, self + 8, allocation);
+    w32(m, self, count);
+    auto destination = r32(m, self + 8);
+    const auto end = destination + bytes;
+    while (destination < end) {
+        const auto object = host.call_framed(m, 0x139bc0, {0xe0, destination}, sp);
+        if (object) host.call_framed(m, 0x139d30, {object, value}, sp);
+        w32(m, self + 4, r32(m, self + 4) + 1U);
+        destination += 0xe0U;
+    }
+}
+
+std::uint32_t los_request_vector_construct_00136020(LevelLoadMemory& m, LevelLoadHost& host,
+                                                    std::uint32_t self, std::uint32_t count,
+                                                    std::uint32_t value, std::uint32_t stack) {
+    const auto sp = stack - 0x20;
+    w32(m, self, 0);
+    w32(m, self + 4, 0);
+    w32(m, self + 8, 0);
+    host.call_framed(m, 0x139bd0, {self, count, value}, sp);
+    return self;
+}
+
+std::uint32_t los_manager_construct_00135e70(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t self, std::uint32_t count,
+                                             std::uint32_t stack) {
+    const auto sp = stack - 0x120;
+    const auto value = sp + 0x40;
+    host.call_framed(m, 0x3cb4b0, {self, 0x4ea0b0}, sp);
+    w32(m, self, 0x4d90a0);
+    auto zero = host.call_framed(m, 0x136080, {}, sp);
+    host.call_framed(m, 0x132020, {value, zero}, sp);
+    zero = host.call_framed(m, 0x136080, {}, sp);
+    host.call_framed(m, 0x132020, {value + 0x10, zero}, sp);
+    w8(m, value + 0x20, 0);
+    w32(m, value + 0x28, sp + 0x70);
+    w32(m, value + 0x24, 0);
+    host.call_framed(m, 0x136060, {sp + 0x70}, sp);
+    w32(m, value + 0xdc, 4);
+    w32(m, value + 0xd0, 0);
+    w32(m, value + 0xd4, 0);
+    w32(m, value + 0xd8, 0);
+    host.call_framed(m, 0x136020, {self + 0x20, count, value}, sp);
+    w8(m, self + 0x2c, 1);
+    w8(m, value + 0x20, 0);
+    host.call_framed(m, 0x139070, {self + 0x30}, sp);
+    host.call_framed(m, 0x139070, {self + 0x3c}, sp);
+    w32(m, self + 0x48, 0);
+    return self;
+}
+
 void los_request_vector_clear_0013b430(LevelLoadMemory& m, std::uint32_t self) {
     const auto data = r32(m, self + 8);
     auto end = data + r32(m, self + 4) * 0xe0U;
