@@ -827,6 +827,25 @@ std::uint32_t gobj_team_003cc950(LevelLoadMemory& m, LevelLoadHost& host, std::u
 std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self);
 void npc_active_list_remove_0015ad70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t actor,
                                       std::uint32_t stack = 0x1f00000);
+void los_request_vector_clear_0013b430(LevelLoadMemory& m, std::uint32_t self);
+void los_request_release_0013a1b0(LevelLoadMemory& m, LevelLoadHost& host,
+                                  std::uint32_t allocation, std::uint32_t pool, std::uint32_t destroy,
+                                  std::uint32_t file, std::uint32_t line, std::uint32_t stack = 0x1f00000);
+std::uint32_t los_request_vector_destroy_0013a130(LevelLoadMemory& m, LevelLoadHost& host,
+                                                  std::uint32_t self, std::uint32_t mode,
+                                                  std::uint32_t stack = 0x1f00000);
+std::uint32_t los_list_destroy_00135f50(LevelLoadMemory& m, LevelLoadHost& host,
+                                        std::uint32_t self, std::uint32_t mode,
+                                        std::uint32_t stack = 0x1f00000);
+std::uint32_t los_vector_destroy_00135fb0(LevelLoadMemory& m, LevelLoadHost& host,
+                                          std::uint32_t self, std::uint32_t mode,
+                                          std::uint32_t stack = 0x1f00000);
+std::uint32_t los_manager_destroy_00135ad0(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t self, std::uint32_t mode,
+                                           std::uint32_t stack = 0x1f00000);
+std::uint32_t los_system_destroy_001384e0(LevelLoadMemory& m, LevelLoadHost& host,
+                                          std::uint32_t self, std::uint32_t mode,
+                                          std::uint32_t stack = 0x1f00000);
 // Destruction owns list nodes/base resources, not the pool released by SystemClear.
 std::uint32_t path_system_destroy_0015d170(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
                                             std::uint32_t mode, std::uint32_t stack = 0x1f00000);

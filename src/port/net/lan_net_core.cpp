@@ -113,6 +113,8 @@ LanNetCore::LanNetCore(LanGameTransport& transport, LanClock clock, bool host_ro
     m.write(0x4dfda0 + 8, 4, 0x3cad70);
     m.write(0x4dfde0 + 8, 4, 0x3cb330);
     m.write(0x4d96c0 + 8, 4, 0x15d170);
+    m.write(0x4d90a0 + 8, 4, 0x135ad0);
+    m.write(0x4d9100 + 8, 4, 0x1384e0);
     m.write(0x4df640 + 8, 4, 0x36e600);
     m.write(0x4df640 + 0x4c, 4, 0x36f210);
     m.write(0x4df640 + 0x54, 4, 0x36f110);
@@ -6726,9 +6728,16 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x139060: return pointer_list_temporary_node_00139060(arg(0));
     case 0x15bb90:
     case 0x139070: return pointer_list_construct_00139070(m, arg(0));
-    case 0x15d200:
+    case 0x135b90: case 0x15d200:
     case 0x135c90: { Frame f(sp_, 0x40); return pointer_list_destroy_00135c90(m, *this, arg(0), arg(1), f.caller); }
     case 0x15d170: { Frame f(sp_, 0x30); return path_system_destroy_0015d170(m, *this, arg(0), arg(1), f.caller); }
+    case 0x135ad0: { Frame f(sp_, 0x30); return los_manager_destroy_00135ad0(m, *this, arg(0), arg(1), f.caller); }
+    case 0x1384e0: { Frame f(sp_, 0x30); return los_system_destroy_001384e0(m, *this, arg(0), arg(1), f.caller); }
+    case 0x135f50: { Frame f(sp_, 0x30); return los_list_destroy_00135f50(m, *this, arg(0), arg(1), f.caller); }
+    case 0x135fb0: { Frame f(sp_, 0x30); return los_vector_destroy_00135fb0(m, *this, arg(0), arg(1), f.caller); }
+    case 0x13a130: { Frame f(sp_, 0x30); return los_request_vector_destroy_0013a130(m, *this, arg(0), arg(1), f.caller); }
+    case 0x13a1b0: { Frame f(sp_, 0x70); los_request_release_0013a1b0(m, *this, arg(0), arg(1), arg(2), arg(3), arg(4), f.caller); return 0; }
+    case 0x13b430: los_request_vector_clear_0013b430(m, arg(0)); return 0;
     case 0x158b10: { Frame f(sp_, 0x20); return npc_active_slot_construct_00158b10(m, *this, arg(0), f.caller); }
     case 0x158980: { Frame f(sp_, 0x30); npc_active_slot_init_00158980(m, *this, arg(0), f.caller); return 0; }
     case 0x158b40: { Frame f(sp_, 0x40); return look_list_destroy_00158b40(m, *this, arg(0), arg(1), f.caller); }
@@ -8395,6 +8404,9 @@ std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address,
         address == 0x164850 || address == 0x164620 || address == 0x1644b0 || address == 0x164330 ||
         address == 0x16f4d0 || address == 0x16f510 ||
         address == 0x15d170 || address == 0x15d200 ||
+        address == 0x135ad0 || address == 0x1384e0 || address == 0x135b90 ||
+        address == 0x135f50 || address == 0x135fb0 || address == 0x13a130 ||
+        address == 0x13a1b0 || address == 0x13b430 ||
         address == 0x15ad70 || address == 0x138da0 || address == 0x15b860 ||
         address == 0x158b10 || address == 0x158980 || address == 0x158b40 || address == 0x15bd60 ||
         address == 0x1589d0 || address == 0x158a80 || address == 0x100440 || address == 0x15bd40 ||

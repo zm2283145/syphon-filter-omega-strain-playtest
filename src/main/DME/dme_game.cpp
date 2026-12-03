@@ -3970,6 +3970,76 @@ std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self) {
     return 4;
 }
 
+void los_request_vector_clear_0013b430(LevelLoadMemory& m, std::uint32_t self) {
+    const auto data = r32(m, self + 8);
+    auto end = data + r32(m, self + 4) * 0xe0U;
+    while (data < end) {
+        end -= 0xe0U;
+        if (end) w8(m, end + 0x20, 0);
+    }
+    w32(m, self + 4, 0);
+}
+
+void los_request_release_0013a1b0(LevelLoadMemory& m, LevelLoadHost& host,
+                                  std::uint32_t allocation, std::uint32_t pool, std::uint32_t destroy,
+                                  std::uint32_t file, std::uint32_t line, std::uint32_t stack) {
+    NativeObjectHeapGuard guard(m, host);
+    if (destroy && allocation) w8(m, allocation + 0x20, 0);
+    host.call_framed(m, 0x36b130, {pool, allocation, file, line}, stack - 0x70);
+}
+
+std::uint32_t los_request_vector_destroy_0013a130(LevelLoadMemory& m, LevelLoadHost& host,
+                                                  std::uint32_t self, std::uint32_t mode,
+                                                  std::uint32_t stack) {
+    if (self) {
+        const auto sp = stack - 0x30;
+        host.call_framed(m, 0x13b430, {self}, sp);
+        if (const auto data = r32(m, self + 8))
+            host.call_framed(m, 0x13a1b0, {data, 0, 0, 0x49ae00, 0x64}, sp);
+        if (s32(sext16(mode)) > 0) host.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+
+std::uint32_t los_list_destroy_00135f50(LevelLoadMemory& m, LevelLoadHost& host,
+                                        std::uint32_t self, std::uint32_t mode, std::uint32_t stack) {
+    return destroy_pointer_list_wrapper(m, host, self, mode, stack, 0x135c90);
+}
+
+std::uint32_t los_vector_destroy_00135fb0(LevelLoadMemory& m, LevelLoadHost& host,
+                                          std::uint32_t self, std::uint32_t mode, std::uint32_t stack) {
+    return destroy_pointer_list_wrapper(m, host, self, mode, stack, 0x13a130);
+}
+
+std::uint32_t los_manager_destroy_00135ad0(LevelLoadMemory& m, LevelLoadHost& host,
+                                           std::uint32_t self, std::uint32_t mode, std::uint32_t stack) {
+    if (self) {
+        const auto sp = stack - 0x30;
+        w32(m, self, 0x4d90a0);
+        if (const auto list = self + 0x3c) host.call_framed(m, 0x135b90, {list, 0}, sp);
+        if (const auto list = self + 0x30) host.call_framed(m, 0x135b90, {list, 0}, sp);
+        if (const auto vector = self + 0x20) host.call_framed(m, 0x13a130, {vector, 0}, sp);
+        host.call_framed(m, 0x3cb330, {self, 0}, sp);
+        if (s32(sext16(mode)) > 0) host.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+
+std::uint32_t los_system_destroy_001384e0(LevelLoadMemory& m, LevelLoadHost& host,
+                                          std::uint32_t self, std::uint32_t mode, std::uint32_t stack) {
+    if (self) {
+        const auto sp = stack - 0x30;
+        w32(m, self, 0x4d9100);
+        w32(m, self, 0x4d90a0);
+        host.call_framed(m, 0x135f50, {self + 0x3c, 0xffffffffU}, sp);
+        host.call_framed(m, 0x135f50, {self + 0x30, 0xffffffffU}, sp);
+        host.call_framed(m, 0x135fb0, {self + 0x20, 0xffffffffU}, sp);
+        host.call_framed(m, 0x3cb330, {self, 0}, sp);
+        if (s32(sext16(mode)) > 0) host.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+
 std::uint32_t path_system_destroy_0015d170(LevelLoadMemory& m, LevelLoadHost& host,
                                             std::uint32_t self, std::uint32_t mode, std::uint32_t stack) {
     if (self) {
