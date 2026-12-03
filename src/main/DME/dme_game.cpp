@@ -3928,9 +3928,8 @@ std::uint32_t npc_path_construct_00161840(LevelLoadMemory& m, std::uint32_t self
     return self;
 }
 
-std::uint32_t npc_route_destroy_00161720(LevelLoadMemory& m, LevelLoadHost& host,
-                                          std::uint32_t self, std::uint32_t mode) {
-    if (!self) return 0;
+namespace {
+void npc_route_release_ids(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self) {
     const auto count = r32(m, self + 0x28);
     if (s32(count) > 0) {
         const auto ids = r32(m, self + 0x20);
@@ -3951,6 +3950,17 @@ std::uint32_t npc_route_destroy_00161720(LevelLoadMemory& m, LevelLoadHost& host
         w32(m, self + 0x20, 0);
         w32(m, self + 0x28, 0);
     }
+}
+}  // namespace
+
+void npc_path_deactivate_00160e60(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self) {
+    if (const auto route = r32(m, self + 0x74)) npc_route_release_ids(m, host, route);
+}
+
+std::uint32_t npc_route_destroy_00161720(LevelLoadMemory& m, LevelLoadHost& host,
+                                          std::uint32_t self, std::uint32_t mode) {
+    if (!self) return 0;
+    npc_route_release_ids(m, host, self);
     if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
     return self;
 }

@@ -809,6 +809,7 @@ std::uint32_t npc_awareness_destroy_0016dfd0(LevelLoadMemory& m, LevelLoadHost& 
                                              std::uint32_t self, std::uint32_t mode);
 std::uint32_t npc_path_construct_00161840(LevelLoadMemory& m, std::uint32_t self, std::uint32_t owner,
                                           std::uint32_t capacity, std::uint32_t hold);
+void npc_path_deactivate_00160e60(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
 std::uint32_t npc_route_destroy_00161720(LevelLoadMemory& m, LevelLoadHost& host,
                                           std::uint32_t self, std::uint32_t mode);
 std::uint32_t npc_path_destroy_00161680(LevelLoadMemory& m, LevelLoadHost& host,

@@ -6690,6 +6690,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x15f760: case 0x3cab20: case 0x3cab40: case 0x16bb90: m.write(arg(0), 4, m.read(arg(1))); return arg(0);
     case 0x15f770: case 0x3cab30: case 0x16bba0: m.write(arg(0), 4, m.read(arg(1) + 8)); return 0;
     case 0x161840: return npc_path_construct_00161840(m, arg(0), arg(1), arg(2), arg(3));
+    case 0x160e60: { Frame f(sp_, 0x40); npc_path_deactivate_00160e60(m, *this, arg(0)); return 0; }
     case 0x161720: { Frame f(sp_, 0x50); return npc_route_destroy_00161720(m, *this, arg(0), arg(1)); }
     case 0x161680: { Frame f(sp_, 0x50); return npc_path_destroy_00161680(m, *this, arg(0), arg(1), f.caller); }
     case 0x3cc950: { Frame f(sp_, 0x10); return gobj_team_003cc950(m, *this, arg(0)); }
@@ -8340,7 +8341,7 @@ std::uint32_t LanNetCore::call_float(LevelLoadMemory& m, std::uint32_t address,
 std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address, std::initializer_list<std::uint32_t> list,
                                       std::uint32_t sp) {
     if (address == 0x3d84f0 || address == 0x3d8740 || address == 0x3caa50 ||
-        address == 0x163c50 || address == 0x1642b0 || address == 0x164150) {
+        address == 0x163c50 || address == 0x1642b0 || address == 0x164150 || address == 0x160e60) {
         Frame restore(sp_,0);sp_=sp;
         return call(m,address,list);
     }
