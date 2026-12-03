@@ -2234,6 +2234,24 @@ std::uint32_t npc_active_slot_destroy_0015bd60(LevelLoadMemory& m, LevelLoadHost
     return destroy_pointer_list_wrapper(m, h, self, flags, stack, 0x158b40);
 }
 
+void npc_system_clear_001589d0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t stack) {
+    const auto sp = stack - 0x40;
+    for (const auto& [list, offset] : {std::pair{0x4ea190U, 0x34U}, std::pair{0x4ea370U, 0x28U},
+                                     std::pair{0x4ea1b0U, 0x1cU}}) {
+        w32(m, sp + offset, list + 4);
+        w32(m, sp + offset + 4, r32(m, list + 8));
+        h.call_framed(m, 0x138c60, {sp + offset + 8, list, sp + offset + 4, sp + offset}, sp);
+    }
+}
+
+void npc_system_init_00158a80(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t stack) {
+    w32(m, 0x4ea358, 0);
+    w32(m, 0x4ea350, 4);
+    w32(m, 0x4ea388, 0x3f000000);
+    for (std::uint32_t i = 0; i < 16; ++i) w8(m, 0x4ea1e4 + i * 0x18, 0);
+    w32(m, 0x4ea380, h.call_framed(m, 0x42b1a0, {1}, stack - 0x10));
+}
+
 std::uint32_t callback_list_destroy_003ea2e0(LevelLoadMemory& m, LevelLoadHost& h,
                                            std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
     return destroy_pointer_list_wrapper(m, h, self, flags, stack, 0x135c90);

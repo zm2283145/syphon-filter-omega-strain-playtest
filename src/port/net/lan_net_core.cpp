@@ -6721,6 +6721,8 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x158980: { Frame f(sp_, 0x30); npc_active_slot_init_00158980(m, *this, arg(0), f.caller); return 0; }
     case 0x158b40: { Frame f(sp_, 0x40); return look_list_destroy_00158b40(m, *this, arg(0), arg(1), f.caller); }
     case 0x15bd60: { Frame f(sp_, 0x30); return npc_active_slot_destroy_0015bd60(m, *this, arg(0), arg(1), f.caller); }
+    case 0x1589d0: { Frame f(sp_, 0x40); npc_system_clear_001589d0(m, *this, f.caller); return 0; }
+    case 0x158a80: { Frame f(sp_, 0x10); npc_system_init_00158a80(m, *this, f.caller); return 0; }
     case 0x16e040:
     case 0x3ea2e0: { Frame f(sp_, 0x30); return callback_list_destroy_003ea2e0(m, *this, arg(0), arg(1), f.caller); }
     case 0x4d6880: { Frame f(sp_, 0x10); callback_static_init_004d6880(m, *this, f.caller); return 0; }
@@ -8377,6 +8379,7 @@ std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address,
         address == 0x163c50 || address == 0x1642b0 || address == 0x164150 || address == 0x160e60 ||
         address == 0x15ad70 || address == 0x138da0 || address == 0x15b860 ||
         address == 0x158b10 || address == 0x158980 || address == 0x158b40 || address == 0x15bd60 ||
+        address == 0x1589d0 || address == 0x158a80 ||
         address == 0x2708c0 || address == 0x2709d0 || address == 0x270ae0 ||
         address == 0x270c00 || address == 0x270d20 || address == 0x270e40 ||
         address == 0x270f60 || address == 0x271070 || address == 0x271170 ||
