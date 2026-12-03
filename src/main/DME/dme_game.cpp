@@ -3921,6 +3921,80 @@ std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self) {
     return 4;
 }
 
+std::uint32_t path_system_construct_00164620(LevelLoadMemory& m, LevelLoadHost& host,
+                                              std::uint32_t self, std::uint32_t stack) {
+    const auto sp = stack - 0x20;
+    host.call_framed(m, 0x3cb4b0, {self, 0x4ed9b0}, sp);
+    w32(m, self, 0x4d96c0);
+    host.call_framed(m, 0x139070, {self + 0x20}, sp);
+    host.call_framed(m, 0x139070, {self + 0x2c}, sp);
+    return self;
+}
+
+void path_system_init_001644b0(LevelLoadMemory& m, LevelLoadHost& host,
+                                std::uint32_t self, std::uint32_t stack) {
+    const auto sp = stack - 0x70, list = self + 0x2c;
+    w32(m, sp + 0x5c, list + 4);
+    w32(m, sp + 0x60, r32(m, list + 8));
+    host.call_framed(m, 0x138c60, {sp + 0x64, list, sp + 0x60, sp + 0x5c}, sp);
+    std::uint32_t pool;
+    heap_enter(m, host);
+    try {
+        pool = host.call_framed(m, 0x36b180, {0, 0x6100, 0x49c1b8, 0x28}, sp);
+    } catch (...) {
+        heap_leave(m, host);
+        throw;
+    }
+    heap_leave(m, host);
+    w32(m, self + 0x38, pool);
+    w32(m, sp + 0x6c, r32(m, self + 0x38));
+    for (std::uint32_t i = 0; i < 16; ++i) {
+        const auto slot = self + 0x3c + i * 4;
+        w32(m, slot, r32(m, sp + 0x6c));
+        const auto request = r32(m, slot);
+        w32(m, request, 0);
+        w32(m, sp + 0x58, 0xffffffffU);
+        w32(m, request + 4, r32(m, sp + 0x58));
+        host.call_framed(m, 0x164150, {list, sp + 0x6c}, sp);
+        w32(m, sp + 0x6c, r32(m, sp + 0x6c) + 0x610);
+    }
+    w8(m, 0x4ed9d0, 0);
+    for (const auto address : {0x4ed9c0U, 0x4ed9c4U, 0x4ed9c8U, 0x4ed9ccU})
+        w32(m, address, 0xffffffffU);
+    w32(m, 0x4ea798, 0);
+}
+
+void path_system_clear_00164330(LevelLoadMemory& m, LevelLoadHost& host,
+                                 std::uint32_t self, std::uint32_t stack) {
+    const auto sp = stack - 0x50;
+    host.call_framed(m, 0x163c50, {self, 0}, sp);
+    const auto pool = r32(m, self + 0x38);
+    heap_enter(m, host);
+    try {
+        host.call_framed(m, 0x36b130, {0, pool, 0x49c1b8, 0x41}, sp);
+    } catch (...) {
+        heap_leave(m, host);
+        throw;
+    }
+    heap_leave(m, host);
+    const auto list = self + 0x2c;
+    w32(m, sp + 0x40, list + 4);
+    w32(m, sp + 0x44, r32(m, list + 8));
+    host.call_framed(m, 0x138c60, {sp + 0x48, list, sp + 0x44, sp + 0x40}, sp);
+    if (const auto vector = r32(m, 0x4ee118)) {
+        heap_enter(m, host);
+        try {
+            host.call_framed(m, 0x164850, {vector, 0}, sp);
+            host.call_framed(m, 0x36b130, {0, vector, 0x49c1b8, 0xb2e}, sp);
+        } catch (...) {
+            heap_leave(m, host);
+            throw;
+        }
+        heap_leave(m, host);
+        w32(m, 0x4ee118, 0);
+    }
+}
+
 void path_box_vector_clear_001651f0(LevelLoadMemory& m, std::uint32_t self) {
     w32(m, self + 4, 0);
 }

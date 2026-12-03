@@ -818,6 +818,13 @@ std::uint32_t gobj_team_003cc950(LevelLoadMemory& m, LevelLoadHost& host, std::u
 std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self);
 void npc_active_list_remove_0015ad70(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t actor,
                                       std::uint32_t stack = 0x1f00000);
+// Path construction leaves pool fields untouched; clear retains their pointer values.
+std::uint32_t path_system_construct_00164620(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                              std::uint32_t stack = 0x1f00000);
+void path_system_init_001644b0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                std::uint32_t stack = 0x1f00000);
+void path_system_clear_00164330(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                 std::uint32_t stack = 0x1f00000);
 // POD boxes are inline values; vector destruction owns the buffer, not pointees.
 void path_box_vector_clear_001651f0(LevelLoadMemory&, std::uint32_t self);
 std::uint32_t path_box_vector_destroy_00164850(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
