@@ -2208,6 +2208,32 @@ std::uint32_t pointer_list_destroy_00135c90(LevelLoadMemory& m, LevelLoadHost& h
     return destroy_pointer_list_nodes(m, h, self, flags, stack, 0x138c60);
 }
 
+std::uint32_t npc_active_slot_construct_00158b10(LevelLoadMemory& m, LevelLoadHost& h,
+                                                std::uint32_t self, std::uint32_t stack) {
+    h.call_framed(m, 0x15bb90, {self}, stack - 0x20);
+    return self;
+}
+
+void npc_active_slot_init_00158980(LevelLoadMemory& m, LevelLoadHost& h,
+                                   std::uint32_t self, std::uint32_t stack) {
+    const auto sp = stack - 0x30;
+    w32(m, sp + 0x24, self + 4);
+    w32(m, sp + 0x28, r32(m, self + 8));
+    h.call_framed(m, 0x15b860, {sp + 0x2c, self, sp + 0x28, sp + 0x24}, sp);
+    w32(m, self + 0xc, 0);
+    w32(m, self + 0x10, 0);
+}
+
+std::uint32_t look_list_destroy_00158b40(LevelLoadMemory& m, LevelLoadHost& h,
+                                         std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
+    return destroy_pointer_list_nodes(m, h, self, flags, stack, 0x15b860);
+}
+
+std::uint32_t npc_active_slot_destroy_0015bd60(LevelLoadMemory& m, LevelLoadHost& h,
+                                              std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
+    return destroy_pointer_list_wrapper(m, h, self, flags, stack, 0x158b40);
+}
+
 std::uint32_t callback_list_destroy_003ea2e0(LevelLoadMemory& m, LevelLoadHost& h,
                                            std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
     return destroy_pointer_list_wrapper(m, h, self, flags, stack, 0x135c90);

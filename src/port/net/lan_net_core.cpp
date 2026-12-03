@@ -6712,9 +6712,15 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x2d8570: { Frame f(sp_, 0x30); return remote_controller_destroy_002d8570(m, *this, arg(0), arg(1)); }
     case 0x2300d0: { Frame f(sp_, 0x50); bind_game_controller(m, *this, arg(0), arg(1)); return 0; }
     case 0x3cb4f0: { Frame f(sp_, 0x10); object_delete_callback_003cb4f0(m, *this, arg(0)); return 0; }
+    case 0x15bb80:
     case 0x139060: return pointer_list_temporary_node_00139060(arg(0));
+    case 0x15bb90:
     case 0x139070: return pointer_list_construct_00139070(m, arg(0));
     case 0x135c90: { Frame f(sp_, 0x40); return pointer_list_destroy_00135c90(m, *this, arg(0), arg(1), f.caller); }
+    case 0x158b10: { Frame f(sp_, 0x20); return npc_active_slot_construct_00158b10(m, *this, arg(0), f.caller); }
+    case 0x158980: { Frame f(sp_, 0x30); npc_active_slot_init_00158980(m, *this, arg(0), f.caller); return 0; }
+    case 0x158b40: { Frame f(sp_, 0x40); return look_list_destroy_00158b40(m, *this, arg(0), arg(1), f.caller); }
+    case 0x15bd60: { Frame f(sp_, 0x30); return npc_active_slot_destroy_0015bd60(m, *this, arg(0), arg(1), f.caller); }
     case 0x16e040:
     case 0x3ea2e0: { Frame f(sp_, 0x30); return callback_list_destroy_003ea2e0(m, *this, arg(0), arg(1), f.caller); }
     case 0x4d6880: { Frame f(sp_, 0x10); callback_static_init_004d6880(m, *this, f.caller); return 0; }
@@ -8370,6 +8376,7 @@ std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address,
     if (address == 0x3d84f0 || address == 0x3d8740 || address == 0x3caa50 ||
         address == 0x163c50 || address == 0x1642b0 || address == 0x164150 || address == 0x160e60 ||
         address == 0x15ad70 || address == 0x138da0 || address == 0x15b860 ||
+        address == 0x158b10 || address == 0x158980 || address == 0x158b40 || address == 0x15bd60 ||
         address == 0x2708c0 || address == 0x2709d0 || address == 0x270ae0 ||
         address == 0x270c00 || address == 0x270d20 || address == 0x270e40 ||
         address == 0x270f60 || address == 0x271070 || address == 0x271170 ||

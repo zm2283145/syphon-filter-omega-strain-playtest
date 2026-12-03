@@ -582,6 +582,14 @@ std::uint32_t pointer_list_construct_00139070(LevelLoadMemory&, std::uint32_t se
 // use the signed low halfword; the wrapper calls its base nondeleting.
 std::uint32_t pointer_list_destroy_00135c90(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
                                           std::uint32_t flags, std::uint32_t stack = 0x1f00000);
+std::uint32_t npc_active_slot_construct_00158b10(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                                 std::uint32_t stack = 0x1f00000);
+void npc_active_slot_init_00158980(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                   std::uint32_t stack = 0x1f00000);
+std::uint32_t look_list_destroy_00158b40(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                         std::uint32_t flags, std::uint32_t stack = 0x1f00000);
+std::uint32_t npc_active_slot_destroy_0015bd60(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
+                                               std::uint32_t flags, std::uint32_t stack = 0x1f00000);
 std::uint32_t callback_list_destroy_003ea2e0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
                                            std::uint32_t flags, std::uint32_t stack = 0x1f00000);
 // Explicit process-static construction/registration; not an event flush.
