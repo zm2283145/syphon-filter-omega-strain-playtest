@@ -2504,12 +2504,22 @@ std::uint32_t LanNetCore::receive_generic_message(std::uint32_t origin, std::uin
                 statistics.killer_key = m.read(data + 0xc);
                 statistics.type = static_cast<std::uint8_t>(m.read(data + 0x10, 1));
                 statistics.category = static_cast<std::uint8_t>(m.read(data + 0x11, 1));
-                if (statistics.killer_key != local_player_key())
+                // 00186f30 returns with no effect, before reading the victim, unless the killer resolves
+                // (0x186f58), has a +0x58 controller (0x186f64) and that controller's +0x54 IsPlayer answers
+                // non-zero (0x186f98). Only Player 004d9cf0 (00175330) and cNetPlayer 004de530 (002d7c70)
+                // answer 1: the local player and remote humans. Any other killer is the original's no-op.
+                const bool local_killer = statistics.killer_key == local_player_key();
+                bool remote_killer = false;
+                for (const auto& [key, human] : remote_keys_) remote_killer = remote_killer || key == statistics.killer_key;
+                if (!local_killer && remote_killer)  // 0x187120: the original re-forwards to the killer's owner
                     unhosted(0x187230, "cNetUpdateStatsMsg does not name this console's local player");
-                if (!has_npc(statistics.victim_key))
-                    unhosted(0x187230, "cNetUpdateStatsMsg victim is not a registered NPC");
-                kill_statistics_.push_back(statistics);
-                ++kill_statistics_received_;
+                if (local_killer) {
+                    if (!has_npc(statistics.victim_key))
+                        unhosted(0x187230, "cNetUpdateStatsMsg victim is not a registered NPC");
+                    kill_statistics_.push_back(statistics);
+                    ++kill_statistics_received_;
+                }
+
             } else if (id == static_cast<std::int32_t>(m.read(0x4f7dc8))) {
                 // 002822f0 dispatches without an origin filter; 00245750 applies
                 // the timer regardless of sender slot (a migrated host need not be 0).
@@ -3554,6 +3564,112 @@ void LanNetCore::pathed_removed_002128a0(std::uint32_t handle) {
     }catch(...){m.write(0x5723c8,1,0);throw;}
     m.write(0x5723c8,1,0);
 }
+
+// The lift and generator object callbacks (research/NET_OBJECT_CALLBACKS_20261203.md). Each sets the busy byte
+// 005723c8 (only when clear, so 1 either way) and clears it on every exit; NetGetObject 002eb650 failing ends it.
+std::uint32_t LanNetCore::object_callback_record(std::uint32_t handle) {
+    const auto caller=sp_;sp_-=0x80;
+    try {
+        const auto out=sp_+0x58;
+        const auto record=call(memory_,0x2eb650,{out,handle})?0:memory_.read(out);
+        sp_=caller;return record;
+    }catch(...){sp_=caller;throw;}
+}
+
+std::uint32_t LanNetCore::object_callback_data(std::uint32_t record, std::uint32_t callback) {
+    const auto data=memory_.read(record+0x1c);
+    if(!data)unhosted(callback,"NetGetObject succeeded without object data (the original dereferences it)");
+    return data;
+}
+
+std::optional<LanNetCore::ElevatorBinding> LanNetCore::elevator_binding(std::uint32_t key) {
+    auto binding=elevator_lookup_?elevator_lookup_(key):std::nullopt;
+    if(binding&&(!binding->set_menu||!binding->clear_info))unhosted(0x40c540,"incomplete published lift binding");
+    return binding;
+}
+
+// 00211de0 cElevatorGOBJ_ElevatorCreationCallback: a missing lift (0040c540 = 0) is the original's no-op. A found
+// lift adopts the info (+0x128, +0xd0 with the old block's words +0/+4, 002189e0, 003fb650): not ported yet.
+void LanNetCore::elevator_info_created_00211de0(std::uint32_t handle) {
+    auto& m=memory_;m.write(0x5723c8,1,1);
+    try {
+        if(const auto record=object_callback_record(handle)) {
+            const auto data=object_callback_data(record,0x211de0);
+            if(elevator_binding((m.read(data+0xe,2)<<16)|m.read(data+0x10,2)))
+                unhosted(0x211de0,"NetElevatorInfo adoption by a published lift (+0x128/+0xd0, 002189e0, 003fb650)");
+        }
+    }catch(...){m.write(0x5723c8,1,0);throw;}
+    m.write(0x5723c8,1,0);
+}
+
+// 00212040: the lift keyed by info +0xe/+0x10 gets +0xd0 = 0 and +0x128 = 0; nothing is freed.
+void LanNetCore::elevator_info_removed_00212040(std::uint32_t handle) {
+    auto& m=memory_;m.write(0x5723c8,1,1);
+    try {
+        if(const auto record=object_callback_record(handle)) {
+            const auto data=object_callback_data(record,0x212040);
+            if(const auto lift=elevator_binding((m.read(data+0xe,2)<<16)|m.read(data+0x10,2)))lift->clear_info();
+        }
+    }catch(...){m.write(0x5723c8,1,0);throw;}
+    m.write(0x5723c8,1,0);
+}
+
+// 002106f0: the lift keyed by data[0] gets +0x790 = data, then data[1] = the handle. A miss writes nothing.
+void LanNetCore::elevator_menu_created_002106f0(std::uint32_t handle) {
+    auto& m=memory_;m.write(0x5723c8,1,1);
+    try {
+        if(const auto record=object_callback_record(handle)) {
+            const auto data=object_callback_data(record,0x2106f0);
+            if(const auto lift=elevator_binding(m.read(data))) {
+                lift->set_menu(data);
+                m.write(data+4,4,handle);
+            }
+        }
+    }catch(...){m.write(0x5723c8,1,0);throw;}
+    m.write(0x5723c8,1,0);
+}
+
+// 00210620: me = g_IsMultiplayer (005721c8) ? NetLocalId (00494178, filled by 002ebaf8 while -1) : 0. Only when the
+// record's owner (+4) is me is the lift looked up; the new owner then runs SeekFloor 00214c90(lift, -1, 1, 1).
+void LanNetCore::elevator_menu_owner_00210620(std::uint32_t handle) {
+    auto& m=memory_;m.write(0x5723c8,1,1);
+    try {
+        if(const auto record=object_callback_record(handle)) {
+            std::uint32_t me=0;
+            if(m.read(0x5721c8,1)) {
+                if(m.read(0x494178)==0xffffffffU)call(m,0x2ebaf8,{0x494178,m.read(dme::kWorld)});
+                me=m.read(0x494178);
+            }
+            if(m.read(record+4)==me&&elevator_binding(m.read(object_callback_data(record,0x210620))))
+                unhosted(0x214c90,"SeekFloor(lift, -1, 1, 1) for the new tGimmeTheElevatorMenu owner (floor chooser)");
+        }
+    }catch(...){m.write(0x5723c8,1,0);throw;}
+    m.write(0x5723c8,1,0);
+}
+
+// 00210780: the lift keyed by data[0] gets +0x790 = 0.
+void LanNetCore::elevator_menu_removed_00210780(std::uint32_t handle) {
+    auto& m=memory_;m.write(0x5723c8,1,1);
+    try {
+        if(const auto record=object_callback_record(handle)) {
+            const auto data=object_callback_data(record,0x210780);
+            if(const auto lift=elevator_binding(m.read(data)))lift->set_menu(0);
+        }
+    }catch(...){m.write(0x5723c8,1,0);throw;}
+    m.write(0x5723c8,1,0);
+}
+
+// 002c7ba0 (create) / 002c7b30 (owner): 0051ee88 = the object's data; the owner callback only while 0051ee88 is 0
+// (tested before NetGetObject). No retail code creates a class-4 NetGenerator object.
+void LanNetCore::generator_object_002c7ba0(std::uint32_t handle, bool owner_change) {
+    auto& m=memory_;m.write(0x5723c8,1,1);
+    try {
+        if(!owner_change||!m.read(0x51ee88))
+            if(const auto record=object_callback_record(handle))m.write(0x51ee88,4,m.read(record+0x1c));
+    }catch(...){m.write(0x5723c8,1,0);throw;}
+    m.write(0x5723c8,1,0);
+}
+
 // 134lt6 (the header): 002d4460 (NetNPC_13.c) lse if (self->IsLocal()): cNPCInfoObject_ctor(&t),
 // cNPCInfoObject_GetOwner(&t, actor + 0xc), cNetObjectMgr_RemoveFromTerrainActivation(actor) when +141 bit 7, the dtor.
 void LanNetCore::npc_remote_release_002d4460(std::uint32_t c, bool terrain) {
@@ -6580,8 +6696,9 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
         if (m.read(0x48c4d7, 1) != 1) return 0x11;
         if (m.read(0x48c4dc, 1) != 1) return 0x2b;
         // Preflight all live handles: 002dea68 invokes the registered remove callback before deleting an
-        // object's buffers. Other registered classes (notably GameGOBJ's 00210780 / 00212040; 002128a0 since 134lt5)
-        // remain unhosted, so none of the earlier handles may be freed when one of those is present.
+        // object's buffers. Any other remove callback is unhosted, so none of the earlier handles may be freed when
+        // one is present (002128a0 hosted since 134lt5; the lift classes' 00210780 / 00212040 since 2026-12-03).
+
         for (std::uint32_t i = 0; i < 0x1000; ++i) {
             if (m.read(0x58c178 + i, 1) != 2) continue;
             const auto obj = m.read(0x5880b0 + 4 * i);
@@ -6591,7 +6708,9 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
             if (cls >= 16) unhosted(address, "a live object with an unregistered class");
             const auto cb = m.read(0x58c138 + 4 * cls);
             if (cb && cb != 0x2d1d50 && cb != 0x16a450 && cb != 0x438c20 && cb != 0x4321d0 &&
-                cb != 0x4375d0 && cb != 0x2c7b20 && cb != 0x2128a0)   // 134lt5: NetPathedGobj's 002128a0 is hosted
+                cb != 0x4375d0 && cb != 0x2c7b20 && cb != 0x2128a0 &&  // 134lt5: NetPathedGobj's 002128a0 is hosted
+                cb != 0x210780 && cb != 0x212040)
+
                 unhosted(address, "a live object's unhosted remove callback 0x" + hex8(cb));
         }
         if (call(m, 0x302260, {0x5253f0, 0})) return 0x2b;  // rt_mutex_lock
@@ -7698,6 +7817,16 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x212700: pathed_created_00212700(arg(1)); return 0;
     case 0x212540: pathed_update_00212540(arg(1), arg(2)); return 0;
     case 0x2128a0: pathed_removed_002128a0(arg(1)); return 0;
+    // The lift classes (00165d50 / 00165d68 registrations) and NetGenerator's create/owner (00165c20).
+    case 0x211de0: elevator_info_created_00211de0(arg(1)); return 0;
+    case 0x211db0: m.write(0x5723c8, 1, 1); m.write(0x5723c8, 1, 0); return 0;  // busy toggle only
+    case 0x212040: elevator_info_removed_00212040(arg(1)); return 0;
+    case 0x2106f0: elevator_menu_created_002106f0(arg(1)); return 0;
+    case 0x210620: elevator_menu_owner_00210620(arg(1)); return 0;
+    case 0x210780: elevator_menu_removed_00210780(arg(1)); return 0;
+    case 0x2c7ba0: generator_object_002c7ba0(arg(1), false); return 0;
+    case 0x2c7b30: generator_object_002c7ba0(arg(1), true); return 0;
+
     case 0x437640: { Frame f(sp_); headset_owner_00437640(m, *this, arg(1), arg(2), f.caller); return 0; }
     case 0x4375d0: headset_removed_004375d0(m); return 0;
     case 0x3fb4b0: {
@@ -8543,7 +8672,9 @@ void LanNetCore::finish_level_teardown(bool retain_session) {
     }
     floor_gobs_.clear();
     pathed_lookup_ = {};
+    elevator_lookup_ = {};
     clear_pathed();
+
     remote_npc_messages_.clear();
     human_flags_.clear();
     star_throws_.clear();

@@ -1436,6 +1436,17 @@ public:
     };
     using PathedLookup = std::function<std::optional<PathedBinding>(std::uint32_t)>;
     void set_pathed_lookup(PathedLookup lookup) { pathed_lookup_ = std::move(lookup); }
+    // The lift callbacks (net_registrations.inl: class 9 NetElevatorInfo 00211de0 / 00211db0 / 00212040,
+    // class 2 tGimmeTheElevatorMenu 002106f0 / 00210620 / 00210780) reach a cElevatorGOBJ through 0040c540(key).
+    // The play publishes its lifts here (not the 0x100-byte floor_gob projection, which has no +0x128/+0x790);
+    // an unpublished key is the original's lookup miss: no effect.
+    struct ElevatorBinding {
+        std::function<void(std::uint32_t)> set_menu;  // +0x790: the menu object's data (0 = none)
+        std::function<void()> clear_info;             // 00212040: +0xd0 = 0 and +0x128 = 0 (frees nothing)
+    };
+    using ElevatorLookup = std::function<std::optional<ElevatorBinding>(std::uint32_t)>;
+    void set_elevator_lookup(ElevatorLookup lookup) { elevator_lookup_ = std::move(lookup); }
+
     std::uint32_t pathed_updates_received() const { return pathed_received_; }
     std::uint32_t pathed_objects_announced() const { return pathed_announced_; }
     // 132ln5h12 (research/NET_INLEVEL.md 4.22): a generator's spawned NPCs in the network game. register_npc gives
@@ -2286,6 +2297,17 @@ private:
     void pathed_created_00212700(std::uint32_t handle);
     void pathed_update_00212540(std::uint32_t handle, std::uint32_t field);
     void pathed_removed_002128a0(std::uint32_t handle);
+    ElevatorLookup elevator_lookup_;
+    std::uint32_t object_callback_record(std::uint32_t handle);
+    std::uint32_t object_callback_data(std::uint32_t record, std::uint32_t callback);
+    std::optional<ElevatorBinding> elevator_binding(std::uint32_t key);
+    void elevator_info_created_00211de0(std::uint32_t handle);
+    void elevator_info_removed_00212040(std::uint32_t handle);
+    void elevator_menu_created_002106f0(std::uint32_t handle);
+    void elevator_menu_owner_00210620(std::uint32_t handle);
+    void elevator_menu_removed_00210780(std::uint32_t handle);
+    void generator_object_002c7ba0(std::uint32_t handle, bool owner_change);
+
     std::uint32_t particle_sent_ = 0, particle_received_ = 0;    // 132ln5h12: the NPC blocks (register_npc; 0x4000 bytes each from kNpcBlocks, below the stack), key -> block.
     static constexpr std::uint32_t kNpcBlocks = 0x1d50000, kNpcBlockSize = 0x4000, kNpcBlockCount = 0x60;
     static constexpr std::uint32_t kNpcBlocks2 = 0x2000000, kNpcBlockCount2 = 0x100;   // 134lt5: the second region

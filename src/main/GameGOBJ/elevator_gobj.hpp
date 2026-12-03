@@ -153,6 +153,14 @@ public:
     void unlock_floor(std::int32_t floor, bool silent = false);
     // 133lt4: g_IsMultiplayer (005721c8) and the authority byte 005721c0.
     void set_network_game(bool network, bool host = false) { network_game_ = network; network_host_ = host; }
+    // +790: the tGimmeTheElevatorMenu object's data (002106f0 sets it, 00210780 clears it; 0 = none). +128: the
+    // adopted NetElevatorInfo, also the +d0 motion block (00211de0, not ported, so never set here); 00212040
+    // clears both. Addresses in the LAN core's memory, read by no port code yet.
+    std::uint32_t network_menu() const { return network_menu_; }
+    void set_network_menu(std::uint32_t data) { network_menu_ = data; }
+    std::uint32_t network_info() const { return network_info_; }
+    void clear_network_info() { network_info_ = 0; }
+
     void set_floor_name(std::int32_t floor, std::string name); // SetFloorName 00210e30 -> 00215010
     void set_sound(LiftSound sound, std::string name);     // Set{Ding,Loop,Start,Stop}Sound 00210df0/d30/db0/d70
     std::int32_t current_floor() const { return state_.index; }      // GetCurrentFloor 00211020
@@ -205,6 +213,8 @@ private:
     std::array<float, 16> matrix_{};
     std::vector<LiftEvent> events_;
     bool network_game_{}, network_host_{};
+    std::uint32_t network_menu_{}, network_info_{};
+
     // +84 (count +88, data +8c): 8-byte handles (object, id at object +c).
     std::vector<LiftRider> riders_;
     std::string script_;

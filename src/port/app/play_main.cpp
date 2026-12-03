@@ -13,6 +13,7 @@
 // Not the game.
 #include "terrain_collision_policy.hpp"
 #include "network_ignition_play.hpp"
+#include "play_net_bindings.hpp"
 #include "network_human_creation_play.hpp"
 #include "figure_initial_placement.hpp"
 #include "network_movement_play.hpp"
@@ -6497,19 +6498,7 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
             npc_system.port_logic_divider=static_cast<std::uint32_t>(std::max(1L,steps));
         }
         std::cout<<"NPC AI (port-only): one AI logic frame per "<<npc_system.port_logic_divider<<" world step(s) (the original's 30 Hz)\n";
-        // 134lt18: g_IsMultiplayer for 00151d30's path ids 5 / 6, and their cNetNPCMsgs 45 (len 4: every peer) with the
-        // node's index for the NPC of key +c (the actor ID, as lan_actor_key).
-        npc_system.network_game=lan_net!=nullptr;
-        npc_system.network_host=[&lan_net]{return lan_net&&lan_net->host_console();};
-        if(lan_net)npc_system.network_node_reached=[&lan_net,&lan_npc_node_messages](std::uint32_t key,std::int32_t node){
-            if(!lan_net)throw std::runtime_error("00151d30: cNetNPCMsgs 45 after the network core went away");
-            lan_net->send_npc_message(key,0x2d,4,static_cast<std::uint32_t>(node),0,0);
-            ++lan_npc_node_messages;};
-        // Mode 9's exit through 001488f0 (g_IsMultiplayer, virtual +88 == 1): cNetNPCMsgs 0x32, len 4 (every peer),
-        // the target's +c or -1 and the two floats' bits, for the NPC of key +c; the same 002d7290 path on either wire.
-        if(lan_net)npc_system.network_follow=[&lan_net](std::uint32_t key,std::int32_t target,float a,float b){
-            if(!lan_net)throw std::runtime_error("001488f0: cNetNPCMsgs 0x32 after the network core went away");
-            lan_net->send_npc_message(key,0x32,4,static_cast<std::uint32_t>(target),std::bit_cast<std::uint32_t>(a),std::bit_cast<std::uint32_t>(b));};
+        play::bind_npc_network_messages(npc_system,lan_net,lan_npc_node_messages);   // play_net_bindings.hpp
         // The route manager 004ed9b0 (npc_route.hpp, N5a) over the node collection and the GRP: regions
         // (001c0ee0); the controllers link it through NpcAiSystem::routes (MoveToNode, mode 7).
         NpcRegions npc_regions;npc_regions.groups=decode_population_groups(population_bytes,population);
@@ -7724,24 +7713,8 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         WaterTextureFrames water_texture_frames;              // the texture entries' +4c frame word (002b3130)
         std::vector<WaterEffectRequest> water_request_log;   // the sink's start / stop messages, printed per frame
         std::unique_ptr<NiEventWorld> ni_events;   // --mission-scripts
-        struct NiBindingLifetime{
-            lan::LanNetCore* net; const void* owner;
-            ~NiBindingLifetime(){if(!net)return;
-                try{if(net->load_pump_running())net->stop_load_pump();}catch(const std::exception& e){std::cerr<<"NI teardown: "<<e.what()<<'\n';}
-                net->set_ni_camera_receiver({});
-                net->set_ni_shuttle_receiver({});
-                net->clear_world_messages(owner);
-            }
-        } ni_binding_lifetime{lan_net,&ni_events};
-        if(lan_net)lan_net->with_load_pump_paused([&]{lan_net->set_ni_shuttle_receiver([&ni_events](std::uint32_t id,std::int32_t mode){
-            // 0023f9a0 resolves now; the queued NI entry retains its node, not a later ID lookup.
-            if(ni_events)(void)ni_events->receive_net_shuttle(id,mode);
-        });
-        lan_net->set_ni_camera_receiver([&ni_events](std::uint32_t id,bool remove){
-            // 0023f680 resolves the live NI object in the DME callback. An
-            // absent registry entry has no effect; NiEventWorld checks kind 5.
-            if(ni_events)(void)ni_events->camera_action(id,remove,true);
-        });});
+        play::NiBindingLifetime ni_binding_lifetime{lan_net,&ni_events};   // play_net_bindings.hpp
+        if(lan_net)lan_net->with_load_pump_paused([&]{play::bind_ni_receivers(*lan_net,ni_events);});   // play_net_bindings.hpp
         // Checkpoint 132cp6: the NIE model COLs follow their NIE's +50 component as its update last wrote it
         // (00183220, read live by the gathers 001815e0 / 003c4f00); 0023fed0 + 001830d0 decide whether they collide.
         std::vector<std::optional<std::size_t>> ni_collision_slot(population.event_objects.size());
@@ -7778,17 +7751,7 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         PathWorld pathed_objects;   // --mission-scripts: the GOB kind-2 objects (PathedGOBJ)
         // Declared immediately after the world: stop loading callbacks before it
         // unwinds, also when setup fails before native level teardown can run.
-        struct PathedBindingLifetime {
-            lan::LanNetCore* net=nullptr;
-            ~PathedBindingLifetime(){
-                if(!net)return;
-                if(net->load_pump_running()){
-                    try{net->stop_load_pump();}
-                    catch(const std::exception& e){std::cerr<<"Pathed binding teardown: "<<e.what()<<'\n';}
-                }
-                net->set_pathed_lookup({});
-            }
-        } pathed_binding_lifetime;
+        play::PathedBindingLifetime pathed_binding_lifetime;   // play_net_bindings.hpp
 
         // Their record references (0021b388..0021b440: +70 count, +7c the 0040c480-resolved objects): 00219070 forwards
         // a trigger to the class-0xb (SoundGOBJ) ones. Checkpoint 132sx12: hosted (the SND: objects' trigger, queued).
@@ -7801,6 +7764,8 @@ std::optional<std::uint32_t> mods_texture_cap_flag;   // --mods-texture-cap <MB>
         // (InteractGOBJ 00216580's 0xe: 003c9420(clone, lift, 0)) and the notices they send themselves (transport 0),
         // queued for the next pump.
         ElevatorWorld lift_world;std::map<std::uint32_t,std::vector<std::uint32_t>> lift_recipients;
+        play::ElevatorBindingLifetime elevator_binding_lifetime;   // after the lifts: unpublishes them first
+
         // Checkpoint 132el6: the root (+50 component +10..+4f) of each lift link that is not a PathedGOBJ (ZURICH's
         // kind-1 GameGOBJ vents, vtable 004db4c0), the population placement until 00218200 carries it.
         std::map<std::uint32_t,std::array<float,16>> lift_link_roots;
@@ -8299,25 +8264,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
             // update 00216c60 every frame, present or not (their +4c 0021a8c0 runs +48 for an absent object).
             lan_load_transaction([&]{
             if(lan_net){
-                lan_net->set_pathed_lookup([&pathed_objects](std::uint32_t id)->std::optional<lan::LanNetCore::PathedBinding>{
-                    if(!pathed_objects.find_motion(id))return std::nullopt;
-                    const auto motion=[&pathed_objects,id]()->PathMotion&{
-                        auto* p=pathed_objects.find_motion(id);
-                        if(!p)throw std::runtime_error("PathedGOBJ binding lost its published object");
-                        return *p;
-                    };
-                    lan::LanNetCore::PathedBinding binding;
-                    binding.current=[motion]{return motion().storage();};
-                    binding.release_local=[motion]{motion().release_local_storage();};
-                    binding.attach=[motion](std::optional<PathedStorage> storage){motion().attach_storage(std::move(storage));};
-                    binding.set_remote=[motion]{motion().network_remote_attached();};
-                    binding.host_attached=[motion]{motion().network_host_attached();};
-                    binding.seek=[&pathed_objects,id](std::int32_t target){
-                        pathed_objects.replicated_target(id,target);
-                        std::cout<<"LAN (134lt5): NetPathedGobj +8 -> PathedGOBJ "<<id<<": 00212540 stop target "<<target<<"\n";
-                    };
-                    return binding;
-                });
+                play::bind_pathed_lookup(*lan_net,pathed_objects);   // play_net_bindings.hpp
                 pathed_binding_lifetime.net=lan_net;
             }
             for(const auto& o:population.objects)if(o.kind==2){
@@ -8402,8 +8349,10 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     return d;
                 });
             }
+            if(lan_net){lan_load_transaction([&]{play::bind_elevator_lookup(*lan_net,lift_world);});elevator_binding_lifetime.net=lan_net;}
             script_world->lifts=&lift_world;
             script_world->tank_world=&tank_world;script_world->tank_hosting=&tank_host;
+
             // The generators (constructor 00221d20) for the Generator natives' field writes and their tick: the
             // traversal 00133420 visits them after the level's actors (001c2ae0 registers them after the NPCs and
             // the player), +4c = the prelogic 0021f0a0, then +48 = the spawn check 0021edf0 behind the gate. The
@@ -15685,19 +15634,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 auto* p=play_particles.get();
                 lan_net->clear_particles();
                 for(const auto& pl:p->placements)lan_net->register_particle(pl.key);
-                lan_net->set_particle_receiver([p](std::uint32_t key,bool on){
-                    auto* pl=p->placement(key);
-                    if(!pl)throw std::runtime_error("LAN: a particle message for placement "+std::to_string(key)+" the play did not load");
-                    const bool before=pl->asset.on();
-                    pl->asset.net_set_on(on);
-                    std::cout<<"LAN (134lt6): "<<(on?"cEnableMsg -> particle placement ":"cDisableMsg -> particle placement ")<<key
-                        <<(on?": 001c5650":": 001c5660")<<" +2c "<<before<<" -> "<<pl->asset.on()<<"\n";
-                });
-                lan_net->set_particle_activation_receiver([p](std::uint32_t key,bool active){
-                    auto* pl=p->placement(key);
-                    if(!pl)throw std::runtime_error("LAN: an activation message for particle placement "+std::to_string(key)+" the play did not load");
-                    pl->asset.net_set_present(active);
-                });
+                play::bind_particle_receivers(*lan_net,p);   // play_net_bindings.hpp
                 const auto send=[net=lan_net](std::uint32_t key,bool on){net->send_particle_toggle(key,on);};
                 for(auto& pl:p->placements)pl.asset.set_network(send);
                 for(auto& [id,a]:p->assets)a.set_network(send);
