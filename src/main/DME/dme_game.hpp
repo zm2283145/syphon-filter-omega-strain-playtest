@@ -597,6 +597,9 @@ std::uint32_t npc_active_slot_destroy_0015bd60(LevelLoadMemory&, LevelLoadHost&,
 void npc_active_slot_array_destroy_0015bd40(LevelLoadMemory&, LevelLoadHost&, std::uint32_t stack = 0x1f00000);
 void npc_system_clear_001589d0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t stack = 0x1f00000);
 void npc_system_init_00158a80(LevelLoadMemory&, LevelLoadHost&, std::uint32_t stack = 0x1f00000);
+// Clear runs NPC before lookup/path clear; init runs lookup/path init before NPC.
+void ai_system_clear_0016f4d0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t stack = 0x1f00000);
+void ai_system_init_0016f510(LevelLoadMemory&, LevelLoadHost&, std::uint32_t stack = 0x1f00000);
 std::uint32_t callback_list_destroy_003ea2e0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
                                            std::uint32_t flags, std::uint32_t stack = 0x1f00000);
 // Explicit process-static construction/registration; not an event flush.

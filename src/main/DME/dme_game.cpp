@@ -3902,6 +3902,20 @@ std::uint32_t remote_controller_construct_002d85d0(LevelLoadMemory& m, LevelLoad
     return self;
 }
 
+void ai_system_clear_0016f4d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack) {
+    const auto sp = stack - 0x10;
+    host.call_framed(m, 0x1589d0, {}, sp);
+    const auto path = host.call_framed(m, 0x3caa50, {0x4ffb50, 0x4ed9b0}, sp);
+    host.call_framed(m, 0x164330, {path}, sp);
+}
+
+void ai_system_init_0016f510(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack) {
+    const auto sp = stack - 0x10;
+    const auto path = host.call_framed(m, 0x3caa50, {0x4ffb50, 0x4ed9b0}, sp);
+    host.call_framed(m, 0x1644b0, {path}, sp);
+    host.call_framed(m, 0x158a80, {}, sp);
+}
+
 void ai_set_team_0016f490(LevelLoadMemory& m, std::uint32_t self, std::uint32_t team) {
     w32(m, self + 0x54, team);
     if (r8(m, dme::kNetworkGame))
