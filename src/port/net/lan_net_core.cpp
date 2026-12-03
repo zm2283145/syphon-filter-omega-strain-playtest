@@ -6660,6 +6660,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x3cb210: return 0; // cSystem::HandleMessage, including a destroyed human
     case 0x3cb4b0: return object_base_construct_003cb4b0(m, arg(0), arg(1));
     case 0x3cb090: return system_container_construct_003cb090(m, arg(0), arg(1));
+    case 0x3caa50: { Frame f(sp_, 0x50); return system_container_find_003caa50(m, *this, arg(0), arg(1), f.caller); }
     case 0x3cf0e0: return gobj_base_construct_003cf0e0(m, arg(0), arg(1), arg(2), arg(3));
     case 0x36fcf0: { Frame f(sp_, 0x30); return xform_node_construct_0036fcf0(m, *this, arg(0), arg(1)); }
     case 0x36fda0: { Frame f(sp_, 0x30); return xform_node_construct_0036fda0(m, *this, arg(0)); }
@@ -6683,9 +6684,9 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x2d5ea0: return remote_npc_team_002d5ea0(m, arg(0));
     case 0x16dc60: { Frame f(sp_, 0x60); npc_awareness_clear_0016dc60(m, *this, arg(0), f.caller); return 0; }
     case 0x16dfd0: { Frame f(sp_, 0x30); return npc_awareness_destroy_0016dfd0(m, *this, arg(0), arg(1)); }
-    case 0x16bb80: m.write(arg(0), 4, arg(1) + 4); return 0;
-    case 0x16bb90: m.write(arg(0), 4, m.read(arg(1))); return arg(0);
-    case 0x16bba0: m.write(arg(0), 4, m.read(arg(1) + 8)); return 0;
+    case 0x13b160: case 0x16bb80: m.write(arg(0), 4, arg(1) + 4); return 0;
+    case 0x3cab20: case 0x3cab40: case 0x16bb90: m.write(arg(0), 4, m.read(arg(1))); return arg(0);
+    case 0x3cab30: case 0x16bba0: m.write(arg(0), 4, m.read(arg(1) + 8)); return 0;
     case 0x161840: return npc_path_construct_00161840(m, arg(0), arg(1), arg(2), arg(3));
     case 0x161720: { Frame f(sp_, 0x50); return npc_route_destroy_00161720(m, *this, arg(0), arg(1)); }
     case 0x161680: { Frame f(sp_, 0x50); return npc_path_destroy_00161680(m, *this, arg(0), arg(1), f.caller); }
@@ -8335,7 +8336,7 @@ std::uint32_t LanNetCore::call_float(LevelLoadMemory& m, std::uint32_t address,
 
 std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address, std::initializer_list<std::uint32_t> list,
                                       std::uint32_t sp) {
-    if (address == 0x3d84f0 || address == 0x3d8740) {
+    if (address == 0x3d84f0 || address == 0x3d8740 || address == 0x3caa50) {
         Frame restore(sp_,0);sp_=sp;
         return call(m,address,list);
     }

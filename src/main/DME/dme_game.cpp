@@ -2030,6 +2030,23 @@ std::uint32_t system_container_construct_003cb090(LevelLoadMemory& m, std::uint3
     return self;
 }
 
+std::uint32_t system_container_find_003caa50(LevelLoadMemory& m, LevelLoadHost& host,
+                                             std::uint32_t self, std::uint32_t id, std::uint32_t stack) {
+    if (!r32(m, self + 0x28))
+        throw std::runtime_error("System container lookup: service list is not initialized");
+    const auto sp = stack - 0x50, list = self + 0x20;
+    host.call_framed(m, 0x13b160, {sp + 0x40, list}, sp);
+    host.call_framed(m, 0x3cab40, {sp + 0x44, sp + 0x40}, sp);
+    const auto end = r32(m, sp + 0x44);
+    host.call_framed(m, 0x3cab30, {sp + 0x3c, list}, sp);
+    host.call_framed(m, 0x3cab20, {sp + 0x48, sp + 0x3c}, sp);
+    for (auto node = r32(m, sp + 0x48); node != end; node = r32(m, node + 4)) {
+        const auto system = r32(m, node + 8);
+        if (r32(m, r32(m, system + 8)) == r32(m, id)) return system;
+    }
+    return 0;
+}
+
 std::uint32_t gobj_base_construct_003cf0e0(LevelLoadMemory& m, std::uint32_t self,
                                           std::uint32_t id, std::uint32_t kind, std::uint32_t type) {
     system_container_construct_003cb090(m, self, id);
