@@ -792,6 +792,13 @@ std::uint32_t ai_base_destroy_0016f550(LevelLoadMemory& m, LevelLoadHost& host,
 void ai_set_team_0016f490(LevelLoadMemory& m, std::uint32_t self, std::uint32_t team);
 std::uint32_t gobj_team_003cc950(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
 std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self);
+std::uint32_t npc_path_construct_00161840(LevelLoadMemory& m, std::uint32_t self, std::uint32_t owner,
+                                          std::uint32_t capacity, std::uint32_t hold);
+std::uint32_t npc_route_destroy_00161720(LevelLoadMemory& m, LevelLoadHost& host,
+                                          std::uint32_t self, std::uint32_t mode);
+std::uint32_t npc_path_destroy_00161680(LevelLoadMemory& m, LevelLoadHost& host,
+                                         std::uint32_t self, std::uint32_t mode,
+                                         std::uint32_t stack = 0x1f00000);
 std::uint32_t remote_controller_team_002d7c80(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self);
 // 002d85d0(this, block, human): the remote human's controller (vtable 0x004de530; 002c6b70 makes it): 00230240,
 // +0x44 = block, +0x48 = 0, +0x4c = human, h +0x50 = 0; with the human's network block +0x3584 set, +0x44 (when

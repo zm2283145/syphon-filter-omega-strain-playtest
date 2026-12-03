@@ -6681,6 +6681,9 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x16f490: ai_set_team_0016f490(m, arg(0), arg(1)); return 0;
     case 0x15b800: return m.read(arg(0) + 0x54);
     case 0x2d5ea0: return remote_npc_team_002d5ea0(m, arg(0));
+    case 0x161840: return npc_path_construct_00161840(m, arg(0), arg(1), arg(2), arg(3));
+    case 0x161720: { Frame f(sp_, 0x50); return npc_route_destroy_00161720(m, *this, arg(0), arg(1)); }
+    case 0x161680: { Frame f(sp_, 0x50); return npc_path_destroy_00161680(m, *this, arg(0), arg(1), f.caller); }
     case 0x3cc950: { Frame f(sp_, 0x10); return gobj_team_003cc950(m, *this, arg(0)); }
     case 0x2d7c80: { Frame f(sp_, 0x30); return remote_controller_team_002d7c80(m, *this, arg(0)); }
     case 0x2d8570: { Frame f(sp_, 0x30); return remote_controller_destroy_002d8570(m, *this, arg(0), arg(1)); }

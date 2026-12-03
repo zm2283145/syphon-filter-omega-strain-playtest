@@ -3810,6 +3810,55 @@ std::uint32_t remote_npc_team_002d5ea0(LevelLoadMemory& m, std::uint32_t self) {
     return 4;
 }
 
+std::uint32_t npc_path_construct_00161840(LevelLoadMemory& m, std::uint32_t self, std::uint32_t owner,
+                                          std::uint32_t capacity, std::uint32_t hold) {
+    w32(m, self + 0x4c, hold);
+    w32(m, self + 0x70, owner);
+    w32(m, self + 0x78, capacity);
+    w32(m, self + 0x74, 0);
+    for (const auto offset : {0x5cU, 0x50U, 0x54U, 0x58U}) w32(m, self + offset, 0xffffffffU);
+    w8(m, self + 0x60, (r8(m, self + 0x60) & 0x80U) | 0x78U);
+    for (unsigned i = 0; i < 4; ++i) w32(m, self + 0x10 + i * 4, 0);
+    return self;
+}
+
+std::uint32_t npc_route_destroy_00161720(LevelLoadMemory& m, LevelLoadHost& host,
+                                          std::uint32_t self, std::uint32_t mode) {
+    if (!self) return 0;
+    const auto count = r32(m, self + 0x28);
+    if (s32(count) > 0) {
+        const auto ids = r32(m, self + 0x20);
+        w32(m, self + 0x14, r32(m, ids + (count - 1) * 4));
+        w32(m, self + 0x18, r32(m, ids));
+    } else {
+        w32(m, self + 0x14, 0xffffffffU);
+    }
+    if (const auto ids = r32(m, self + 0x20)) {
+        heap_enter(m, host);
+        host.call(m, 0x36b130, {0, ids, 0x49c1b8, 0x508});
+        heap_leave(m, host);
+        w32(m, self + 0x20, 0);
+        w32(m, self + 0x28, 0);
+    }
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
+    return self;
+}
+
+std::uint32_t npc_path_destroy_00161680(LevelLoadMemory& m, LevelLoadHost& host,
+                                         std::uint32_t self, std::uint32_t mode, std::uint32_t stack) {
+    if (!self) return 0;
+    if (const auto route = r32(m, self + 0x74)) {
+        const auto guard = stack - 4;
+        host.call(m, 0x136da0, {guard});
+        host.call(m, 0x161720, {route, 0xffffffffU});
+        host.call(m, 0x36b130, {0, route, 0x49c1b8, 0x542});
+        host.call(m, 0x12f530, {guard, 0xffffffffU});
+        // The containing NPC clears +1b0; this destructor retains its own +74.
+    }
+    if (s32(sext16(mode)) > 0) host.call(m, 0x100740, {self});
+    return self;
+}
+
 std::uint32_t remote_controller_team_002d7c80(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self) {
     const auto network = r8(m, dme::kNetworkGame);
     const auto owner = r32(m, self + 0x30);
