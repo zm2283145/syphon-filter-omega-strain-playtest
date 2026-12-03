@@ -3189,7 +3189,10 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
             if(!npcs->set_team(handle->id,team))set_npc_team(*component,team); // 0016abe0 -> +a0
             return std::nullopt;
         }
-        if (ai_team) return Word(static_cast<std::uint32_t>(npc_team(*component)));   // 0016abb0 -> +68
+        if (ai_team) {
+            const auto team=npcs->team(handle->id);
+            return Word(static_cast<std::uint32_t>(team?*team:npc_team(*component)));   // 0016abb0 -> +68
+        }
         if (name == "SetSkill") {
             if(!npcs->set_skill(handle->id,real(1)))set_npc_skill(*component,real(1)); // 00149ae0 -> 0022f2d0
             return std::nullopt;
@@ -4214,7 +4217,8 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
     // hosted GOBJ), virtual +0x68. Player component (004d9cf0) +68 =
     // 00175340: 0 while the multiplayer byte 005721c8 is clear. AI component
     // (004d9380) +68 = 0015b800: lw v0,0x54(a0), the team SetTeam writes
-    // (npc_team). The population attaches the player component to the player
+    // (npc_team). Remote NPC 002d5ea0 instead reads the current network link's
+    // signed team halfword, or 4 without a link. The population attaches the player component to the player
     // record and an AI component to the other "npc" records; other GOBJ
     // classes' +0x58 are not read and throw.
     // The GOBJ's +0x58 controller team (virtual +0x68); nullopt = null controller.
@@ -4239,7 +4243,8 @@ std::optional<Value> MissionScriptHost::hosted_call(const Script& script, const 
         if (!npcs) throw std::runtime_error(what + " of an NPC while NPCs are not hosted: " + std::to_string(handle->id));
         const auto* component = npcs->component(handle->id);
         if (!component) throw std::runtime_error(what + " of an NPC the world does not host: " + std::to_string(handle->id));
-        return npc_team(*component);
+        const auto team=npcs->team(handle->id);
+        return team?*team:npc_team(*component);
     };
     // IsNPC 003cc710 and game::CastNPC 00169ac0 (003cc820 lookup; 132sx10,
     // MINSK / BELARUS1): the GOBJ's +58 controller, when present, answering

@@ -39,6 +39,7 @@ struct NpcRemoteMotion {
 };
 // What the remote controller reads outside the actor (PORT-ONLY: LanNetCore's NPC block answers; the play links them).
 struct NpcRemoteLink {
+    std::function<std::int32_t()> team;                                // 002d5ea0: current actor +3584, signed +30; absent link = 4
     std::function<std::optional<NpcRemoteAim>()> link;                  // nullopt: +1e0 or +1e4 clear
     std::function<bool()> fire_gate;                                   // 002c4f20 on (+1e4): max/current halfwords
     std::function<std::optional<NpcRemoteMotion>()> motion;             // nullopt: +3584 clear

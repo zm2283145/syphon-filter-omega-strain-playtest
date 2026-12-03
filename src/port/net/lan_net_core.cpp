@@ -5034,6 +5034,10 @@ bool LanNetCore::npc_fire_gate_002c4f20(std::uint32_t c) {
     m.write(counter+2,2,static_cast<std::uint16_t>(current+1));
     return true;
 }
+std::int32_t LanNetCore::npc_net_team_002d5ea0(std::uint32_t c) const {
+    const auto data=memory_.read(npc_block(c)+0x3584);
+    return data?std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(memory_.read(data+0x30,2))):4;
+}
 std::optional<LanNetCore::NpcNetMotion> LanNetCore::npc_net_motion(std::uint32_t c) const {
     const auto& m = memory_;
     const auto data = m.read(npc_block(c) + 0x3584);

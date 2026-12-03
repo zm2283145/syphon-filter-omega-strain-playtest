@@ -625,6 +625,7 @@ public:
     void destroy_for_delete(SoloActorSimulation& actor,const std::function<void()>& generator_cleanup);
     const NpcAiComponent& component() const{return component_;}
     NpcAiComponent& component(){return component_;}
+    std::int32_t team() const;                                              // virtual +68: local AI or live cNetNPC link
     float aggressiveness() const{return aggressiveness_6c_;}
     // ActivateByRadius (0014ad30); the squared eye distance of 003ce850
     // must then be supplied (the +c0 eye positions are not native).

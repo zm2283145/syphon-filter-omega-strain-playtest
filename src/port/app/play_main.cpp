@@ -7882,6 +7882,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                 NpcRemoteAim a;a.aiming_20=l->aiming_20;a.firing_21=l->firing_21;a.point_valid_0=l->point_valid_0;
                 a.target_8=l->target_8;a.subtarget_c=l->subtarget_c;a.point_10={l->point_10[0],l->point_10[1],l->point_10[2],1.F};return a;};
             link.fire_gate=[net,key]{return net->npc_fire_gate_002c4f20(key);};
+            link.team=[net,key]{return net->npc_net_team_002d5ea0(key);};
             link.motion=[net,key]()->std::optional<NpcRemoteMotion>{
                 const auto n=net->npc_net_motion(key);if(!n)return std::nullopt;
                 NpcRemoteMotion r;r.speed_3c=n->speed_3c;r.heading_40=n->heading_40;
@@ -8616,6 +8617,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             a.subtarget_c=l->subtarget_c;a.point_10={l->point_10[0],l->point_10[1],l->point_10[2],1.F};
                             return a;};
                         link.fire_gate=[net,c]{return net->npc_fire_gate_002c4f20(c);};
+                        link.team=[net,c]{return net->npc_net_team_002d5ea0(c);};
                         link.motion=[net,c]()->std::optional<NpcRemoteMotion>{
                             const auto n=net->npc_net_motion(c);
                             if(!n)return std::nullopt;
@@ -10135,7 +10137,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                     cc.object_ids.push_back(static_cast<std::int32_t>(npc->actor_id));cc.models.push_back(npc->combat_model);
                     cc.with_object.push_back(false);cc.record_items.push_back(record_of(npc->record).item_words);   // role 2
                 }
-                cc.team=[&by_actor](std::size_t a)->std::int32_t{return a==0?0:npc_team(by_actor.at(a)->ai->component());};   // 00175340 / 0015b800
+                cc.team=[&by_actor](std::size_t a)->std::int32_t{return a==0?0:by_actor.at(a)->ai->team();};   // controller virtual +68
                 cc.relations=&mission_host->teams();
                 if(coop_partner_figure){
                     // Checkpoint 132pc3 (port-only, port_cheats.hpp PortPartnerShield): a source is friendly to the partner
@@ -21839,7 +21841,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                             const auto& sim=actors.actor(f.actor);
                             if(const auto life=sim.life_state();life==2||life==3)continue;
                             const auto target=f.ai->perception().target_40;
-                            if(target==player_handle&&mission_host->teams().enemy(f.ai->component().team_54,0))sig.player_targeted=true;
+                            if(target==player_handle&&mission_host->teams().enemy(f.ai->team(),0))sig.player_targeted=true;
                             if(target==partner_handle)partner_targeted=true;
                         }
                         sig.partner_targeted=partner_targeted;

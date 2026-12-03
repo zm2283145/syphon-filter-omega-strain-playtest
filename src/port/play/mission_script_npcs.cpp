@@ -427,6 +427,9 @@ void ActorWorldScriptNpcs::set_not_gasable(Word npc, bool value) {
     e.controller->set_not_gasable(value);
     world_.actor(e.actor).set_human_flag(1,value?1:0);
 }
+std::optional<std::int32_t> ActorWorldScriptNpcs::team(Word npc){
+    return entry(npc).controller->team();
+}
 bool ActorWorldScriptNpcs::set_team(Word npc,std::int32_t value){
     const auto& e=entry(npc);
     // 002d3f20 sends before NpcAuth_IsLocal and cAI_SetTeam. Active

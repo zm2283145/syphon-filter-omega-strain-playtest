@@ -1577,6 +1577,7 @@ public:
     std::optional<NpcNetLink> npc_net_link(std::uint32_t c) const;
     bool npc_fire_gate_002c4f20(std::uint32_t c);
     std::optional<NpcNetMotion> npc_net_motion(std::uint32_t c) const;
+    std::int32_t npc_net_team_002d5ea0(std::uint32_t c) const;
     // 002d5160's write of the cNetHuman's +44..+4c (the node teleport of +214 bit 2).
     void npc_net_write_position(std::uint32_t c, const std::array<float, 3>& position);
     // 002d6030's copies: the AI controller's +0x150 (0021e548: the receiving generator's +c; 0 otherwise).

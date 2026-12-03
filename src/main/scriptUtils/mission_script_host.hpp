@@ -321,6 +321,7 @@ public:
     // SetNotGasable (00148f80 -> 0014a750 -> 00199040): actor +346b.
     virtual void set_not_gasable(Word npc, bool value) = 0;
     virtual bool set_team(Word, std::int32_t) { return false; }
+    virtual std::optional<std::int32_t> team(Word) { return std::nullopt; }
     virtual bool set_skill(Word, float) { return false; }
     // cNPC / cNetNPC virtual +110..+124. A real network host applies the
     // base method locally as its role permits and sends cNetNPC's mode-8

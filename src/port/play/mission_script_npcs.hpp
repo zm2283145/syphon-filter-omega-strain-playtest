@@ -166,6 +166,7 @@ public:
     void activate_by_radius(Word npc, float radius) override;
     void set_not_gasable(Word npc, bool value) override;
     bool set_team(Word npc, std::int32_t value) override;
+    std::optional<std::int32_t> team(Word npc) override;
     void set_team_mirror(std::function<void(std::size_t,std::int32_t)> mirror){team_mirror_=std::move(mirror);}
     std::function<void(std::size_t,std::int32_t)> team_mirror_;
     bool set_skill(Word npc, float value) override;

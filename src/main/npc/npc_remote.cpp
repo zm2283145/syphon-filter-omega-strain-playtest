@@ -166,6 +166,11 @@ std::function<void()> NpcAiController::generator_release(){
         }
     };
 }
+std::int32_t NpcAiController::team() const{
+    if(!remote_||port_remote_controlled_)return npc_team(component_);
+    if(!remote_link_.team)throw std::runtime_error("NPC AI: cNetNPC Team 002d5ea0 has no live network-link host");
+    return remote_link_.team();
+}
 void NpcAiController::fresh_component(){
     component_=NpcAiComponent{};
     construct_npc_path_follower(component_.path,100,start_node_);             // 00161840(pf, actor, 100, +3548)
