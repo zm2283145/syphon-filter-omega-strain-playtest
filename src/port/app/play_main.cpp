@@ -19273,14 +19273,14 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         // client). +30 on the wire is a NetObj key: this console's player's LAN key for its agent key.
                         if(!lan_net)throw std::runtime_error("Lift "+std::to_string(id)+": a network re-send (00214640) outside a LAN game");
                         const auto agent=e.object==lift_player_key?lan_net->local_player_key():e.object;
-                        lan_net->send_trigger(id,static_cast<std::uint16_t>(e.b),static_cast<std::uint32_t>(e.a),e.word,agent,lan::kLanAll);
+                        lan_net->send_trigger(lift.network_key(id),static_cast<std::uint16_t>(e.b),static_cast<std::uint32_t>(e.a),e.word,agent,lan::kLanAll);
                         std::cout<<"LAN (133lt4): lift "<<id<<" re-sends trigger "<<e.b<<" (floor "<<e.a<<", agent 0x"<<std::hex<<agent<<std::dec
                                  <<") to every client (00214640, byte +20 4) at frame "<<frame<<"\n";
                         break;}
                     case LiftEvent::Kind::NetworkLock:
                         // 133lt4 (review2 W4): 002155f0 / 00215530's cNetLockElevatorMsg (byte +20 4) to every client.
                         if(!lan_net)throw std::runtime_error("Lift "+std::to_string(id)+": a network floor lock (002155f0) outside a LAN game");
-                        lan_net->send_lift_lock(id,e.a,e.b!=0);
+                        lan_net->send_lift_lock(lift.network_key(id),e.a,e.b!=0);
                         std::cout<<"LAN (133lt4): lift "<<id<<" floor "<<e.a<<(e.b?" locked":" unlocked")<<" (002155f0 / 00215530): cNetLockElevatorMsg sent to every client at frame "<<frame<<"\n";
                         break;
                     case LiftEvent::Kind::NetworkTrigger:
@@ -19314,7 +19314,7 @@ std::set<std::uint32_t> lan_joiner_authored;   // 134lt9: the joiner's authored 
                         std::cout<<"Lift "<<id<<": 00214aa0 posts GOBJTriggerEventMsg 1 (floor "<<e.a<<") at frame "<<frame<<"\n";
                         // 133lt4 (batch2): the message keeps the constructor's event byte 5: every client gets a copy.
                         if(lan_net&&lan_net->memory().read(dme::kInLevel,1)){
-                            lan_net->send_trigger(id,1,static_cast<std::uint32_t>(e.a),0,e.b?lan_net->local_player_key():0U,lan::kLanAll);
+                            lan_net->send_trigger(lift.network_key(id),1,static_cast<std::uint32_t>(e.a),0,e.b?lan_net->local_player_key():0U,lan::kLanAll);
                             std::cout<<"LAN (133lt4): lift "<<id<<": 00214aa0's trigger (floor "<<e.a<<") sent to every client (byte +20 5)\n";
                         }
                         break;

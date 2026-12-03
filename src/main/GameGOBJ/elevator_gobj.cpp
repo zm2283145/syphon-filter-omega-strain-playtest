@@ -2,7 +2,9 @@
 #include "hotbox_world.hpp"
 #include "path_motion.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 
@@ -109,6 +111,89 @@ ElevatorGOBJ::ElevatorGOBJ(std::vector<Vec3> points, std::vector<std::array<floa
 }
 
 const std::string& ElevatorGOBJ::sound(LiftSound sound) const { return sounds_[sound_slot(sound)]; }
+
+namespace {
+constexpr std::array<std::uint32_t, 4> kSharedWords{0, 4, 0x20, 0x28};  // index, direction, destination, busy
+std::int32_t& shared_word(LiftState& s, std::uint32_t offset) {
+    switch (offset) {
+    case 0: return s.index;
+    case 4: return s.direction;
+    case 0x20: return s.destination;
+    case 0x28: return s.busy;
+    }
+    throw std::invalid_argument("Lift shared block offset");
+}
+}
+
+// While a NetElevatorInfo is attached (00211de0 left +128 = +d0 = the info), the lift's four state words live in
+// it: read before each operation, the changed ones written back after it (as PathMotion does for +d0).
+struct ElevatorGOBJ::SharedScope {
+    ElevatorGOBJ& lift;
+    int exceptions = std::uncaught_exceptions();
+    explicit SharedScope(ElevatorGOBJ& l) : lift(l) { lift.read_shared(); }
+    SharedScope(const SharedScope&) = delete;
+    SharedScope& operator=(const SharedScope&) = delete;
+    ~SharedScope() noexcept(false) {
+        if (std::uncaught_exceptions() == exceptions) lift.write_shared();
+    }
+};
+
+void ElevatorGOBJ::read_shared() const {
+    if (block_ == Block::Local) return;
+    if (block_ == Block::None)
+        throw std::runtime_error("unhosted(0x002135c0): the lift's +128 / +d0 block is gone (released, or 00212040 cleared "
+                                 "its NetElevatorInfo); the original reads through null");
+    for (std::size_t i = 0; i < kSharedWords.size(); ++i) {
+        shared_snapshot_[i] = attached_->read_word(kSharedWords[i]);
+        shared_word(state_, kSharedWords[i]) = std::bit_cast<std::int32_t>(shared_snapshot_[i]);
+    }
+}
+
+void ElevatorGOBJ::write_shared() {
+    if (block_ != Block::Attached) return;
+    for (std::size_t i = 0; i < kSharedWords.size(); ++i) {
+        const auto word = std::bit_cast<std::uint32_t>(shared_word(state_, kSharedWords[i]));
+        if (word != shared_snapshot_[i]) attached_->write_word(kSharedWords[i], word);
+        shared_snapshot_[i] = word;
+    }
+}
+
+std::optional<LiftStorage> ElevatorGOBJ::storage() {
+    if (block_ == Block::Attached) return attached_;
+    if (block_ == Block::None) return std::nullopt;
+    LiftStorage local;
+    local.read_word = [this](std::uint32_t offset) { return std::bit_cast<std::uint32_t>(shared_word(state_, offset)); };
+    local.write_word = [this](std::uint32_t offset, std::uint32_t value) {
+        shared_word(state_, offset) = std::bit_cast<std::int32_t>(value);
+    };
+    return local;
+}
+
+void ElevatorGOBJ::release_local_storage() {
+    if (block_ != Block::Local) throw std::logic_error("Lift local block release without the lift's own block");
+    block_ = Block::None;
+}
+
+void ElevatorGOBJ::attach_storage(LiftStorage storage) {
+    if (!storage.read_word || !storage.write_word) throw std::invalid_argument("Lift incomplete shared block accessor");
+    attached_ = std::move(storage);
+    block_ = Block::Attached;
+}
+
+void ElevatorGOBJ::clear_network_info() {
+    if (block_ != Block::Attached) return;
+    attached_.reset();
+    block_ = Block::None;
+}
+
+void ElevatorGOBJ::teleport_to(std::int32_t index) {
+    SharedScope shared(*this);
+    if (points_.empty()) throw std::runtime_error("unhosted(0x002189e0): a teleport on a lift without path points");
+    const std::int32_t c = std::clamp(index, 0, static_cast<std::int32_t>(points_.size()) - 1);
+    pose(1, quaternion_basis(rotations_[static_cast<std::size_t>(c)]), points_[static_cast<std::size_t>(c)]);
+    state_.index = index;
+    state_.progress = 1.F;
+}
 
 Vec3 ElevatorGOBJ::point(std::int32_t index) const {
     if (index < 0 || index >= static_cast<std::int32_t>(points_.size()))
@@ -336,6 +421,7 @@ void ElevatorGOBJ::path_update(float timestep) {
 
 void ElevatorGOBJ::update(float timestep) {
     if (!std::isfinite(timestep)) throw std::runtime_error("Nonfinite lift timestep");
+    SharedScope shared(*this);
     // 002135c0: (solo: the replication block is skipped), vt+88 = 00213ac0
     // (unparented: no effect), then 00216c60.
     path_update(timestep);
@@ -361,6 +447,9 @@ void ElevatorGOBJ::update(float timestep) {
     }
     // 00213918: without links arrive (00213b20); with links and the doors closed, ElevatorNotice(0, 0) and
     // open (00213dc0); finish once they are open (or without links), else wait.
+    if (block_ == Block::Attached && !network_authority_)
+        throw std::runtime_error("unhosted(0x002135c0): an adopted client lift arrives (the ElevatorNotice 0 gate "
+                                 "!g_IsMultiplayer || host, research/LIFT_NETWORK_ADOPTION_20261203.md batch L2)");
     if (!linked) arrive();
     if (linked && doors_closed()) {
         notice(LiftEvent::Kind::ElevatorNotice, 0, 0);
@@ -397,6 +486,9 @@ void ElevatorGOBJ::disable_recipients() {
 // 00214c90(floor, ui, 0), solo: a negative floor with ui opens the HUD's floor chooser 00214bd0 at once.
 void ElevatorGOBJ::seek(std::int32_t floor, bool ui) {
     if (ui && floor < 0) {
+        if (block_ == Block::Attached)
+            throw std::runtime_error("unhosted(0x00214c90): the floor chooser of an adopted network lift (menu ownership "
+                                     "request, research/LIFT_NETWORK_ADOPTION_20261203.md batch L3)");
         notice(LiftEvent::Kind::ChooseFloor, state_.index, 0);
         return;
     }
@@ -419,6 +511,7 @@ void ElevatorGOBJ::seek(std::int32_t floor, bool ui) {
 
 bool ElevatorGOBJ::receive_trigger(std::int32_t action, std::int32_t floor, LiftAgent agent, std::uint32_t agent_key,
                                    std::uint32_t other_2c) {
+    SharedScope shared(*this);
     auto& s = state_;
     switch (action) {
     case 10:
@@ -485,6 +578,7 @@ void ElevatorGOBJ::receive_menu_choice(std::int32_t floor, bool agent) {
 }
 
 void ElevatorGOBJ::seek_floor(std::int32_t floor, bool ui) {
+    SharedScope shared(*this);
     seek(floor, ui);
 }
 
@@ -501,7 +595,10 @@ bool ElevatorGOBJ::open() {
     if (extras_at(false)) trigger_extras();
     return result;
 }
-bool ElevatorGOBJ::open_doors() { return open(); }
+bool ElevatorGOBJ::open_doors() {
+    SharedScope shared(*this);
+    return open();
+}
 
 // 00213ee0: with the links open (00214080) trigger them (00214470; when it
 // answers 1, ElevatorNotice(3, 0)); then with the extras open (00213fe0)
@@ -515,11 +612,15 @@ bool ElevatorGOBJ::close() {
     if (extras_at(true)) trigger_extras();
     return result;
 }
-bool ElevatorGOBJ::close_doors() { return close(); }
+bool ElevatorGOBJ::close_doors() {
+    SharedScope shared(*this);
+    return close();
+}
 
 // 00214fa0: busy -> 1 (Moving); doors closed (00214160) or open (00213fa0)
 // -> 0; otherwise 2 (the doors are moving).
 std::int32_t ElevatorGOBJ::get_state() const {
+    read_shared();
     if (state_.busy == 1) return 1;
     if (doors_closed() || doors_open()) return 0;
     return 2;

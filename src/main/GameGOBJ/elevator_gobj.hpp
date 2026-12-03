@@ -1,4 +1,5 @@
 #pragma once
+#include "pathed_storage.hpp"
 #include "population.hpp"
 #include <array>
 #include <cstdint>
@@ -92,6 +93,9 @@ struct LiftState {
     std::int32_t queue_count{0};
     std::array<std::int32_t, 5> queue{};
 };
+// The words of the +d0 / +128 block a network lift reads through an adopted NetElevatorInfo (00211de0,
+// research/LIFT_NETWORK_ADOPTION_20261203.md): +0 index, +4 direction, +0x20 destination, +0x28 busy.
+using LiftStorage = PathedStorage;
 
 class ElevatorGOBJ {
 public:
@@ -153,18 +157,37 @@ public:
     void unlock_floor(std::int32_t floor, bool silent = false);
     // 133lt4: g_IsMultiplayer (005721c8) and the authority byte 005721c0.
     void set_network_game(bool network, bool host = false) { network_game_ = network; network_host_ = host; }
-    // +790: the tGimmeTheElevatorMenu object's data (002106f0 sets it, 00210780 clears it; 0 = none). +128: the
-    // adopted NetElevatorInfo, also the +d0 motion block (00211de0, not ported, so never set here); 00212040
-    // clears both. Addresses in the LAN core's memory, read by no port code yet.
+    // +790: the tGimmeTheElevatorMenu object's data (002106f0 sets it, 00210780 clears it; 0 = none), read by no
+    // port code yet.
     std::uint32_t network_menu() const { return network_menu_; }
     void set_network_menu(std::uint32_t data) { network_menu_ = data; }
-    std::uint32_t network_info() const { return network_info_; }
-    void clear_network_info() { network_info_ = 0; }
+    // The +d0 / +128 block (research/LIFT_NETWORK_ADOPTION_20261203.md). Until 00211de0 adopts a NetElevatorInfo
+    // the lift's own merged block is LiftState itself (solo and LAN: unchanged). storage() answers an accessor over
+    // it (no network handle; valid while this lift is not moved), the attached info, or nothing once the block is
+    // gone (released, or 00212040 cleared an adopted info). With an attachment, every operation reads the four
+    // shared words first and writes back the changed ones, so DME field updates and the lift share one block.
+    std::optional<LiftStorage> storage();
+    void release_local_storage();                  // 00211de0 step 3: the lift's own block deallocated (0036b130)
+    void attach_storage(LiftStorage storage);      // 00211de0 steps 2 / 4: +128 = +d0 = the info
+    // 00212040: +d0 = +128 = 0. An adopted info's lift then has no block (the original reads through null; the
+    // port throws on the next use); the lift's own block is kept (unchanged behaviour before adoption).
+    void clear_network_info();
+    bool network_attached() const { return block_ == Block::Attached; }
+    // 00211de0 step 6: +14 = 0 (no longer the local authority: 003fa940 skips it) and +10 = the info's net ID.
+    void network_remote_attached(std::uint32_t net_id) { network_authority_ = false; net_id_ = net_id; }
+    bool network_authority() const { return network_authority_; }
+    std::optional<std::uint32_t> net_id() const { return net_id_; }
+    // +10, the key of the lift's own sends (002155f0 0x2155b4; 003c9420 0x3c9530): the population ID until
+    // 00211de0 sets the net ID.
+    std::uint32_t network_key(std::uint32_t id) const { return net_id_ ? *net_id_ : id; }
+    // 002189e0 cPathedGOBJ_TeleportToPathPoint(index): the clamped point (00218ea0 -> 00218fd0) and rotation
+    // (002181c0 / 002181d0) through vt+ac and 00218200(M, 1), then *(+d0) = index (unclamped), +e0 = 1.0.
+    void teleport_to(std::int32_t index);
 
     void set_floor_name(std::int32_t floor, std::string name); // SetFloorName 00210e30 -> 00215010
     void set_sound(LiftSound sound, std::string name);     // Set{Ding,Loop,Start,Stop}Sound 00210df0/d30/db0/d70
-    std::int32_t current_floor() const { return state_.index; }      // GetCurrentFloor 00211020
-    std::int32_t destination_floor() const { return state_.destination; } // GetDestFloor 00211040
+    std::int32_t current_floor() const { read_shared(); return state_.index; }      // GetCurrentFloor 00211020
+    std::int32_t destination_floor() const { read_shared(); return state_.destination; } // GetDestFloor 00211040
     // Passengers 00211060: the rider count +88 > 0 (dead handles count until
     // the next rider pass removes them). The rider vector +84 has a single
     // writer, the backpack placement 002561d0 (00256400..00256444): actors
@@ -185,7 +208,7 @@ public:
     // pass. s3 = 1 (teleport) after vt+ac, 0 after vt+94.
     void carry_pass(const std::array<float, 16>& m, bool teleport);
 
-    const LiftState& state() const { return state_; }
+    const LiftState& state() const { read_shared(); return state_; }
     // The events of every operation since the last clear_events, in order.
     const std::vector<LiftEvent>& events() const { return events_; }
     void clear_events() { events_.clear(); }
@@ -209,11 +232,20 @@ private:
     std::array<std::string, 4> sounds_;
     float speed_{};
     std::size_t recipients_{};
-    LiftState state_;
+    mutable LiftState state_;
     std::array<float, 16> matrix_{};
     std::vector<LiftEvent> events_;
     bool network_game_{}, network_host_{};
-    std::uint32_t network_menu_{}, network_info_{};
+    std::uint32_t network_menu_{};
+    enum class Block : std::uint8_t { Local, None, Attached };
+    Block block_{Block::Local};
+    std::optional<LiftStorage> attached_;
+    mutable std::array<std::uint32_t, 4> shared_snapshot_{};
+    bool network_authority_{true};
+    std::optional<std::uint32_t> net_id_;
+    void read_shared() const;
+    void write_shared();
+    struct SharedScope;
 
     // +84 (count +88, data +8c): 8-byte handles (object, id at object +c).
     std::vector<LiftRider> riders_;

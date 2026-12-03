@@ -1440,12 +1440,26 @@ public:
     // class 2 tGimmeTheElevatorMenu 002106f0 / 00210620 / 00210780) reach a cElevatorGOBJ through 0040c540(key).
     // The play publishes its lifts here (not the 0x100-byte floor_gob projection, which has no +0x128/+0x790);
     // an unpublished key is the original's lookup miss: no effect.
+    // 00211de0's adoption (research/LIFT_NETWORK_ADOPTION_20261203.md) needs the rest: the lift's current +d0
+    // block (its own: no network handle; none once released or cleared), the release of its own block, the
+    // attachment of the info's shared words (+128 = +d0), 002189e0 and +14 = 0 / +10 = the net ID.
     struct ElevatorBinding {
         std::function<void(std::uint32_t)> set_menu;  // +0x790: the menu object's data (0 = none)
         std::function<void()> clear_info;             // 00212040: +0xd0 = 0 and +0x128 = 0 (frees nothing)
+        std::function<std::optional<PathedStorage>()> current;
+        std::function<void()> release_local;
+        std::function<void(PathedStorage)> attach;
+        std::function<void(std::int32_t)> teleport;
+        std::function<void(std::uint32_t)> set_remote;
     };
     using ElevatorLookup = std::function<std::optional<ElevatorBinding>(std::uint32_t)>;
-    void set_elevator_lookup(ElevatorLookup lookup) { elevator_lookup_ = std::move(lookup); }
+    // PORT-ONLY: a NetElevatorInfo announced while no lift set is published (the load pump runs before the play
+    // publishes its lifts; the original's lifts exist before any announce) is kept and replayed through 00211de0
+    // when a lookup is published. A published lookup's miss is the original's no-op and is not kept.
+    void set_elevator_lookup(ElevatorLookup lookup);
+    // Lift world messages (002115e0 / 00211700) whose key is the net ID of an announced NetElevatorInfo that no
+    // lift registered (003fbb10 misses): dropped as the original drops them.
+    std::uint32_t lift_messages_dropped() const { return lift_messages_dropped_; }
 
     std::uint32_t pathed_updates_received() const { return pathed_received_; }
     std::uint32_t pathed_objects_announced() const { return pathed_announced_; }
@@ -2298,6 +2312,18 @@ private:
     void pathed_update_00212540(std::uint32_t handle, std::uint32_t field);
     void pathed_removed_002128a0(std::uint32_t handle);
     ElevatorLookup elevator_lookup_;
+    // research/LIFT_NETWORK_ADOPTION_20261203.md: the PORT-ONLY native block each adopted lift is registered with in
+    // the NetMap (003fb650): kElevatorVtable (all zero: no virtual is hosted), +0xc the lift's key, +0x10 the net ID,
+    // +0x14 0, +0x2c 1; key -> block. The infos announced before a lift set was published (PORT-ONLY replay), and
+    // every announced info's net ID (the drop rule of 002115e0 / 00211700).
+    static constexpr std::uint32_t kElevatorVtable = kFakes + 0x900, kElevatorBlocks = 0x2500000;
+    static constexpr std::uint32_t kElevatorBlockSize = 0x60, kElevatorBlocksEnd = 0x2510000;
+    std::map<std::uint32_t, std::uint32_t> elevator_blocks_;
+    std::vector<std::uint32_t> pending_elevator_infos_;
+    std::set<std::uint32_t> announced_elevator_ids_;
+    std::uint32_t lift_messages_dropped_ = 0;
+    void adopt_elevator_info_00211de0(const ElevatorBinding& lift, std::uint32_t key, std::uint32_t data,
+                                      std::uint32_t handle);
     std::uint32_t object_callback_record(std::uint32_t handle);
     std::uint32_t object_callback_data(std::uint32_t record, std::uint32_t callback);
     std::optional<ElevatorBinding> elevator_binding(std::uint32_t key);

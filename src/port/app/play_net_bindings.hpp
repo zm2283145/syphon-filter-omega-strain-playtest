@@ -133,6 +133,17 @@ inline void bind_elevator_lookup(lan::LanNetCore& net,ElevatorWorld& lift_world)
         lan::LanNetCore::ElevatorBinding binding;
         binding.set_menu=[&lift_world,id](std::uint32_t data){lift_world.at(id).set_network_menu(data);};
         binding.clear_info=[&lift_world,id]{lift_world.at(id).clear_network_info();};
+        // 00211de0's adoption (research/LIFT_NETWORK_ADOPTION_20261203.md): the lift's +d0 / +128 block, the release
+        // of its own one, the info's shared words, 002189e0 and +14 = 0 / +10 = the net ID. The lift's own sends then
+        // use +10 (ElevatorGOBJ::network_key).
+        binding.current=[&lift_world,id]{return lift_world.at(id).storage();};
+        binding.release_local=[&lift_world,id]{lift_world.at(id).release_local_storage();};
+        binding.attach=[&lift_world,id](PathedStorage storage){lift_world.at(id).attach_storage(std::move(storage));};
+        binding.teleport=[&lift_world,id](std::int32_t index){
+            lift_world.at(id).teleport_to(index);
+            std::cout<<"LAN: NetElevatorInfo adopted by lift "<<id<<": 002189e0 teleports it to floor "<<index<<"\n";
+        };
+        binding.set_remote=[&lift_world,id](std::uint32_t net_id){lift_world.at(id).network_remote_attached(net_id);};
         return binding;
     });
 }

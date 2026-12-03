@@ -3242,13 +3242,26 @@ std::uint32_t LanNetCore::receive_world_message(std::uint32_t callback, std::uin
                     remote_body_changes_.push_back({o, m.read(data) >> 2, key, m.read(data + 8),
                                                     callback == 0x25e220 ? m.read(data + 0xc) : 0U,
                                                     callback == 0x25def0});
-            } else if (callback == 0x2115e0) {
-                remote_lift_locks_.push_back({o, key, static_cast<std::int32_t>(m.read(data + 8)), m.read(data + 0xc, 1) != 0});
-                ++lift_locks_received_;
             } else {
-                remote_triggers_.push_back({o, key, m.read(data + 0xc), m.read(data + 0x10), m.read(data + 0x14),
-                                            static_cast<std::uint16_t>(m.read(data + 8, 2))});
-                ++triggers_received_;
+                // research/LIFT_NETWORK_ADOPTION_20261203.md: 002115e0 / 00211700 resolve packet +4 with 003fbb10 and
+                // drop a miss. An adopted lift's net ID reaches that lift (its block's +0xc); the net ID of an
+                // announced NetElevatorInfo no lift registered is dropped. Other keys keep the port's population-ID
+                // routing (LAN, and objects the port does not register in the NetMap).
+                auto target = key;
+                const auto entry = call(m, 0x3fbb10, {key});
+                const auto object = entry ? m.read(entry) : 0U;
+                const bool lift = object >= kElevatorBlocks && object < kElevatorBlocksEnd;
+                if (lift) target = m.read(object + 0xc);
+                if (!entry && announced_elevator_ids_.contains(key)) {
+                    ++lift_messages_dropped_;
+                } else if (callback == 0x2115e0) {
+                    remote_lift_locks_.push_back({o, target, static_cast<std::int32_t>(m.read(data + 8)), m.read(data + 0xc, 1) != 0});
+                    ++lift_locks_received_;
+                } else {
+                    remote_triggers_.push_back({o, target, m.read(data + 0xc), m.read(data + 0x10), m.read(data + 0x14),
+                                                static_cast<std::uint16_t>(m.read(data + 8, 2))});
+                    ++triggers_received_;
+                }
             }
         }
     } catch (...) {
@@ -3588,18 +3601,80 @@ std::optional<LanNetCore::ElevatorBinding> LanNetCore::elevator_binding(std::uin
     return binding;
 }
 
-// 00211de0 cElevatorGOBJ_ElevatorCreationCallback: a missing lift (0040c540 = 0) is the original's no-op. A found
-// lift adopts the info (+0x128, +0xd0 with the old block's words +0/+4, 002189e0, 003fb650): not ported yet.
+void LanNetCore::set_elevator_lookup(ElevatorLookup lookup) {
+    elevator_lookup_=std::move(lookup);
+    if(!elevator_lookup_)return;
+    // PORT-ONLY (research/LIFT_NETWORK_ADOPTION_20261203.md): the infos announced before this publication, in
+    // announce order, through the same callback. A freed object's handle is a NetGetObject failure (no-op).
+    auto pending=std::move(pending_elevator_infos_);
+    pending_elevator_infos_.clear();
+    for(const auto handle:pending)elevator_info_created_00211de0(handle);
+}
+
+// 00211de0 cElevatorGOBJ_ElevatorCreationCallback (research/LIFT_NETWORK_ADOPTION_20261203.md section 1): a missing
+// lift (0040c540 = 0) is the original's no-op; a found lift adopts the info.
 void LanNetCore::elevator_info_created_00211de0(std::uint32_t handle) {
     auto& m=memory_;m.write(0x5723c8,1,1);
     try {
         if(const auto record=object_callback_record(handle)) {
             const auto data=object_callback_data(record,0x211de0);
-            if(elevator_binding((m.read(data+0xe,2)<<16)|m.read(data+0x10,2)))
-                unhosted(0x211de0,"NetElevatorInfo adoption by a published lift (+0x128/+0xd0, 002189e0, 003fb650)");
+            const auto key=(m.read(data+0xe,2)<<16)|m.read(data+0x10,2);
+            announced_elevator_ids_.insert(m.read(data+0x18));
+            if(!elevator_lookup_) {
+                // PORT-ONLY: no lift set published yet (the load pump); replayed by set_elevator_lookup.
+                if(std::find(pending_elevator_infos_.begin(),pending_elevator_infos_.end(),handle)==pending_elevator_infos_.end())
+                    pending_elevator_infos_.push_back(handle);
+            }else if(const auto lift=elevator_binding(key))adopt_elevator_info_00211de0(*lift,key,data,handle);
         }
     }catch(...){m.write(0x5723c8,1,0);throw;}
     m.write(0x5723c8,1,0);
+}
+
+// 0x211e5c..0x212014 for a found lift g, info = data. The port's lift has ONE own block standing for both the
+// client's A (+128) and B (+d0) of the original (research/LIFT_NETWORK_ADOPTION_20261203.md C0.3): A is freed
+// unread (step 2), B's +4 then +0 are copied into the info and B released (step 3), so one release covers both.
+void LanNetCore::adopt_elevator_info_00211de0(const ElevatorBinding& lift,std::uint32_t key,std::uint32_t data,
+                                              std::uint32_t handle) {
+    auto& m=memory_;
+    if(!lift.current||!lift.release_local||!lift.attach||!lift.teleport||!lift.set_remote)
+        unhosted(0x211de0,"incomplete published lift adoption binding");
+    const auto old=lift.current();
+    // Step 2 on an already adopted lift (a second info for its key) would free the previous DME data through
+    // cMemMan_Deallocate 0036b130 (0x211ec4) and step 3 then NetFreeObject(*0x4f5480): not hosted.
+    if(old&&old->network_handle)
+        unhosted(0x36b130,"a second NetElevatorInfo for an adopted lift (00211de0 frees the previous info's DME data)");
+    if(old) {
+        m.write(data+4,4,old->read_word(4));   // 0x211f00: +4 first
+        m.write(data,4,old->read_word(0));     // 0x211f10: then +0
+        lift.release_local();                  // 0x211f4c..: 0036b130(0, B, "GameGOBJ.cc", 0xb83)
+    }
+    // 0x211ee8 / 0x211fc8: +128 = +d0 = info, the shared words of the DME data.
+    lift.attach(PathedStorage{[this,data](std::uint32_t offset) {
+        if(offset!=0&&offset!=4&&offset!=0x20&&offset!=0x28)throw std::invalid_argument("Lift shared read offset");
+        return memory_.read(data+offset);
+    },[this,data](std::uint32_t offset,std::uint32_t value) {
+        if(offset!=0&&offset!=4&&offset!=0x20&&offset!=0x28)throw std::invalid_argument("Lift shared write offset");
+        memory_.write(data+offset,4,value);
+    },handle});
+    // 0x211fcc: info +0x20 != *(+d0) (= info +0) -> 002189e0(g, info +0x20).
+    if(m.read(data+0x20)!=m.read(data))lift.teleport(static_cast<std::int32_t>(m.read(data+0x20)));
+    m.write(data+0x1c,4,handle);               // 0x211fe8
+    m.write(data+0xc,1,1);                     // 0x211ff0
+    const auto net_id=m.read(data+0x18);
+    lift.set_remote(net_id);                   // 0x211ff8: (u8)+14 = 0; 0x212000: +10 = info +0x18
+    auto found=elevator_blocks_.find(key);
+    if(found==elevator_blocks_.end()) {
+        const auto block=kElevatorBlocks+static_cast<std::uint32_t>(elevator_blocks_.size())*kElevatorBlockSize;
+        if(block+kElevatorBlockSize>kElevatorBlocksEnd)unhosted(0x3fb650,"more adopted lifts than the port's blocks hold");
+        for(std::uint32_t k=0;k<kElevatorBlockSize;k+=4)m.write(block+k,4,0);
+        m.write(block,4,kElevatorVtable);
+        m.write(block+0xc,4,key);
+        m.write(block+0x2c,1,1);
+        found=elevator_blocks_.emplace(key,block).first;
+    }
+    m.write(found->second+0x10,4,net_id);
+    m.write(found->second+0x14,1,0);
+    call(m,0x3fb650,{net_id,m.read(data+0x14),found->second});   // 0x212008: cNetObj_AddSystem(+18, +14, g)
 }
 
 // 00212040: the lift keyed by info +0xe/+0x10 gets +0xd0 = 0 and +0x128 = 0; nothing is freed.
@@ -3610,6 +3685,8 @@ void LanNetCore::elevator_info_removed_00212040(std::uint32_t handle) {
             const auto data=object_callback_data(record,0x212040);
             if(const auto lift=elevator_binding((m.read(data+0xe,2)<<16)|m.read(data+0x10,2)))lift->clear_info();
         }
+        // PORT-ONLY: an info removed before the lifts were published is not replayed.
+        std::erase(pending_elevator_infos_,handle);
     }catch(...){m.write(0x5723c8,1,0);throw;}
     m.write(0x5723c8,1,0);
 }
@@ -8673,6 +8750,10 @@ void LanNetCore::finish_level_teardown(bool retain_session) {
     floor_gobs_.clear();
     pathed_lookup_ = {};
     elevator_lookup_ = {};
+    // The NetMap itself was emptied by the native world clear (003fbcd0).
+    elevator_blocks_.clear();
+    pending_elevator_infos_.clear();
+    announced_elevator_ids_.clear();
     clear_pathed();
 
     remote_npc_messages_.clear();
