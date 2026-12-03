@@ -600,6 +600,8 @@ void callback_list_push_back_003ea2b0(LevelLoadMemory&, LevelLoadHost&, std::uin
                                      std::uint32_t stack = 0x1f00000);
 void callback_list_erase_00138c60(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,
                                  std::uint32_t, std::uint32_t);
+void look_list_erase_0015b860(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,
+                              std::uint32_t, std::uint32_t);
 void pointer_list_erase_one_00138da0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,
                                      std::uint32_t);
 void callback_list_remove_00138ab0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t, std::uint32_t,

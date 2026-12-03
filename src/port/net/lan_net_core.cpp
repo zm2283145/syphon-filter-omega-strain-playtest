@@ -6752,6 +6752,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x3e9e20: return callback_iterator_copy_003e9e20(m, arg(0), arg(1));
     case 0x138ea0: { Frame f(sp_, 0x90); callback_list_insert_00138ea0(m, *this, arg(0), arg(1), arg(2), arg(3), f.caller); return 0; }
     case 0x138c60: { Frame f(sp_, 0x70); callback_list_erase_00138c60(m, *this, arg(0), arg(1), arg(2), arg(3)); return 0; }
+    case 0x15b860: { Frame f(sp_, 0x70); look_list_erase_0015b860(m, *this, arg(0), arg(1), arg(2), arg(3)); return 0; }
     case 0x138da0: { Frame f(sp_, 0x60); pointer_list_erase_one_00138da0(m, *this, arg(0), arg(1), arg(2)); return 0; }
     case 0x138ab0: { Frame f(sp_, 0x60); callback_list_remove_00138ab0(m, *this, arg(0), arg(1), f.caller); return 0; }
     case 0x164150:
@@ -8368,7 +8369,7 @@ std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address,
                                       std::uint32_t sp) {
     if (address == 0x3d84f0 || address == 0x3d8740 || address == 0x3caa50 ||
         address == 0x163c50 || address == 0x1642b0 || address == 0x164150 || address == 0x160e60 ||
-        address == 0x15ad70 || address == 0x138da0 ||
+        address == 0x15ad70 || address == 0x138da0 || address == 0x15b860 ||
         address == 0x2708c0 || address == 0x2709d0 || address == 0x270ae0 ||
         address == 0x270c00 || address == 0x270d20 || address == 0x270e40 ||
         address == 0x270f60 || address == 0x271070 || address == 0x271170 ||

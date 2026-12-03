@@ -2370,6 +2370,11 @@ void callback_list_erase_00138c60(LevelLoadMemory& m, LevelLoadHost& h, std::uin
     erase_pointer_list_nodes(m, h, out, list, first, last, 0x49ae80);
 }
 
+void look_list_erase_0015b860(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t out,
+                              std::uint32_t list, std::uint32_t first, std::uint32_t last) {
+    erase_pointer_list_nodes(m, h, out, list, first, last, 0x49c028);
+}
+
 void callback_list_remove_00138ab0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t list,
                                    std::uint32_t event_pointer, std::uint32_t stack) {
     const auto sp = stack - 0x60, end = list + 4;
