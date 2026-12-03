@@ -2047,6 +2047,32 @@ std::uint32_t system_container_find_003caa50(LevelLoadMemory& m, LevelLoadHost& 
     return 0;
 }
 
+std::uint32_t system_container_remove_003cab50(LevelLoadMemory& m, LevelLoadHost& host,
+                                              std::uint32_t self, std::uint32_t system,
+                                              std::uint32_t stack) {
+    const auto sp = stack - 0x60, list = self + 0x20;
+    w32(m, sp + 0x3c, system);
+    host.call_framed(m, 0x13b160, {sp + 0x4c, list}, sp);
+    host.call_framed(m, 0x3cab40, {sp + 0x54, sp + 0x4c}, sp);
+    const auto end = r32(m, sp + 0x54);
+    host.call_framed(m, 0x3cab30, {sp + 0x48, list}, sp);
+    host.call_framed(m, 0x3cab20, {sp + 0x58, sp + 0x48}, sp);
+    w32(m, sp + 0x5c, r32(m, sp + 0x58));
+    if (r32(m, sp + 0x5c) == end) return 0;
+    const auto descriptor = r32(m, r32(m, sp + 0x3c) + 8);
+    do {
+        const auto candidate = r32(m, r32(m, sp + 0x5c) + 8);
+        if (r32(m, r32(m, candidate + 8)) == r32(m, descriptor)) {
+            w8(m, sp + 0x40, r8(m, sp + 0x50));
+            w32(m, sp + 0x44, sp + 0x3c);
+            host.call_framed(m, 0x138ab0, {list, sp + 0x3c}, sp);
+            return r32(m, sp + 0x3c);
+        }
+        w32(m, sp + 0x5c, r32(m, r32(m, sp + 0x5c) + 4));
+    } while (r32(m, sp + 0x5c) != end);
+    return 0;
+}
+
 std::uint32_t system_container_add_003cac40(LevelLoadMemory& m, LevelLoadHost& host,
                                            std::uint32_t self, std::uint32_t system,
                                            std::uint32_t stack) {

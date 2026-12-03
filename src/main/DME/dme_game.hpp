@@ -524,6 +524,9 @@ std::uint32_t system_container_construct_003cb090(LevelLoadMemory& m, std::uint3
 std::uint32_t system_container_find_003caa50(LevelLoadMemory& m, LevelLoadHost& host,
                                              std::uint32_t self, std::uint32_t id,
                                              std::uint32_t stack = 0x1f00000);
+std::uint32_t system_container_remove_003cab50(LevelLoadMemory& m, LevelLoadHost& host,
+                                              std::uint32_t self, std::uint32_t system,
+                                              std::uint32_t stack = 0x1f00000);
 std::uint32_t system_container_add_003cac40(LevelLoadMemory& m, LevelLoadHost& host,
                                            std::uint32_t self, std::uint32_t system,
                                            std::uint32_t stack = 0x1f00000);

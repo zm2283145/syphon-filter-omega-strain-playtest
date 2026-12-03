@@ -6674,6 +6674,7 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x3cb4b0: return object_base_construct_003cb4b0(m, arg(0), arg(1));
     case 0x3cb090: return system_container_construct_003cb090(m, arg(0), arg(1));
     case 0x3caa50: { Frame f(sp_, 0x50); return system_container_find_003caa50(m, *this, arg(0), arg(1), f.caller); }
+    case 0x3cab50: { Frame f(sp_, 0x60); return system_container_remove_003cab50(m, *this, arg(0), arg(1), f.caller); }
     case 0x3cac40: { Frame f(sp_, 0x20); return system_container_add_003cac40(m, *this, arg(0), arg(1), f.caller); }
     case 0x3cf0e0: return gobj_base_construct_003cf0e0(m, arg(0), arg(1), arg(2), arg(3));
     case 0x36fcf0: { Frame f(sp_, 0x30); return xform_node_construct_0036fcf0(m, *this, arg(0), arg(1)); }
@@ -8389,7 +8390,7 @@ std::uint32_t LanNetCore::call_float(LevelLoadMemory& m, std::uint32_t address,
 std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address, std::initializer_list<std::uint32_t> list,
                                       std::uint32_t sp) {
     if (address == 0x3d84f0 || address == 0x3d8740 || address == 0x3caa50 ||
-        address == 0x3cac40 || address == 0x3cac70 ||
+        address == 0x3cab50 || address == 0x3cac40 || address == 0x3cac70 ||
         address == 0x163c50 || address == 0x1642b0 || address == 0x164150 || address == 0x160e60 ||
         address == 0x164850 || address == 0x164620 || address == 0x1644b0 || address == 0x164330 ||
         address == 0x16f4d0 || address == 0x16f510 ||
