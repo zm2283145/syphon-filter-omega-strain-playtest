@@ -4082,6 +4082,159 @@ std::uint32_t los_manager_construct_00135e70(LevelLoadMemory& m, LevelLoadHost& 
     return self;
 }
 
+// Static collision resources (game_42.c 00136200, game_41.c 001360d0, game_37.c 00135020) and the
+// LOS provider's vtable +8 (00134e00). Order, frames and selective writes follow the retail executable.
+std::uint32_t los_region_tracker_construct_001364b0(LevelLoadMemory& m, std::uint32_t self, std::uint32_t stack) {
+    zero_vector_once(m);
+    transfer_vector_copy_00132020(m, self, 0x4e1d90);  // lq/sq of the shared zero vector
+    w32(m, self + 0x14, 0xffffffffU);
+    w32(m, self + 0x10, 0);
+    w32(m, stack - 0x10 + 0xc, 0xffffffffU);  // the leaf's own stack temporary, reread into +0x14
+    w32(m, self + 0x14, r32(m, stack - 0x10 + 0xc));
+    return self;
+}
+
+std::uint32_t los_provider_base_construct_00136540(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                                   std::uint32_t capacity, std::uint32_t stack) {
+    const auto sp = stack - 0x40;
+    w32(m, self, 0x4d9140);
+    host.call_framed(m, 0x1365c0, {self + 4}, sp);
+    const auto count = host.call_framed(m, 0x1361d0, {capacity}, sp);
+    host.call_framed(m, 0x1365b0, {self + 4, count}, sp);
+    w8(m, self + 0x10, 1);
+    w32(m, self + 0x14, 0);
+    return self;
+}
+
+void los_request_init_statics_00136200(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t capacity,
+                                       std::uint32_t stack) {
+    if (r32(m, 0x4ea0b8)) return;
+    const auto sp = stack - 0x40;
+    std::uint32_t self;
+    {
+        NativeObjectHeapGuard guard(m, host);
+        self = host.call_framed(m, 0x36b180, {0, 0x70, 0x49aea8, 0xae}, sp);
+    }
+    if (self) {
+        w32(m, sp + 0x3c, 2);
+        w32(m, sp + 0x38, capacity);
+        host.call_framed(m, 0x136540, {self, sp + 0x38, sp + 0x3c}, sp);
+        w32(m, self, 0x4da2f0);
+        w32(m, self + 0x20, 0);
+        const auto zero = host.call_framed(m, 0x136080, {}, sp);
+        host.call_framed(m, 0x132020, {self + 0x30, zero}, sp);
+        host.call_framed(m, 0x1364b0, {self + 0x40}, sp);
+        w32(m, self + 0x60, 0);
+    }
+    w32(m, 0x4ea0b8, self);  // published even when the allocation returned null
+}
+
+void collision_face_vector_swap_00139ac0(LevelLoadMemory& m, std::uint32_t a, std::uint32_t b) {
+    if (a == b) return;
+    for (const std::uint32_t offset : {0U, 8U, 4U}) {
+        const auto first = r32(m, a + offset), second = r32(m, b + offset);
+        w32(m, a + offset, second);
+        w32(m, b + offset, first);
+    }
+}
+
+std::uint32_t collision_face_vector_destroy_00139df0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                                     std::uint32_t flags, std::uint32_t stack) {
+    if (self) {
+        const auto sp = stack - 0x50;
+        host.call_framed(m, 0x13b260, {self}, sp);
+        if (const auto data = r32(m, self + 8)) {
+            NativeObjectHeapGuard guard(m, host);
+            host.call_framed(m, 0x36b130, {0, data, 0x49ae20, 0x64}, sp);
+        }
+        if (s32(sext16(flags)) > 0) host.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+
+void collision_face_vector_reserve_00139920(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                            std::uint32_t capacity, std::uint32_t stack) {
+    if (r32(m, self) >= capacity) return;
+    if (capacity >= 0xdb6dcU) container_length_error(m, host, 0x49ab90);
+    const auto sp = stack - 0x70, temporary = sp + 0x60;
+    w32(m, temporary, 0);
+    w32(m, temporary + 4, 0);
+    w32(m, temporary + 8, 0);
+    std::uint32_t data;
+    {
+        NativeObjectHeapGuard guard(m, host);
+        data = host.call_framed(m, 0x36b180, {0, capacity * 0x70U, 0x49ae40, 0x5c}, sp);
+    }
+    w32(m, temporary + 8, data);
+    w32(m, temporary, capacity);
+    const auto count = r32(m, self + 4);
+    auto destination = r32(m, temporary + 8);
+    auto source = r32(m, self + 8);
+    const auto end = source + count * 0x70U;
+    while (source < end) {
+        const auto face = host.call_framed(m, 0x139bc0, {0x70, destination}, sp);
+        if (face) host.call_framed(m, 0x139b00, {face, source}, sp);
+        source += 0x70U;
+        destination += 0x70U;
+        w32(m, temporary + 4, r32(m, temporary + 4) + 1U);
+    }
+    host.call_framed(m, 0x139ac0, {temporary, self}, sp);
+    host.call_framed(m, 0x139df0, {temporary, 0xffffffffU}, sp);
+}
+
+void collision_box_init_statics_001360d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t capacity,
+                                         std::uint32_t stack) {
+    const auto sp = stack - 0x40;
+    if (const auto held = r32(m, 0x4ea0c0)) {
+        host.call_framed(m, 0x139920, {held, capacity}, sp);  // an existing vector is only grown
+        return;
+    }
+    std::uint32_t self;
+    {
+        NativeObjectHeapGuard guard(m, host);
+        self = host.call_framed(m, 0x36b180, {0, 0x10, 0x49aee0, 0xae6}, sp);
+    }
+    if (self) {
+        w32(m, sp + 0x3c, capacity);
+        host.call_framed(m, 0x1361e0, {self}, sp);
+        const auto count = host.call_framed(m, 0x1361d0, {sp + 0x3c}, sp);
+        host.call_framed(m, 0x1361c0, {self, count}, sp);
+        w8(m, self + 0xc, 1);
+    }
+    w32(m, 0x4ea0c0, self);  // published even when the allocation returned null
+}
+
+void collision_box_uninit_statics_00135020(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack) {
+    const auto held = r32(m, 0x4ea0c0);
+    if (!held) return;
+    const auto sp = stack - 0x30;
+    heap_enter(m, host);
+    host.call_framed(m, 0x139df0, {held, 0}, sp);
+    host.call_framed(m, 0x36b130, {0, held, 0x49aef0, 0xaf2}, sp);
+    if (r8(m, kIntcInstalled)) host.call_framed(m, 0x10dca8, {9}, sp);
+    w32(m, 0x4ea0c0, 0);
+    w32(m, kHeapCounter, r32(m, kHeapCounter) - 1);
+}
+
+std::uint32_t los_provider_flag_destroy_00134fd0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                                 std::uint32_t flags, std::uint32_t stack) {
+    if (self && s32(sext16(flags)) > 0) host.call_framed(m, 0x100740, {self}, stack - 0x20);
+    return self;
+}
+
+std::uint32_t los_provider_destroy_00134e00(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                            std::uint32_t flags, std::uint32_t stack) {
+    if (self) {
+        const auto sp = stack - 0x30;
+        w32(m, self, 0x4da2f0);
+        w32(m, self, 0x4d9140);
+        host.call_framed(m, 0x134fd0, {self + 0x14, 0xffffffffU}, sp);
+        host.call_framed(m, 0x134e80, {self + 4, 0xffffffffU}, sp);
+        if (s32(sext16(flags)) > 0) host.call_framed(m, 0x100740, {self}, sp);
+    }
+    return self;
+}
+
 void los_request_vector_clear_0013b430(LevelLoadMemory& m, std::uint32_t self) {
     const auto data = r32(m, self + 8);
     auto end = data + r32(m, self + 4) * 0xe0U;

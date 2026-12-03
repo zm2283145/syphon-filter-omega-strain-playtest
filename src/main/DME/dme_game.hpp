@@ -843,6 +843,26 @@ std::uint32_t los_request_vector_construct_00136020(LevelLoadMemory&, LevelLoadH
                                                     std::uint32_t value, std::uint32_t stack = 0x1f00000);
 std::uint32_t los_manager_construct_00135e70(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
                                              std::uint32_t count, std::uint32_t stack = 0x1f00000);
+// Static collision resources: 00136200 publishes the 0x70-byte LOS provider at 004ea0b8 (also when null),
+// 001360d0 the collision-face vector at 004ea0c0 (or only grows an existing one), 00135020 frees it.
+std::uint32_t los_region_tracker_construct_001364b0(LevelLoadMemory& m, std::uint32_t self,
+                                                    std::uint32_t stack = 0x1f00000);
+std::uint32_t los_provider_base_construct_00136540(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                                   std::uint32_t capacity, std::uint32_t stack = 0x1f00000);
+void los_request_init_statics_00136200(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t capacity,
+                                       std::uint32_t stack = 0x1f00000);
+void collision_face_vector_swap_00139ac0(LevelLoadMemory& m, std::uint32_t a, std::uint32_t b);
+std::uint32_t collision_face_vector_destroy_00139df0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                                     std::uint32_t flags, std::uint32_t stack = 0x1f00000);
+void collision_face_vector_reserve_00139920(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                            std::uint32_t capacity, std::uint32_t stack = 0x1f00000);
+void collision_box_init_statics_001360d0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t capacity,
+                                         std::uint32_t stack = 0x1f00000);
+void collision_box_uninit_statics_00135020(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t stack = 0x1f00000);
+std::uint32_t los_provider_flag_destroy_00134fd0(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                                 std::uint32_t flags, std::uint32_t stack = 0x1f00000);
+std::uint32_t los_provider_destroy_00134e00(LevelLoadMemory& m, LevelLoadHost& host, std::uint32_t self,
+                                            std::uint32_t flags, std::uint32_t stack = 0x1f00000);
 void los_request_vector_clear_0013b430(LevelLoadMemory& m, std::uint32_t self);
 void los_request_release_0013a1b0(LevelLoadMemory& m, LevelLoadHost& host,
                                   std::uint32_t allocation, std::uint32_t pool, std::uint32_t destroy,

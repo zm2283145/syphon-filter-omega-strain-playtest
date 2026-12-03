@@ -6740,6 +6740,21 @@ std::uint32_t LanNetCore::call(LevelLoadMemory& m, std::uint32_t address, std::i
     case 0x139bc0: return arg(1);
     case 0x139d30: { Frame f(sp_, 0x40); return los_request_construct_00139d30(m, *this, arg(0), arg(1), f.caller); }
     case 0x139b00: { Frame f(sp_, 0x30); return los_collision_face_construct_00139b00(m, *this, arg(0), arg(1), f.caller); }
+    // Static collision resources (00136200 / 001360d0 / 00135020) and the LOS provider's vtable +8 (00134e00).
+    case 0x136200: { Frame f(sp_, 0x40); los_request_init_statics_00136200(m, *this, arg(0), f.caller); return 0; }
+    case 0x136540: { Frame f(sp_, 0x40); return los_provider_base_construct_00136540(m, *this, arg(0), arg(1), f.caller); }
+    case 0x1365c0: case 0x1361e0: return object_vector_construct_001c29f0(m, arg(0));
+    case 0x1365b0: return call(m, 0x1396d0, {arg(0), arg(1)});  // tail jump
+    case 0x1364b0: { Frame f(sp_, 0x10); return los_region_tracker_construct_001364b0(m, arg(0), f.caller); }
+    case 0x1360d0: { Frame f(sp_, 0x40); collision_box_init_statics_001360d0(m, *this, arg(0), f.caller); return 0; }
+    case 0x1361c0: return call(m, 0x139920, {arg(0), arg(1)});  // tail jump
+    case 0x139920: { Frame f(sp_, 0x70); collision_face_vector_reserve_00139920(m, *this, arg(0), arg(1), f.caller); return 0; }
+    case 0x139ac0: collision_face_vector_swap_00139ac0(m, arg(0), arg(1)); return 0;
+    case 0x139df0: { Frame f(sp_, 0x50); return collision_face_vector_destroy_00139df0(m, *this, arg(0), arg(1), f.caller); }
+    case 0x13b260: m.write(arg(0) + 4, 4, 0); return 0;
+    case 0x135020: { Frame f(sp_, 0x30); collision_box_uninit_statics_00135020(m, *this, f.caller); return 0; }
+    case 0x134e00: { Frame f(sp_, 0x30); return los_provider_destroy_00134e00(m, *this, arg(0), arg(1), f.caller); }
+    case 0x134fd0: { Frame f(sp_, 0x20); return los_provider_flag_destroy_00134fd0(m, *this, arg(0), arg(1), f.caller); }
     case 0x1384e0: { Frame f(sp_, 0x30); return los_system_destroy_001384e0(m, *this, arg(0), arg(1), f.caller); }
     case 0x135f50: { Frame f(sp_, 0x30); return los_list_destroy_00135f50(m, *this, arg(0), arg(1), f.caller); }
     case 0x135fb0: { Frame f(sp_, 0x30); return los_vector_destroy_00135fb0(m, *this, arg(0), arg(1), f.caller); }
@@ -8420,6 +8435,9 @@ std::uint32_t LanNetCore::call_framed(LevelLoadMemory& m, std::uint32_t address,
         address == 0x136080 || address == 0x139bd0 || address == 0x139bc0 ||
         address == 0x139d30 || address == 0x139b00 || address == 0x139bb0 ||
         address == 0x139ba0 || address == 0x1325e0 ||
+        address == 0x136200 || address == 0x136540 || address == 0x1364b0 || address == 0x1360d0 ||
+        address == 0x139920 || address == 0x139df0 || address == 0x135020 || address == 0x134e00 ||
+        address == 0x134fd0 ||
         address == 0x15ad70 || address == 0x138da0 || address == 0x15b860 ||
         address == 0x158b10 || address == 0x158980 || address == 0x158b40 || address == 0x15bd60 ||
         address == 0x1589d0 || address == 0x158a80 || address == 0x100440 || address == 0x15bd40 ||
