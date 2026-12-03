@@ -177,6 +177,7 @@ void NpcAiController::fresh_component(){
 void NpcAiController::destroy_component(SoloActorSimulation& actor,const std::function<void()>& generator_cleanup){
     // 00158550 with the actor's +2d cleared by 001ae450: 00157ad0's body for an active AI, else 00163c50; then
     // 0042df20 for a generated body and the path follower's route buffer.
+    const bool clear_requests=component_.inactive_159||remote_.has_value();
     if(!component_.inactive_159){
         if(remote_)remote_deactivate(actor,true);                              // 002d5fa0: +150 = -1, virtual +4c
         else{
@@ -189,7 +190,7 @@ void NpcAiController::destroy_component(SoloActorSimulation& actor,const std::fu
             frame_.skipped.insert(frame_.skipped.end(),skipped.begin(),skipped.end());
         }
     }
-    if(system_.routes)npc_route_release(*system_.routes,route_client_->id);   // 00163c50
+    if(clear_requests&&system_.routes)npc_route_release(*system_.routes,route_client_->id);   // 00163c50
     // A deferred delete supplies its retained-lifetime service explicitly. Do not also call
     // the ordinary role-swap service; both occupy the same original destructor callsite.
     if(generator_spawned()){
