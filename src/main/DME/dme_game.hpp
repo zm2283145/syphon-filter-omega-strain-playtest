@@ -578,6 +578,10 @@ void object_delete_callback_003cb4f0(LevelLoadMemory& m, LevelLoadHost& host, st
 // 00138ab0 normalize its 64-bit predicate to the meaningful high-word &event.
 std::uint32_t pointer_list_temporary_node_00139060(std::uint32_t self);
 std::uint32_t pointer_list_construct_00139070(LevelLoadMemory&, std::uint32_t self);
+// Reverse destruction passes flags -1 and leaves the array storage alive.
+void destroy_array_00100440(LevelLoadMemory&, LevelLoadHost&, std::uint32_t block,
+                             std::uint32_t destructor, std::uint32_t stride, std::uint32_t count,
+                             std::uint32_t stack = 0x1f00000);
 // List destruction owns nodes only, not callback payloads. Both deletion modes
 // use the signed low halfword; the wrapper calls its base nondeleting.
 std::uint32_t pointer_list_destroy_00135c90(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
@@ -590,6 +594,7 @@ std::uint32_t look_list_destroy_00158b40(LevelLoadMemory&, LevelLoadHost&, std::
                                          std::uint32_t flags, std::uint32_t stack = 0x1f00000);
 std::uint32_t npc_active_slot_destroy_0015bd60(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,
                                                std::uint32_t flags, std::uint32_t stack = 0x1f00000);
+void npc_active_slot_array_destroy_0015bd40(LevelLoadMemory&, LevelLoadHost&, std::uint32_t stack = 0x1f00000);
 void npc_system_clear_001589d0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t stack = 0x1f00000);
 void npc_system_init_00158a80(LevelLoadMemory&, LevelLoadHost&, std::uint32_t stack = 0x1f00000);
 std::uint32_t callback_list_destroy_003ea2e0(LevelLoadMemory&, LevelLoadHost&, std::uint32_t self,

@@ -2179,6 +2179,17 @@ std::uint32_t pointer_list_construct_00139070(LevelLoadMemory& m, std::uint32_t 
     return self;
 }
 
+void destroy_array_00100440(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t block,
+                             std::uint32_t destructor, std::uint32_t stride, std::uint32_t count,
+                             std::uint32_t stack) {
+    auto element = block + stride * count;
+    while (count) {
+        element -= stride;
+        h.call_framed(m, destructor, {element, 0xffffffffU}, stack - 0x50);
+        --count;
+    }
+}
+
 namespace {
 std::uint32_t destroy_pointer_list_nodes(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t self,
                                          std::uint32_t flags, std::uint32_t stack, std::uint32_t erase) {
@@ -2232,6 +2243,10 @@ std::uint32_t look_list_destroy_00158b40(LevelLoadMemory& m, LevelLoadHost& h,
 std::uint32_t npc_active_slot_destroy_0015bd60(LevelLoadMemory& m, LevelLoadHost& h,
                                               std::uint32_t self, std::uint32_t flags, std::uint32_t stack) {
     return destroy_pointer_list_wrapper(m, h, self, flags, stack, 0x158b40);
+}
+
+void npc_active_slot_array_destroy_0015bd40(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t stack) {
+    h.call_framed(m, 0x100440, {0x4ea1d0, 0x15bd60, 0x18, 0x10}, stack);
 }
 
 void npc_system_clear_001589d0(LevelLoadMemory& m, LevelLoadHost& h, std::uint32_t stack) {
